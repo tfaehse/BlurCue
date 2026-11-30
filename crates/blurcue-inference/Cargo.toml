@@ -1,0 +1,50 @@
+[package]
+name = "blurcue-inference"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Box-only RF-DETR detection and optional SAM sessions for BlurCue Desktop."
+
+[dependencies]
+blurcue-domain = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+ort = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+image = { workspace = true }
+
+toml = { workspace = true }
+serde = { workspace = true }
+half = "2"
+
+[build-dependencies]
+sha2 = { workspace = true }
+hex = { workspace = true }
+image = { workspace = true }
+
+
+[dev-dependencies]
+serde_json = { workspace = true }
+zip = { version = "5", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-ml = { version = "0.3.2", features = [
+    "MLModel", "MLModelConfiguration", "MLState", "MLFeatureValue",
+    "MLDictionaryFeatureProvider", "MLArrayBatchProvider",
+    "MLFeatureDescription", "MLMultiArray", "MLFeatureProvider",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSURL", "NSError", "NSString", "NSArray", "NSDictionary",
+] }
+
+[features]
+default = []
+# CUDA execution provider (Windows/Linux NVIDIA). Compiled only where built.
+cuda = ["ort/cuda"]
+# CoreML execution provider (macOS Apple silicon).
+coreml = ["ort/coreml"]

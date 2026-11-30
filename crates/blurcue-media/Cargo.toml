@@ -1,0 +1,34 @@
+[package]
+name = "blurcue-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "FFmpeg-backed media layer: probe, demux, decode, seek, pixels, encode, mux."
+
+[dependencies]
+blurcue-domain = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[dev-dependencies]
+# Integration tests synthesize fixtures with the ffmpeg CLI when available.
+tempfile = "3"
+
+# Custom cfgs emitted by build.rs from the pkg-config libav versions; they
+# select the struct layouts in src/ffi.rs.
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = [
+    'cfg(ff_avutil_ge_60)',
+    'cfg(ff_avcodec_61)',
+    'cfg(ff_avcodec_ge_61)',
+    'cfg(ff_avcodec_ge_62)',
+    'cfg(ff_avformat_ge_61)',
+] }

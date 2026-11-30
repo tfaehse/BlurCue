@@ -1,0 +1,264 @@
+{
+  "catalog_version": 1,
+  "created": "2026-11-29T07:01:31+00:00",
+  "min_app_version": "0.1.0",
+  "packs": [
+    {
+      "files": [
+        {
+          "bytes": 833,
+          "path": "pack/manifest.toml",
+          "sha256": "595dcffe64211caa7569932f68345ab8fa8c48ed6a9975c16d97c84893d633c1",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/dd1078900a75567956412995a854ecae88b49fcb/pack/manifest.toml"
+        },
+        {
+          "bytes": 131050675,
+          "path": "pack/rfdetr-large.onnx",
+          "sha256": "9c656562838c9e421b947748dd856e6fcdb3b62f164b8da916bc338a6332d426",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/dd1078900a75567956412995a854ecae88b49fcb/pack/rfdetr-large.onnx"
+        },
+        {
+          "bytes": 11358,
+          "path": "pack/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/dd1078900a75567956412995a854ecae88b49fcb/pack/LICENSE"
+        },
+        {
+          "bytes": 168,
+          "path": "pack/NOTICE.txt",
+          "sha256": "29c7c2d2120c80dc7dd0eb60ff63b4f28af2e1f66a623f050175be25756f259f",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/dd1078900a75567956412995a854ecae88b49fcb/pack/NOTICE.txt"
+        }
+      ],
+      "format": "detector-manifest",
+      "id": "detection",
+      "install_strip_prefix": "pack/",
+      "install_subdir": "models/detection",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "manifest_file": "manifest.toml",
+      "min_app_version": "0.1.0",
+      "notice_file": "pack/NOTICE.txt",
+      "publisher": "BlurCue",
+      "repo": "BlurCue/rfdetr-large-704-face-plate-onnx",
+      "revision": "dd1078900a75567956412995a854ecae88b49fcb",
+      "title": "Face & Plate Detector (RF-DETR Large 704, BlurCue)",
+      "total_bytes": 131063034
+    },
+    {
+      "files": [
+        {
+          "bytes": 835,
+          "path": "pack/manifest.toml",
+          "sha256": "c00c04c4eb62c51a1cbad8835c2016444c96cca68161c45b98f8b3d0a07f6af0",
+          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/a171f28a2ce1e9187a84a6136aa45ed65970df32/pack/manifest.toml"
+        },
+        {
+          "bytes": 130062448,
+          "path": "pack/rfdetr-medium.onnx",
+          "sha256": "a13bf55b3711d82c1ef35249c9b13f6600a476ffa00a164a0c53e92332489380",
+          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/a171f28a2ce1e9187a84a6136aa45ed65970df32/pack/rfdetr-medium.onnx"
+        },
+        {
+          "bytes": 11358,
+          "path": "pack/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/a171f28a2ce1e9187a84a6136aa45ed65970df32/pack/LICENSE"
+        },
+        {
+          "bytes": 169,
+          "path": "pack/NOTICE.txt",
+          "sha256": "edfc7b7e1daed9e0d7024bc2c492b93e246a86aaf7e31aaedcebce10bd458729",
+          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/a171f28a2ce1e9187a84a6136aa45ed65970df32/pack/NOTICE.txt"
+        }
+      ],
+      "format": "detector-manifest",
+      "id": "detection-medium",
+      "install_strip_prefix": "pack/",
+      "install_subdir": "models/detection-medium",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "manifest_file": "manifest.toml",
+      "min_app_version": "0.1.0",
+      "notice_file": "pack/NOTICE.txt",
+      "publisher": "BlurCue",
+      "repo": "BlurCue/rfdetr-medium-576-face-plate-onnx",
+      "revision": "a171f28a2ce1e9187a84a6136aa45ed65970df32",
+      "title": "Face & Plate Detector (RF-DETR Medium 576, BlurCue)",
+      "total_bytes": 130074810
+    },
+    {
+      "files": [
+        {
+          "bytes": 2518,
+          "path": "pack/manifest.toml",
+          "sha256": "fbb2e18a609a5b91763738464330061edbed93393f32043e324e5c6df25781d1",
+          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/55eb949767a0aecf0da29ccaf60042b83759543c/pack/manifest.toml"
+        },
+        {
+          "bytes": 115905454,
+          "path": "pack/rfdetr-nano.onnx",
+          "sha256": "b724d1bff02165258e7e875ff4fbbec2761541662fcf69b37e95318e4693fc77",
+          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/55eb949767a0aecf0da29ccaf60042b83759543c/pack/rfdetr-nano.onnx"
+        },
+        {
+          "bytes": 11358,
+          "path": "pack/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/55eb949767a0aecf0da29ccaf60042b83759543c/pack/LICENSE"
+        },
+        {
+          "bytes": 167,
+          "path": "pack/NOTICE.txt",
+          "sha256": "7c56cb6dfeb42dbb802c9a8f0d4c92d052ccd233fde87c0d7fcbb2e66e877e6a",
+          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/55eb949767a0aecf0da29ccaf60042b83759543c/pack/NOTICE.txt"
+        }
+      ],
+      "format": "detector-manifest",
+      "id": "detection-nano",
+      "install_strip_prefix": "pack/",
+      "install_subdir": "models/detection-nano",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "manifest_file": "manifest.toml",
+      "min_app_version": "0.1.0",
+      "notice_file": "pack/NOTICE.txt",
+      "publisher": "BlurCue",
+      "repo": "BlurCue/rfdetr-nano-384-face-plate-onnx",
+      "revision": "55eb949767a0aecf0da29ccaf60042b83759543c",
+      "title": "Face & Plate Detector (RF-DETR Nano 384, BlurCue)",
+      "total_bytes": 115919497
+    },
+    {
+      "files": [
+        {
+          "bytes": 587,
+          "path": "pack/pack.toml",
+          "sha256": "88cbdb313f2ace719b6efef9e91ec13a149dc89b0f711fef78a9e3421424d4cc",
+          "url": "https://huggingface.co/BlurCue/uetrack-b-onnx/resolve/fe890db1ca72b3fdcced91113c5c5b47222df487/pack/pack.toml"
+        },
+        {
+          "bytes": 106593049,
+          "path": "pack/uetrack_b.onnx",
+          "sha256": "8512adbe711baf0614e2b440d37459410c855f081f374bf69e62e29d3ee9bfcd",
+          "url": "https://huggingface.co/BlurCue/uetrack-b-onnx/resolve/fe890db1ca72b3fdcced91113c5c5b47222df487/pack/uetrack_b.onnx"
+        },
+        {
+          "bytes": 11358,
+          "path": "pack/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://huggingface.co/BlurCue/uetrack-b-onnx/resolve/fe890db1ca72b3fdcced91113c5c5b47222df487/pack/LICENSE"
+        },
+        {
+          "bytes": 433,
+          "path": "pack/NOTICE.txt",
+          "sha256": "d7f028bda97e50e8cc9ad8cd0365feead78d2fbe6291ecf28a984f15031e6587",
+          "url": "https://huggingface.co/BlurCue/uetrack-b-onnx/resolve/fe890db1ca72b3fdcced91113c5c5b47222df487/pack/NOTICE.txt"
+        }
+      ],
+      "format": "pack",
+      "id": "tracking-base",
+      "install_strip_prefix": "pack/",
+      "install_subdir": "tracking-pack-base",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "manifest_file": "pack.toml",
+      "min_app_version": "0.1.0",
+      "notice_file": "pack/NOTICE.txt",
+      "publisher": "BlurCue",
+      "repo": "BlurCue/uetrack-b-onnx",
+      "revision": "fe890db1ca72b3fdcced91113c5c5b47222df487",
+      "title": "Visual Tracker (UETrack-B, BlurCue) - preferred",
+      "total_bytes": 106605427
+    },
+    {
+      "files": [
+        {
+          "bytes": 3377,
+          "path": "pack/pack.toml",
+          "sha256": "14b1ea8ca55b7482d90eedf77eceedb398b2689acbf531916edcfb24876024ee",
+          "url": "https://huggingface.co/BlurCue/uetrack-s-onnx/resolve/fd6a3274a4f741586bc6d0dc3543e993c6345a1d/pack/pack.toml"
+        },
+        {
+          "bytes": 67536805,
+          "path": "pack/uetrack_s.onnx",
+          "sha256": "1ddb6cb83c791209ec34ab5585dcb8e63db16f3dbf569c55f26f638587d7ec84",
+          "url": "https://huggingface.co/BlurCue/uetrack-s-onnx/resolve/fd6a3274a4f741586bc6d0dc3543e993c6345a1d/pack/uetrack_s.onnx"
+        },
+        {
+          "bytes": 11358,
+          "path": "pack/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://huggingface.co/BlurCue/uetrack-s-onnx/resolve/fd6a3274a4f741586bc6d0dc3543e993c6345a1d/pack/LICENSE"
+        },
+        {
+          "bytes": 412,
+          "path": "pack/NOTICE.txt",
+          "sha256": "213da5a1e2210befaffc18a25b72d9694afe4390d08f5441e70ecb4bc344ab33",
+          "url": "https://huggingface.co/BlurCue/uetrack-s-onnx/resolve/fd6a3274a4f741586bc6d0dc3543e993c6345a1d/pack/NOTICE.txt"
+        }
+      ],
+      "format": "pack",
+      "id": "tracking",
+      "install_strip_prefix": "pack/",
+      "install_subdir": "tracking-pack",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "manifest_file": "pack.toml",
+      "min_app_version": "0.1.0",
+      "notice_file": "pack/NOTICE.txt",
+      "publisher": "BlurCue",
+      "repo": "BlurCue/uetrack-s-onnx",
+      "revision": "fd6a3274a4f741586bc6d0dc3543e993c6345a1d",
+      "title": "Visual Tracker (UETrack-S, BlurCue) - low-resource option",
+      "total_bytes": 67551952
+    },
+    {
+      "files": [
+        {
+          "bytes": 2975,
+          "path": "pack/pack.toml",
+          "sha256": "29e641e3c7887c4dfdf5b71a420fa9917f72d3321a80bc38cd7c34583d4d1576",
+          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/2e0440c7afc0b313a00da6a503e10044d24d6447/pack/pack.toml"
+        },
+        {
+          "bytes": 123112917,
+          "path": "pack/l0_encoder.onnx",
+          "sha256": "7a37ebd16e65c31253416e33897e7e6b07699127765d538e99ecbfaa3ad1e727",
+          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/2e0440c7afc0b313a00da6a503e10044d24d6447/pack/l0_encoder.onnx"
+        },
+        {
+          "bytes": 16470362,
+          "path": "pack/l0_decoder.onnx",
+          "sha256": "053e72c5703736a8a8a92482c9990c4a26dde9dcb7ff26b05843cf0bc433f42f",
+          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/2e0440c7afc0b313a00da6a503e10044d24d6447/pack/l0_decoder.onnx"
+        },
+        {
+          "bytes": 11341,
+          "path": "pack/LICENSE",
+          "sha256": "3c3976a8a7a11c899b2dcdf71cb61198cb302e9542cd99cdad5f1d5d0afe3803",
+          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/2e0440c7afc0b313a00da6a503e10044d24d6447/pack/LICENSE"
+        }
+      ],
+      "format": "pack",
+      "id": "segmentation",
+      "install_strip_prefix": "pack/",
+      "install_subdir": "segmentation-pack",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "manifest_file": "pack.toml",
+      "min_app_version": "0.1.0",
+      "notice_file": "",
+      "publisher": "BlurCue",
+      "repo": "BlurCue/efficientvit-sam-l0-onnx",
+      "revision": "2e0440c7afc0b313a00da6a503e10044d24d6447",
+      "title": "Mask Refinement (EfficientViT-SAM-L0, BlurCue)",
+      "total_bytes": 139597595
+    }
+  ],
+  "publisher": "BlurCue",
+  "signature": {
+    "algorithm": "ed25519",
+    "value": "f34e5da82e3d3f2d3e275d04ac5905e992a03e74ecbad893776bb3ebf3e238fa37f1b71e3a01571c26874b81e2db1dd21fd5468bcac1528f524881bf5d1a6809"
+  }
+}

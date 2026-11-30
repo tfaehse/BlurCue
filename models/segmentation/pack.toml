@@ -1,0 +1,60 @@
+# EfficientViT-SAM-L0 mask pack — provenance TEMPLATE.
+#
+# `models/segmentation/` holds pack metadata and provenance ONLY. The graphs
+# are never committed to this repository: the installed pack lives in an OS
+# user directory and is created by explicit user action (first-use download
+# or verified local import). This file documents the pack a "Refine to mask"
+# first-use download provisions. Encoder and decoder are staged and
+# activated as one compatible pair.
+#
+# Schema: parses against `blurcue-inference`'s `OnnxPackManifest`
+# (`crates/blurcue-inference/src/model_pack.rs`). Required keys: `revision`,
+# one or more `[[files]]`, and a `[graph_interfaces]` table. Extra provenance
+# tables are ignored by the verifier. `model_pack::verify_pack` refuses any
+# pack whose files do not match the declared byte counts and SHA-256 digests
+# exactly, or that carries undeclared files.
+
+revision = "efficientvit-sam-l0-onnx-v1"
+
+[[files]]
+name = "l0_encoder.onnx"
+sha256 = "7a37ebd16e65c31253416e33897e7e6b07699127765d538e99ecbfaa3ad1e727"
+bytes = 123112917
+kind = "file"
+
+[[files]]
+name = "l0_decoder.onnx"
+sha256 = "053e72c5703736a8a8a92482c9990c4a26dde9dcb7ff26b05843cf0bc433f42f"
+bytes = 16470362
+kind = "file"
+
+[[files]]
+# The publisher's license text, pinned byte-exact from the upstream source
+# repository revision.
+name = "LICENSE"
+sha256 = "3c3976a8a7a11c899b2dcdf71cb61198cb302e9542cd99cdad5f1d5d0afe3803"
+bytes = 11341
+kind = "file"
+
+# Frame embedding once, box-prompted masks many times per embedded frame.
+[graph_interfaces]
+encoder_inputs = ["input_image"]
+encoder_outputs = ["image_embeddings"]
+decoder_inputs = ["image_embeddings", "point_coords", "point_labels"]
+decoder_outputs = ["masks", "iou_predictions"]
+dtype = "float32"
+opset = 17
+
+# ---- provenance (extra keys; ignored by the verifier) ----------------------
+
+[provenance]
+upstream_model = "EfficientViT-SAM-L0 (mit-han-lab/efficientvit-sam)"
+artifact_revision = "b6151036baca14445eeec84fe854ff862a1a407c"
+artifact_paths = ["onnx/l0_encoder.onnx", "onnx/l0_decoder.onnx"]
+upstream_license = "Apache-2.0 (model repo metadata and source LICENSE)"
+attribution = "EfficientViT-SAM: Accelerated Segment Anything Model Without Performance Loss (arXiv:2402.05008); MIT-HAN-Lab"
+modifications = "none: the publisher's ONNX artifacts are used byte-exact; preprocessing (aspect resize to 512, ImageNet-family mean/std, zero pad bottom-right), the 1024-long-side prompt convention, thresholding and mask restoration run in Rust"
+graph_audit = "encoder 834 nodes / decoder 1103 nodes, standard ai.onnx opset 17 only; no local functions, no custom domains, no string payloads"
+packaged_by = "BlurCue model download / verified import"
+digest_policy = "sha256 per file; no dir entries in this pack"
+runtime = "ONNX Runtime via the ort crate; identical graph bytes on all platforms (CPU EP base; CUDA EP on Windows/Linux; CoreML EP on Apple silicon where qualified)"

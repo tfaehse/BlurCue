@@ -1,0 +1,69 @@
+# UETrack-B tracking model pack — provenance TEMPLATE (preferred variant).
+#
+# `models/tracking-base/` holds pack metadata and provenance ONLY. The graph
+# is never committed to this repository: the installed pack lives in an OS
+# user directory and is created by explicit user action (verified local
+# import or explicit download with digest verification). This file documents
+# the pack the default first-use download provisions. UETrack-S remains an
+# explicitly selectable low-resource option (models/tracking/).
+#
+# Schema: parses against `blurcue-inference`'s `OnnxPackManifest`
+# (`crates/blurcue-inference/src/model_pack.rs`). Required keys: `revision`,
+# one or more `[[files]]`, and a `[graph_interfaces]` table. The graph
+# filename is resolved from the verified manifest's single declared .onnx
+# file; the variant comes from the revision prefix. Extra provenance tables
+# are ignored by the verifier.
+
+revision = "uetrack-b-rgb-onnx-v1"
+
+[[files]]
+name = "uetrack_b.onnx"
+sha256 = "8512adbe711baf0614e2b440d37459410c855f081f374bf69e62e29d3ee9bfcd"
+bytes = 106593049
+kind = "file"
+
+[[files]]
+# License and notices travel with the pack so offline installs stay
+# self-describing. Digests pinned from the published pack
+# (BlurCue/uetrack-b-onnx @ fe890db1ca72b3fdcced91113c5c5b47222df487).
+name = "LICENSE"
+sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+bytes = 11358
+kind = "file"
+
+[[files]]
+name = "NOTICE.txt"
+sha256 = "d7f028bda97e50e8cc9ad8cd0365feead78d2fbe6291ecf28a984f15031e6587"
+bytes = 433
+kind = "file"
+
+# One tracker step: RGB template/search crops in, decoded box + score out.
+# Geometry matches the Small export environment (same recipe, larger
+# backbone): search 224 f4.0, template 112 f2.0, stride 16.
+[graph_interfaces]
+inputs = ["template", "search", "template_anno"]
+outputs = ["pred_box", "conf_score", "score_map"]
+dtype = "float32"
+opset = 17
+
+# ---- provenance (extra keys; ignored by the verifier) ----------------------
+
+[provenance]
+upstream_model = "UETrack-B (kangben258/UETrack)"
+checkpoint_revision = "pinned publisher checkpoint (uetrack_base.tar)"
+checkpoint_file = "uetrack/checkpoints/uetrack_base.tar"
+checkpoint_sha256 = "1d34778a41c553e3a5e17829d33df4a644f7c948b054a64f46e02fa99558b901"
+source_revision = "fd13b0eaf16d51536008295f3b27807c69eaad50"
+config = "experiments/uetrack/uetrack_base.yaml (search 224 f4.0, template 112 f2.0, stride 16, Hann window on)"
+upstream_license = "Apache-2.0 (publisher declaration on the checkpoint repo)"
+export_recipe = "tools/model-export/export_uetrack_onnx.py --variant base; torch.onnx.export opset 17, constant folding; parity <= 5e-4 (measured 5.7e-7) on 4 synthetic cases"
+modifications = """RGB-only input: released config duplicates RGB into 6 channels; patch-embed weights merged w[:, 0:3] + w[:, 3:6] (exact for that duplication). \
+Constant text token: upstream CLIP(zeros) prompt precomputed and baked as initializer. \
+task_index baked to 0 (general RGB tracking). Hann window + center-head decode (cal_bbox) inside the graph. \
+Rust owns crop extraction (sample_target semantics), normalization, inverse geometry (map_box_back), frame clipping."""
+graph_audit = "932 nodes, standard ai.onnx opset 17 only; 2 If subgraphs; no local functions, no custom domains, no string payloads"
+graph_sha256 = "8512adbe711baf0614e2b440d37459410c855f081f374bf69e62e29d3ee9bfcd"
+graph_bytes = 106593049
+packaged_by = "BlurCue model download / verified import"
+digest_policy = "sha256 per file; no dir entries in this pack"
+runtime = "ONNX Runtime via the ort crate; identical graph bytes on all platforms (CPU EP base; CUDA EP on Windows/Linux; CoreML EP on Apple silicon where qualified)"

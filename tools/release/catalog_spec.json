@@ -1,0 +1,128 @@
+{
+  "catalog_version": 1,
+  "min_app_version": "0.1.0",
+  "publisher": "BlurCue",
+  "url_pattern": "https://huggingface.co/{repo}/resolve/{revision}/{path}",
+  "catalog_comment": "Signed model catalog for BlurCue Desktop (BlurCue packs). File lists are the packs' ACTUAL published files at the pinned revisions; digests are computed from the fetched bytes and signed. Regenerate with tools/release/build_catalog.py. Graph bytes are shared across operating systems; the catalog never varies per platform.",
+  "packs": [
+    {
+      "id": "detection",
+      "title": "Face & Plate Detector (RF-DETR Large 704, BlurCue)",
+      "repo": "BlurCue/rfdetr-large-704-face-plate-onnx",
+      "revision": "dd1078900a75567956412995a854ecae88b49fcb",
+      "format": "detector-manifest",
+      "install_subdir": "models/detection",
+      "manifest_file": "manifest.toml",
+      "install_strip_prefix": "pack/",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "notice_file": "pack/NOTICE.txt",
+      "min_app_version": "0.1.0",
+      "files": [
+        "pack/manifest.toml",
+        "pack/rfdetr-large.onnx",
+        "pack/LICENSE",
+        "pack/NOTICE.txt"
+      ]
+    },
+    {
+      "id": "detection-medium",
+      "title": "Face & Plate Detector (RF-DETR Medium 576, BlurCue)",
+      "repo": "BlurCue/rfdetr-medium-576-face-plate-onnx",
+      "revision": "a171f28a2ce1e9187a84a6136aa45ed65970df32",
+      "format": "detector-manifest",
+      "install_subdir": "models/detection-medium",
+      "manifest_file": "manifest.toml",
+      "install_strip_prefix": "pack/",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "notice_file": "pack/NOTICE.txt",
+      "min_app_version": "0.1.0",
+      "files": [
+        "pack/manifest.toml",
+        "pack/rfdetr-medium.onnx",
+        "pack/LICENSE",
+        "pack/NOTICE.txt"
+      ]
+    },
+    {
+      "id": "detection-nano",
+      "title": "Face & Plate Detector (RF-DETR Nano 384, BlurCue)",
+      "repo": "BlurCue/rfdetr-nano-384-face-plate-onnx",
+      "revision": "55eb949767a0aecf0da29ccaf60042b83759543c",
+      "format": "detector-manifest",
+      "install_subdir": "models/detection-nano",
+      "manifest_file": "manifest.toml",
+      "install_strip_prefix": "pack/",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "notice_file": "pack/NOTICE.txt",
+      "min_app_version": "0.1.0",
+      "files": [
+        "pack/manifest.toml",
+        "pack/rfdetr-nano.onnx",
+        "pack/LICENSE",
+        "pack/NOTICE.txt"
+      ]
+    },
+    {
+      "id": "tracking-base",
+      "title": "Visual Tracker (UETrack-B, BlurCue) - preferred",
+      "repo": "BlurCue/uetrack-b-onnx",
+      "revision": "fe890db1ca72b3fdcced91113c5c5b47222df487",
+      "format": "pack",
+      "install_subdir": "tracking-pack-base",
+      "manifest_file": "pack.toml",
+      "install_strip_prefix": "pack/",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "notice_file": "pack/NOTICE.txt",
+      "min_app_version": "0.1.0",
+      "files": [
+        "pack/pack.toml",
+        "pack/uetrack_b.onnx",
+        "pack/LICENSE",
+        "pack/NOTICE.txt"
+      ]
+    },
+    {
+      "id": "tracking",
+      "title": "Visual Tracker (UETrack-S, BlurCue) - low-resource option",
+      "repo": "BlurCue/uetrack-s-onnx",
+      "revision": "fd6a3274a4f741586bc6d0dc3543e993c6345a1d",
+      "format": "pack",
+      "install_subdir": "tracking-pack",
+      "manifest_file": "pack.toml",
+      "install_strip_prefix": "pack/",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "notice_file": "pack/NOTICE.txt",
+      "min_app_version": "0.1.0",
+      "files": [
+        "pack/pack.toml",
+        "pack/uetrack_s.onnx",
+        "pack/LICENSE",
+        "pack/NOTICE.txt"
+      ]
+    },
+    {
+      "id": "segmentation",
+      "title": "Mask Refinement (EfficientViT-SAM-L0, BlurCue)",
+      "repo": "BlurCue/efficientvit-sam-l0-onnx",
+      "revision": "2e0440c7afc0b313a00da6a503e10044d24d6447",
+      "format": "pack",
+      "install_subdir": "segmentation-pack",
+      "manifest_file": "pack.toml",
+      "install_strip_prefix": "pack/",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "min_app_version": "0.1.0",
+      "files": [
+        "pack/pack.toml",
+        "pack/l0_encoder.onnx",
+        "pack/l0_decoder.onnx",
+        "pack/LICENSE"
+      ]
+    }
+  ]
+}

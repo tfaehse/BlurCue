@@ -1,0 +1,360 @@
+//! Reviewed export and preview: consume a saved project revision and render
+//! accepted geometry with ZERO inference — no detector, ByteTrack or SAM
+//! calls. Works with the SAM pack removed after masks were accepted.
+//!
+//! The export pins a revision at submission (via the project snapshot) and
+//! opens its own source reader; concurrent edits afterwards create higher
+//! revisions and never affect the running render. Preview requests go
+//! through the same resolved-shape path, so reviewed preview and final
+//! render agree pixel-for-pixel at the same resolution with overlays off.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use blurcue_domain::{FrameIndex, FrameKey};
+use blurcue_media::{DecodedVideoFrame, SourceReader};
+
+use crate::EngineError;
+use crate::compositor::{Compositor, RedactEffect, ResolvedShape};
+use crate::pipeline::{CancelFlag, PipelineTrace, QueueCaps, ShapeForRender};
+use crate::settings::Settings;
+
+/// Options for a reviewed export, frozen at submission.
+#[derive(Clone, Debug)]
+pub struct RenderOptions {
+    pub project_path: PathBuf,
+    pub output_video: PathBuf,
+    /// Settings frozen at submission.
+    pub settings: Settings,
+    pub caps: QueueCaps,
+}
+
+/// One frame's accepted geometry resolved from a pinned revision.
+#[derive(Clone, Debug)]
+pub struct ResolvedFrameShapes {
+    pub key: FrameKey,
+    pub shapes: Vec<ShapeForRender>,
+    /// Review markers attached to this frame (advisory; never rendered as
+    /// redaction).
+    pub review_markers: Vec<String>,
+}
+
+/// Fast frame shape resolver with pre-fetched suppressions and display size
+/// (hoisted once per export job instead of re-querying SQLite per frame).
+fn shapes_for_frame_cached(
+    snapshot: &blurcue_project::snapshot::Snapshot,
+    key: FrameKey,
+    effect: crate::pipeline::EffectForRender,
+    margin: f32,
+    suppressions: &[blurcue_domain::Suppression],
+    (dw, dh): (u32, u32),
+) -> Result<Vec<ShapeForRender>, EngineError> {
+    let observations = snapshot.observations_at(key).map_err(EngineError::from)?;
+    let mut shapes = Vec::with_capacity(observations.len());
+    for obs in observations {
+        let idx = FrameIndex(obs.frame.index.0);
+        if suppressions
+            .iter()
+            .any(|s| s.track == obs.track && idx >= s.from && idx <= s.to)
+        {
+            continue; // explicit user decision: no redaction on this span
+        }
+        let rect = obs.rect.grow(margin);
+        let mask = obs.mask.and_then(|id| snapshot.mask(id).ok().flatten());
+        shapes.push(ShapeForRender {
+            rect_px: rect.to_pixel(dw, dh).into_tuple(),
+            mask: mask.map(|m| (m.bounds.into_tuple(), m.width, m.height, m.data.clone())),
+            effect,
+        });
+    }
+    Ok(shapes)
+}
+
+/// Query accepted shapes for one frame from a pinned snapshot. Shared by
+/// preview (single frames) and export (all frames) so both agree.
+pub fn shapes_for_frame(
+    snapshot: &blurcue_project::snapshot::Snapshot,
+    key: FrameKey,
+    effect: crate::pipeline::EffectForRender,
+    margin: f32,
+) -> Result<ResolvedFrameShapes, EngineError> {
+    let suppressions = snapshot.suppressions().map_err(EngineError::from)?;
+    let display_size = snapshot_display_size(snapshot)?;
+    let shapes =
+        shapes_for_frame_cached(snapshot, key, effect, margin, &suppressions, display_size)?;
+    let mut markers = Vec::new();
+    // Stale coverage on this frame is advisory in previews (the export
+    // itself refuses outright): surface it wherever the frame is inspected.
+    for span in snapshot.stale_spans().map_err(EngineError::from)? {
+        if key.index.0 >= span.from.0 && key.index.0 <= span.to.0 {
+            markers.push(format!(
+                "stale coverage (track {} predates the seed edit)",
+                span.track.0
+            ));
+        }
+    }
+    Ok(ResolvedFrameShapes {
+        key,
+        shapes,
+        review_markers: markers,
+    })
+}
+
+pub(crate) fn snapshot_display_size(
+    snapshot: &blurcue_project::snapshot::Snapshot,
+) -> Result<(u32, u32), EngineError> {
+    let source = snapshot.source().map_err(EngineError::from)?;
+    let tf = blurcue_domain::DisplayTransform::new(
+        source.orientation,
+        source.coded_width,
+        source.coded_height,
+    );
+    Ok(tf.display_size())
+}
+
+/// Scale configured redaction strength from the 1080p reference height to the
+/// target display height while preserving visible redaction on low-res clips.
+pub(crate) fn effect_for_display_height(
+    render: &crate::settings::RenderSettings,
+    display_height: u32,
+) -> crate::pipeline::EffectForRender {
+    let scale = (display_height as f32 / 1080.0).max(1.0);
+    match render.effect {
+        crate::settings::EffectChoice::Blur => {
+            let radius_px = if render.blur_radius_px == 0 {
+                0
+            } else {
+                ((render.blur_radius_px as f32 * scale).round() as u32).max(1)
+            };
+            crate::pipeline::EffectForRender::Blur { radius_px }
+        }
+        crate::settings::EffectChoice::Pixelate => {
+            let block_px = if render.pixelate_block_px == 0 {
+                0
+            } else {
+                ((render.pixelate_block_px as f32 * scale).round() as u32).max(2)
+            };
+            crate::pipeline::EffectForRender::Pixelate { block_px }
+        }
+        crate::settings::EffectChoice::Blackout => crate::pipeline::EffectForRender::Blackout,
+    }
+}
+
+/// Human-readable list of stale ranges: `track 3 frames 11–14, 16–19`.
+pub fn format_stale_ranges(ranges: &[blurcue_domain::StaleSpan]) -> String {
+    ranges
+        .iter()
+        .map(|s| {
+            if s.from == s.to {
+                format!("track {} frame {}", s.track.0, s.from.0)
+            } else {
+                format!("track {} frames {}–{}", s.track.0, s.from.0, s.to.0)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Reviewed export runner. Performs zero inference; every source frame is
+/// decoded in one forward pass, its accepted shapes composited, and the
+/// result encoded with source timing and audio.
+pub fn run_reviewed_export(
+    opts: RenderOptions,
+    cancel: CancelFlag,
+    trace: Arc<PipelineTrace>,
+) -> Result<crate::jobs::JobReceipt, EngineError> {
+    // Pin the revision: snapshot at submission time. A concurrent edit afterwards
+    // produces a newer revision on the live document — the snapshot is frozen.
+    let doc = blurcue_project::ProjectDocument::open(&opts.project_path)?;
+    let revision = doc.head_revision()?;
+    let snapshot = doc.snapshot()?;
+    // Gate BEFORE any output is written: derived frames whose committed
+    // coverage predates the seed edit they depend on must never silently
+    // reach a reviewed export. The exact ranges are named so the user can
+    // finish the pending work (retrack) or review them.
+    let stale = snapshot.stale_spans().map_err(EngineError::from)?;
+    if !stale.is_empty() {
+        return Err(EngineError::StaleCoverage(format_stale_ranges(&stale)));
+    }
+    let source = snapshot.source().map_err(EngineError::from)?;
+
+    let mut reader = SourceReader::open(&source.path)?;
+    let video = reader.probe().video.clone().ok_or_else(|| {
+        EngineError::Media(blurcue_media::MediaError::UnsupportedInput(
+            "no video stream".into(),
+        ))
+    })?;
+
+    let mut writer = blurcue_media::OutputWriter::create(
+        &opts.output_video,
+        blurcue_media::EncoderConfig {
+            width: video.display_width,
+            height: video.display_height,
+            time_base: video.time_base,
+            crf: opts.settings.export.video_crf,
+            preset: opts.settings.export.video_preset.clone(),
+            audio: if reader.probe().audio_streams.is_empty() {
+                blurcue_media::AudioMuxPlan::None
+            } else {
+                let mut plans = Vec::new();
+                for a in &reader.probe().audio_streams {
+                    plans.push(reader.audio_copy_plan(a.stream_index)?);
+                }
+                blurcue_media::AudioMuxPlan::Copy(plans)
+            },
+        },
+    )?;
+
+    let compositor = Compositor::new();
+    let suppressions = snapshot.suppressions().map_err(EngineError::from)?;
+    let display_size = snapshot_display_size(&snapshot)?;
+    let effect = effect_for_display_height(&opts.settings.render, display_size.1);
+    let mut frames_written = 0u64;
+    let mut audio_written = 0u64;
+
+    // One forward decode per export; presentation order preserved.
+    let result = loop {
+        if cancel.is_cancelled() {
+            break Err(EngineError::Cancelled);
+        }
+        for pkt in reader.take_audio_packets() {
+            writer
+                .write_audio_packet(&pkt, pkt.pts)
+                .map_err(EngineError::from)?;
+            audio_written += 1;
+        }
+        match reader.next_video() {
+            Ok(Some(frame)) => {
+                trace.decode_deliveries.fetch_add(1, Ordering::SeqCst);
+                let shapes = shapes_for_frame_cached(
+                    &snapshot,
+                    frame.key,
+                    effect,
+                    opts.settings.detector.box_margin,
+                    &suppressions,
+                    display_size,
+                )?;
+                trace.analysis_completions.fetch_add(1, Ordering::SeqCst);
+                let pixels = composite_frame(&compositor, &frame, &shapes)?;
+                writer
+                    .write_video(
+                        &blurcue_media::FramePixels::new(
+                            pixels,
+                            frame.pixels.width(),
+                            frame.pixels.height(),
+                            frame.pixels.stride(),
+                        )?,
+                        frame.time.pts,
+                    )
+                    .map_err(EngineError::from)?;
+                trace.encoder_submissions.fetch_add(1, Ordering::SeqCst);
+                if !trace.encode_started.swap(true, Ordering::SeqCst) {
+                    trace
+                        .first_encoded_frame
+                        .store(frame.index.0 as u64, Ordering::SeqCst);
+                }
+                frames_written += 1;
+            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(EngineError::Media(e)),
+        }
+    };
+
+    match result {
+        Ok(()) => {
+            writer.finalize().map_err(EngineError::from)?;
+            let hash = super::direct::sha256_of(&opts.output_video)?;
+            Ok(crate::jobs::JobReceipt {
+                kind: crate::jobs::JobKind::Render,
+                outputs: vec![opts.output_video.clone()],
+                output_sha256: vec![hash],
+                frames_written,
+                audio_packets_written: audio_written,
+                revision: Some(revision.0),
+                job_tag: format!("render-rev{}", revision.0),
+                detector_schedule: None, // zero inference: pure render
+            })
+        }
+        Err(e) => {
+            drop(writer); // Drop discards the staged temp file (no rename on drop).
+            Err(e)
+        }
+    }
+}
+
+/// Composite one decoded frame with resolved shapes; the shared CPU
+/// reference compositor guarantees preview/export equality.
+fn composite_frame(
+    compositor: &Compositor,
+    frame: &DecodedVideoFrame,
+    shapes: &[ShapeForRender],
+) -> Result<Vec<u8>, EngineError> {
+    let mut pixels = frame.pixels.as_slice().to_vec();
+    let resolved: Vec<ResolvedShape> = shapes
+        .iter()
+        .filter_map(|s| {
+            Some(ResolvedShape {
+                rect_px: blurcue_domain::PixelRect::new(
+                    s.rect_px.0,
+                    s.rect_px.1,
+                    s.rect_px.2,
+                    s.rect_px.3,
+                )
+                .ok()?,
+                mask: s.mask.as_ref().and_then(|(b, _w, _h, data)| {
+                    Some(
+                        blurcue_domain::RoiMask::new(
+                            blurcue_domain::PixelRect::new(b.0, b.1, b.2, b.3).ok()?,
+                            data.clone(),
+                        )
+                        .expect("validated mask from project store"),
+                    )
+                }),
+                effect: match s.effect {
+                    crate::pipeline::EffectForRender::Blur { radius_px } => {
+                        RedactEffect::Blur { radius_px }
+                    }
+                    crate::pipeline::EffectForRender::Pixelate { block_px } => {
+                        RedactEffect::Pixelate { block_px }
+                    }
+                    crate::pipeline::EffectForRender::Blackout => RedactEffect::Blackout,
+                },
+            })
+        })
+        .collect();
+    {
+        let mut buf = crate::compositor::FrameBuf::new(
+            &mut pixels,
+            frame.pixels.width(),
+            frame.pixels.height(),
+        );
+        compositor.apply(&mut buf, &resolved);
+    }
+    Ok(pixels)
+}
+
+/// Preview: composited pixels for ONE frame at the pinned snapshot (review
+/// overlays off). Uses the same resolved-shape path as export.
+pub fn preview_frame(
+    snapshot: &blurcue_project::snapshot::Snapshot,
+    reader: &mut SourceReader,
+    key: FrameKey,
+    settings: &Settings,
+) -> Result<blurcue_media::FramePixels, EngineError> {
+    let display_size = snapshot_display_size(snapshot)?;
+    let effect = effect_for_display_height(&settings.render, display_size.1);
+    let resolved = shapes_for_frame(snapshot, key, effect, settings.detector.box_margin)?;
+    reader.seek_presentation(key.index)?;
+    let frame = reader
+        .next_video()?
+        .ok_or_else(|| EngineError::Job(format!("frame {} beyond EOF", key.index.0)))?;
+    let compositor = Compositor::new();
+    let pixels = composite_frame(&compositor, &frame, &resolved.shapes)?;
+    Ok(blurcue_media::FramePixels::new(
+        pixels,
+        frame.pixels.width(),
+        frame.pixels.height(),
+        frame.pixels.stride(),
+    )?)
+}

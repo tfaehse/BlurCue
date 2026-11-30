@@ -1,0 +1,35 @@
+BlurCue Desktop — bundled GPU runtime components (Windows candidate builds
+that enable the CUDA execution provider)
+
+This installer may redistribute the following user-space GPU runtime
+components next to blurcue-desktop.exe. They are optional at runtime: the
+application starts and runs CPU box mode when they or a compatible NVIDIA
+driver (CUDA 13 support, R580 branch or newer) are absent.
+
+1. ONNX Runtime CUDA execution provider
+   - Files: onnxruntime_providers_cuda.dll, onnxruntime_providers_shared.dll
+   - Source: pyke.io prebuilt ONNX Runtime 1.31.0 distribution, downloaded at
+     build time by ort-sys 2.0.0-rc.15 ("download-binaries"); hash-pinned.
+   - License: MIT License. Copyright (c) Microsoft Corporation. Upstream:
+     https://github.com/microsoft/onnxruntime
+
+2. CUDA 13 user-space runtime libraries (NVIDIA pip wheels, pinned versions):
+   - nvidia-cuda-runtime 13.5.37        (cudart64_13.dll)
+   - nvidia-cuda-nvrtc   13.5.37        (nvrtc64_130_0.dll)
+   - nvidia-nvjitlink    13.5.37        (nvJitLink_64_13.dll)
+   - nvidia-cublas      13.10.0.20      (cublas64_13.dll, cublasLt64_13.dll)
+   - nvidia-cufft       12.5.0.14       (cufft64_*.dll)
+   - nvidia-curand      10.4.5.25       (curand64_10.dll)
+   - nvidia-cudnn-cu13   9.28.1.4       (cudnn64_9.dll and cudnn_*64_9*.dll)
+   - License: NVIDIA software contains code from cuDNN and cuBLAS/other CUDA
+     components under the NVIDIA Proprietary software license agreement and
+     the NVIDIA CUDA toolkit end-user license; the per-wheel license text
+     shipped with this installer (resources\licenses\gpu-runtime\) governs
+     redistribution. NVIDIA driver requirement: R580 or newer.
+   - Upstream: https://pypi.org/project/nvidia-cudnn-cu13/ and the
+     corresponding nvidia-* wheel pages.
+
+Per-component license texts as shipped by the wheels are installed under
+resources\licenses\gpu-runtime\. BlurCue itself is Apache-2.0; see the
+LICENSE file. The ONNX Runtime core is statically linked (MIT); FFmpeg and
+its codec libraries are covered by the notices accompanying this installer.

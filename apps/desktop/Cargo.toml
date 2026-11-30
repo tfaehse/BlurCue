@@ -1,0 +1,34 @@
+[package]
+name = "blurcue-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "BlurCue Desktop: native video anonymization editor."
+
+[[bin]]
+name = "blurcue-desktop"
+path = "src/main.rs"
+
+[features]
+# Accelerator forwarding: desktop -> engine -> inference -> ort execution
+# providers. `--features cuda` targets Windows/Linux NVIDIA; `--features coreml`
+# targets macOS Apple silicon. Absence of runtime libraries keeps base startup
+# usable in CPU box mode.
+cuda = ["blurcue-engine/cuda"]
+coreml = ["blurcue-engine/coreml"]
+
+[dependencies]
+blurcue-engine = { workspace = true }
+blurcue-domain = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+rfd = { workspace = true }
+image = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

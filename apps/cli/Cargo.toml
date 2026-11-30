@@ -1,0 +1,20 @@
+[package]
+name = "blurcue-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Optional file-batch adapter over the BlurCue direct-export engine."
+
+[[bin]]
+name = "blurcue-cli"
+path = "src/main.rs"
+
+[dependencies]
+blurcue-engine = { workspace = true }
+blurcue-domain = { workspace = true }
+clap = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }

@@ -1,0 +1,706 @@
+//! Device/provider selection, probing and strict-mode acceleration.
+//!
+//! A requested accelerator is a hard requirement, never a silent fallback:
+//! [`load_with_device`] returns [`InferenceError::DeviceUnavailable`] when a
+//! CUDA/CoreML request cannot be satisfied by this build or this machine.
+//! `Auto` is the only policy that may settle for CPU.
+
+#[cfg(any(feature = "cuda", feature = "coreml"))]
+use ort::ep;
+#[cfg(any(feature = "cuda", feature = "coreml"))]
+use ort::ep::ExecutionProvider;
+use ort::session::builder::SessionBuilder;
+
+use crate::{InferenceError, InferenceResult};
+
+/// Which acceleration the caller wants for a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceChoice {
+    /// CPU execution provider.
+    Cpu,
+    /// NVIDIA CUDA execution provider (Windows/Linux builds compiled with the
+    /// `cuda` feature).
+    Cuda { device_id: u32 },
+    /// Apple CoreML execution provider (macOS builds compiled with the
+    /// `coreml` feature).
+    CoreMl {
+        /// Optional cap on compute units. `None` uses the provider default
+        /// (all compatible units); `Some(0)` restricts to CPU only; other
+        /// values map to the closest supported CoreML profile.
+        max_compute_units: Option<u32>,
+    },
+    /// Prefer the fastest available accelerator, fall back to CPU.
+    Auto,
+}
+
+/// Report of what a session (or the machine, for [`probe_devices`]) actually
+/// uses, surfaced to diagnostics and the F08 acceleration gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceReport {
+    /// The choice that was requested.
+    pub requested: DeviceChoice,
+    /// ONNX Runtime execution provider actually backing the session.
+    pub actual_provider: String,
+    /// True when the provider is an accelerator (not plain CPU).
+    pub accelerated: bool,
+    /// Human-readable detail (probe results, fallback reasons, caveats).
+    pub detail: String,
+}
+
+impl DeviceChoice {
+    /// True when this choice names an accelerator rather than CPU/Auto.
+    pub fn is_strict(self) -> bool {
+        matches!(
+            self,
+            DeviceChoice::Cuda { .. } | DeviceChoice::CoreMl { .. }
+        )
+    }
+}
+
+/// The process-wide ONNX Runtime environment (ort allows exactly one per
+/// process). Every session builder is created from this shared environment.
+pub(crate) fn ort_environment() -> &'static ort::environment::Environment {
+    static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| ort::environment::init().build().expect("ort environment"))
+}
+
+/// List the devices this build and machine can offer.
+///
+/// CPU is always present. Accelerators appear when their ort feature is
+/// compiled into this binary AND their runtime dependency can be loaded;
+/// `detail` explains what was measured. This probe does not execute a model —
+/// [`load_with_device`] (via `load_detector`) performs the authoritative
+/// graph-level check.
+pub fn probe_devices() -> Vec<DeviceReport> {
+    let mut reports = vec![DeviceReport {
+        requested: DeviceChoice::Cpu,
+        actual_provider: "CPUExecutionProvider".into(),
+        accelerated: false,
+        detail: "always available".into(),
+    }];
+
+    #[cfg(feature = "cuda")]
+    {
+        let (available, detail) = cuda_runtime_probe();
+        reports.push(DeviceReport {
+            requested: DeviceChoice::Cuda { device_id: 0 },
+            actual_provider: if available {
+                "CUDAExecutionProvider".into()
+            } else {
+                "CPUExecutionProvider".into()
+            },
+            accelerated: available,
+            detail,
+        });
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        reports.push(DeviceReport {
+            requested: DeviceChoice::Cuda { device_id: 0 },
+            actual_provider: "CPUExecutionProvider".into(),
+            accelerated: false,
+            detail: "cuda feature not compiled into this build".into(),
+        });
+    }
+
+    #[cfg(feature = "coreml")]
+    {
+        let available = ep::CoreML::is_available().unwrap_or(false);
+        reports.push(DeviceReport {
+            requested: DeviceChoice::CoreMl {
+                max_compute_units: None,
+            },
+            actual_provider: "CoreMLExecutionProvider".into(),
+            accelerated: available,
+            detail: if available {
+                "CoreML runtime loadable; graph-level support verified at session load".into()
+            } else {
+                "CoreML feature compiled in, but CoreML is not usable on this machine".into()
+            },
+        });
+    }
+    #[cfg(not(feature = "coreml"))]
+    {
+        reports.push(DeviceReport {
+            requested: DeviceChoice::CoreMl {
+                max_compute_units: None,
+            },
+            actual_provider: "CPUExecutionProvider".into(),
+            accelerated: false,
+            detail: "coreml feature not compiled into this build".into(),
+        });
+    }
+
+    reports
+}
+
+/// Map a CoreML compute-unit cap to the provider's preset profiles.
+#[cfg(feature = "coreml")]
+fn coreml_compute_units(max: Option<u32>) -> (ep::coreml::ComputeUnits, String) {
+    use ep::coreml::ComputeUnits;
+    match max {
+        None => (ComputeUnits::All, "all compatible units (default)".into()),
+        Some(0) => (ComputeUnits::CPUOnly, "cap 0 -> CPU only".into()),
+        Some(1) => (ComputeUnits::CPUOnly, "cap 1 -> CPU only".into()),
+        Some(n) => (
+            ComputeUnits::All,
+            format!("cap {n} units requested; provider presets use All"),
+        ),
+    }
+}
+
+/// Register the requested execution provider(s) on a session builder.
+///
+/// Returns the builder carrying the registered provider plus the report of
+/// what will actually back the session. Strict choices return
+/// [`InferenceError::DeviceUnavailable`] instead of falling back to CPU.
+///
+/// Diagnostics hooks (documented, opt-in via environment):
+/// * `BLURCUE_ORT_PROFILE_DIR` — when set, sessions write ONNX Runtime's
+///   JSON execution profile (per-node timings + partition events) into that
+///   directory. Used by the Apple-silicon measurement harness and installed
+///   diagnostics; unset in production.
+pub(crate) fn apply_device(
+    builder: SessionBuilder,
+    choice: DeviceChoice,
+) -> InferenceResult<(SessionBuilder, DeviceReport)> {
+    // Profiling hook FIRST so every provider path below inherits it.
+    let builder = match std::env::var_os("BLURCUE_ORT_PROFILE_DIR") {
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join(format!(
+                "ort-profile-{}-{}.json",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            builder
+                .with_profiling(file)
+                .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?
+        }
+        None => builder,
+    };
+    apply_device_provider(builder, choice)
+}
+
+fn apply_device_provider(
+    builder: SessionBuilder,
+    choice: DeviceChoice,
+) -> InferenceResult<(SessionBuilder, DeviceReport)> {
+    match choice {
+        DeviceChoice::Cpu => Ok((
+            builder,
+            DeviceReport {
+                requested: choice,
+                actual_provider: "CPUExecutionProvider".into(),
+                accelerated: false,
+                detail: "CPU session".into(),
+            },
+        )),
+        DeviceChoice::Cuda { device_id } => {
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = device_id;
+                Err(InferenceError::DeviceUnavailable(
+                    "CUDA requested but this build was not compiled with the cuda feature".into(),
+                ))
+            }
+            #[cfg(feature = "cuda")]
+            {
+                if !ep::CUDA::is_available()
+                    .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?
+                {
+                    return Err(InferenceError::DeviceUnavailable(
+                        "CUDA requested but the CUDA runtime libraries failed to load".into(),
+                    ));
+                }
+                // SameAsRequested: the default NextPowerOfTwo strategy
+                // over-reserves the arena by up to 2x, which OOMs a 12 GiB
+                // GPU on the SAM multiplex profile (bundle-measured peak
+                // 11.94 GiB; measured on the RTX 3060 reference machine).
+                // The explicit gpu_mem_limit overrides the runtime's default
+                // arena ceiling, which on this stack stalls the arena near
+                // 5.3 GiB while >6 GiB stays free (measured).
+                let cuda = ep::CUDA::default()
+                    .with_device_id(device_id as i32)
+                    .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+                    .with_memory_limit(10 * 1024 * 1024 * 1024)
+                    .build();
+                // A registered-but-unloadable provider (e.g. the CUDA EP
+                // dll missing beside the runtime) must FAIL the commit, not
+                // silently run on CPU while the report claims acceleration:
+                // `GetAvailableProviders` lists what the runtime COMPILED
+                // IN, which is exactly what is_available() returns, so the
+                // commit itself is the only honest gate.
+                let builder = builder
+                    .with_execution_providers([cuda])
+                    .and_then(|b| b.with_disable_cpu_fallback())
+                    .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?;
+                Ok((
+                    builder,
+                    DeviceReport {
+                        requested: choice,
+                        actual_provider: "CUDAExecutionProvider".into(),
+                        accelerated: true,
+                        detail: format!(
+                            "CUDA EP registered on device {device_id} (arena: same-as-requested; \
+                             CPU-EP fallback disabled); provider failure at session commit is a \
+                             hard error"
+                        ),
+                    },
+                ))
+            }
+        }
+        DeviceChoice::CoreMl { max_compute_units } => {
+            #[cfg(not(feature = "coreml"))]
+            {
+                let _ = max_compute_units;
+                Err(InferenceError::DeviceUnavailable(
+                    "CoreML requested but this build was not compiled with the coreml feature"
+                        .into(),
+                ))
+            }
+            #[cfg(feature = "coreml")]
+            {
+                if !ep::CoreML::is_available()
+                    .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?
+                {
+                    return Err(InferenceError::DeviceUnavailable(
+                        "CoreML requested but CoreML is not usable on this machine".into(),
+                    ));
+                }
+                let (units, units_detail) = coreml_compute_units(max_compute_units);
+                let coreml = ep::CoreML::default()
+                    .with_compute_units(units)
+                    .with_static_input_shapes(true)
+                    .build();
+                let builder = builder
+                    .with_execution_providers([coreml])
+                    .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?;
+                Ok((
+                    builder,
+                    DeviceReport {
+                        requested: choice,
+                        actual_provider: "CoreMLExecutionProvider".into(),
+                        accelerated: true,
+                        detail: format!("CoreML EP registered ({units_detail})"),
+                    },
+                ))
+            }
+        }
+        DeviceChoice::Auto => {
+            // Accelerator preference is a compile-time chain: CUDA first,
+            // then CoreML, then CPU. Without accelerator features this branch
+            // is pure CPU.
+            #[cfg(not(any(feature = "cuda", feature = "coreml")))]
+            {
+                Ok((
+                    builder,
+                    DeviceReport {
+                        requested: choice,
+                        actual_provider: "CPUExecutionProvider".into(),
+                        accelerated: false,
+                        detail: "auto: no accelerator feature compiled in, using CPU".into(),
+                    },
+                ))
+            }
+            #[cfg(any(feature = "cuda", feature = "coreml"))]
+            {
+                // Mutated only on non-macos accelerator branches.
+                #[allow(unused_mut)]
+                let mut registered: Vec<ep::ExecutionProviderDispatch> = Vec::new();
+                let mut detail = String::from("auto: ");
+                #[allow(unused_mut)]
+                let mut accelerated = false;
+                #[cfg(feature = "cuda")]
+                if cuda_runtime_probe().0 {
+                    registered.push(
+                        ep::CUDA::default()
+                            .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+                            .build(),
+                    );
+                    detail.push_str("CUDA preferred; ");
+                    accelerated = true;
+                }
+                // MEASURED AUTO DEFAULT (Apple silicon): generic sessions
+                // settle for CPU. On the M1 Max reference machine CoreML
+                // measured SLOWER than CPU for 3 of 4 workloads (detection
+                // 148 vs 124 ms p50; tracker 52 vs 46; decoder 69 vs 23 —
+                // only the EfficientViT encoder wins, and it is assigned
+                // per-graph inside the segmentation session). Auto therefore
+                // does not blanket-register CoreML on darwin; the strict
+                // CoreMl choice remains available and the segmentation
+                // encoder uses it under Auto.
+                #[cfg(all(feature = "coreml", not(feature = "cuda"), target_os = "macos"))]
+                if !accelerated {
+                    detail.push_str(
+                        "CPU selected by measured default: CoreML measured \
+                         slower than CPU for detection/tracking/decode on this \
+                         platform (the segmentation encoder uses CoreML \
+                         per-graph under Auto); strict CoreMl remains available; ",
+                    );
+                }
+                #[cfg(all(feature = "coreml", not(target_os = "macos")))]
+                if !accelerated && ep::CoreML::is_available().unwrap_or(false) {
+                    registered.push(ep::CoreML::default().build());
+                    detail.push_str("CoreML preferred; ");
+                    accelerated = true;
+                }
+                if !accelerated {
+                    detail.push_str("no accelerator available, using CPU");
+                }
+                let builder = if registered.is_empty() {
+                    builder
+                } else {
+                    // NOTE: no `disable_cpu_ep_fallback` here. Real graphs
+                    // legitimately keep some nodes on the CPU EP (ops with
+                    // no CUDA kernel — e.g. Resize in EfficientViT-SAM), so
+                    // the flag would refuse whole graphs that are FINE. The
+                    // honesty gate for Auto is post-commit instead:
+                    // [`cuda_provider_library_loaded`] proves the provider
+                    // actually initialized (finalize_accelerated_report).
+                    builder
+                        .with_execution_providers(registered)
+                        .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?
+                };
+                Ok((
+                    builder,
+                    DeviceReport {
+                        requested: choice,
+                        actual_provider: if accelerated {
+                            "accelerated (CUDA/CoreML ExecutionProvider)".into()
+                        } else {
+                            "CPUExecutionProvider".into()
+                        },
+                        accelerated,
+                        detail,
+                    },
+                ))
+            }
+        }
+    }
+}
+
+/// CoreML provider availability for per-graph assignments under Auto.
+#[cfg(feature = "coreml")]
+pub fn coreml_available() -> bool {
+    ep::CoreML::is_available().unwrap_or(false)
+}
+#[cfg(not(feature = "coreml"))]
+pub fn coreml_available() -> bool {
+    false
+}
+
+/// Honest runtime probe for CUDA availability: `ep::CUDA::is_available()`
+/// only checks whether ORT was compiled with CUDA support, NOT whether an
+/// NVIDIA driver or the CUDA provider libraries are actually present.
+#[cfg(feature = "cuda")]
+pub fn cuda_runtime_probe() -> (bool, String) {
+    if !ep::CUDA::is_available().unwrap_or(false) {
+        return (
+            false,
+            "CUDA execution provider is not available in this ONNX Runtime build".into(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        if !windows_nvcuda_loadable() {
+            return (
+                false,
+                "CUDA compiled in, but no NVIDIA driver (nvcuda.dll) is present on this machine"
+                    .into(),
+            );
+        }
+        let provider_present = cuda_provider_library_loaded()
+            || std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                .is_some_and(|dir| {
+                    dir.join("onnxruntime_providers_cuda.dll").is_file()
+                        && dir.join("onnxruntime_providers_shared.dll").is_file()
+                });
+        if !provider_present {
+            return (
+                false,
+                "NVIDIA driver present, but ONNX Runtime CUDA provider DLLs are not installed beside the executable"
+                    .into(),
+            );
+        }
+        (
+            true,
+            "CUDA runtime loadable (NVIDIA driver + provider DLLs present); graph-level support verified at session load"
+                .into(),
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !std::path::Path::new("/dev/nvidiactl").exists() {
+            return (
+                false,
+                "CUDA compiled in, but no NVIDIA driver (/dev/nvidiactl) is present on this machine"
+                    .into(),
+            );
+        }
+        let provider_present = cuda_provider_library_loaded()
+            || std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                .is_some_and(|dir| dir.join("libonnxruntime_providers_cuda.so").is_file());
+        if !provider_present {
+            return (
+                false,
+                "NVIDIA driver present, but libonnxruntime_providers_cuda.so is not loaded or bundled"
+                    .into(),
+            );
+        }
+        (
+            true,
+            "CUDA runtime loadable (NVIDIA driver + provider library present); graph-level support verified at session load"
+                .into(),
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        (false, "CUDA is not supported on this platform".into())
+    }
+}
+
+/// True when the system NVIDIA CUDA driver (`nvcuda.dll`) can be loaded.
+#[cfg(all(feature = "cuda", windows))]
+fn windows_nvcuda_loadable() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn FreeLibrary(module: *mut core::ffi::c_void) -> i32;
+    }
+    let wide: Vec<u16> = "nvcuda.dll\0".encode_utf16().collect();
+    unsafe {
+        let h = LoadLibraryW(wide.as_ptr());
+        if h.is_null() {
+            false
+        } else {
+            FreeLibrary(h);
+            true
+        }
+    }
+}
+
+/// True when the ONNX Runtime CoreML provider library is actually LOADED in
+/// this process (the macOS honesty gate mirroring
+/// [`cuda_provider_library_loaded`]: registration alone is not proof).
+#[cfg(target_os = "macos")]
+pub fn coreml_provider_library_loaded() -> bool {
+    unsafe extern "C" {
+        fn _dyld_image_count() -> u32;
+        fn _dyld_get_image_name(image_index: u32) -> *const std::ffi::c_char;
+    }
+    let count = unsafe { _dyld_image_count() };
+    for i in 0..count {
+        let name = unsafe { _dyld_get_image_name(i) };
+        if name.is_null() {
+            continue;
+        }
+        let cstr = unsafe { std::ffi::CStr::from_ptr(name) };
+        if let Ok(s) = cstr.to_str() {
+            if s.contains("onnxruntime_providers_coreml") || s.contains("Espresso") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when the ONNX Runtime CUDA provider library is actually LOADED in
+/// this process. `GetAvailableProviders` lists what the runtime COMPILED
+/// IN — useless for honesty — but a session can only run nodes on the CUDA
+/// EP after ORT has loaded `onnxruntime_providers_cuda.dll` into the
+/// process, so module residency IS the post-commit placement proof.
+pub fn cuda_provider_library_loaded() -> bool {
+    #[cfg(windows)]
+    {
+        let needle: Vec<u16> = "onnxruntime_providers_cuda".encode_utf16().collect();
+        // Toolhelp32 module snapshot of the CURRENT process.
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct ModuleEntry {
+            dw_size: u32,
+            th32_module_id: u32,
+            th32_process_id: u32,
+            glblcnt_usage: u32,
+            proccnt_usage: u32,
+            mod_base_addr: *mut u8,
+            mod_base_size: u32,
+            h_module: *mut u8,
+            sz_module: [u16; 256],
+            sz_exe_path: [u16; 260],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut core::ffi::c_void;
+            fn Module32FirstW(snapshot: *mut core::ffi::c_void, entry: *mut ModuleEntry) -> i32;
+            fn Module32NextW(snapshot: *mut core::ffi::c_void, entry: *mut ModuleEntry) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        const TH32CS_SNAPMODULE: u32 = 0x8;
+        const INVALID_HANDLE: *mut core::ffi::c_void = -1isize as *mut _;
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+            if snapshot == INVALID_HANDLE || snapshot.is_null() {
+                return false;
+            }
+            let mut entry: ModuleEntry = core::mem::zeroed();
+            entry.dw_size = core::mem::size_of::<ModuleEntry>() as u32;
+            let mut found = false;
+            if Module32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let name_len = entry
+                        .sz_module
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.sz_module.len());
+                    if entry.sz_module[..name_len]
+                        .iter()
+                        .map(|&c| if (65..=90).contains(&c) { c + 32 } else { c })
+                        .collect::<Vec<u16>>()
+                        .windows(needle.len())
+                        .any(|w| w == needle.as_slice())
+                    {
+                        found = true;
+                        break;
+                    }
+                    if Module32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snapshot);
+            found
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        maps.lines()
+            .any(|l| l.contains("onnxruntime_providers_cuda"))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Post-commit honesty gate for ACCELERATED reports: if the CUDA provider
+/// library is not resident, the session is running on CPU regardless of
+/// what was registered — rewrite the report so no receipt ever claims GPU
+/// execution that did not happen. Idempotent on CPU reports.
+pub fn finalize_accelerated_report(mut report: DeviceReport) -> DeviceReport {
+    if report.accelerated
+        && matches!(
+            report.requested,
+            DeviceChoice::Cuda { .. } | DeviceChoice::Auto
+        )
+        && !cuda_provider_library_loaded()
+    {
+        report.accelerated = false;
+        report.actual_provider = "CPUExecutionProvider".into();
+        report.detail.push_str(
+            "; honest-report correction: the CUDA provider library never loaded, \
+             the session is on CPU",
+        );
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_lists_cpu_and_reports_accelerator_state() {
+        let reports = probe_devices();
+        assert_eq!(reports[0].actual_provider, "CPUExecutionProvider");
+        assert!(!reports[0].accelerated);
+        for r in &reports[1..] {
+            assert!(r.requested.is_strict());
+            // An uncompiled feature must never claim acceleration.
+            assert!(
+                !r.accelerated || r.detail.contains("loadable") || r.detail.contains("registered")
+            );
+        }
+    }
+
+    #[test]
+    fn strict_choices_are_flagged() {
+        assert!(DeviceChoice::Cuda { device_id: 1 }.is_strict());
+        assert!(
+            DeviceChoice::CoreMl {
+                max_compute_units: None
+            }
+            .is_strict()
+        );
+        assert!(!DeviceChoice::Cpu.is_strict());
+        assert!(!DeviceChoice::Auto.is_strict());
+    }
+
+    #[test]
+    fn cpu_request_always_applies() {
+        let env = ort_environment();
+        let builder = ort::session::Session::builder(env).unwrap();
+        let (_builder, report) = apply_device(builder, DeviceChoice::Cpu).unwrap();
+        assert_eq!(report.actual_provider, "CPUExecutionProvider");
+        assert!(!report.accelerated);
+    }
+
+    #[test]
+    fn strict_request_without_feature_fails_explicitly() {
+        // This binary is built without the cuda/coreml ort features, so a
+        // strict request must fail with DeviceUnavailable (never fall back).
+        let env = ort_environment();
+        let builder = ort::session::Session::builder(env).unwrap();
+        let result = apply_device(builder, DeviceChoice::Cuda { device_id: 0 });
+        #[cfg(not(feature = "cuda"))]
+        {
+            let err = match result {
+                Err(err) => err,
+                Ok(_) => panic!("strict CUDA request must not succeed without the cuda feature"),
+            };
+            assert!(matches!(err, InferenceError::DeviceUnavailable(_)));
+            assert!(err.to_string().contains("cuda"));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            // On a CUDA-compiled build the outcome depends on the machine;
+            // both a report and a DeviceUnavailable error are acceptable, a
+            // silent fallback is not (the report would say CUDA only when the
+            // EP registered).
+            match result {
+                Ok((_b, report)) => assert!(report.accelerated),
+                Err(InferenceError::DeviceUnavailable(_)) => {}
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        // CoreML likewise.
+        let env = ort_environment();
+        let builder = ort::session::Session::builder(env).unwrap();
+        let result = apply_device(
+            builder,
+            DeviceChoice::CoreMl {
+                max_compute_units: None,
+            },
+        );
+        #[cfg(not(feature = "coreml"))]
+        match result {
+            Err(err) => assert!(matches!(err, InferenceError::DeviceUnavailable(_))),
+            Ok(_) => panic!("strict CoreML request must not succeed without the coreml feature"),
+        }
+        #[cfg(feature = "coreml")]
+        match result {
+            Ok((_b, report)) => assert!(report.accelerated),
+            Err(InferenceError::DeviceUnavailable(_)) => {}
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+}

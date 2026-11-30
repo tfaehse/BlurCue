@@ -1,0 +1,558 @@
+//! Engine settings: canonical schema for `config/desktop.toml` plus
+//! programmatic overrides. Settings freeze at job start (direct export pins
+//! them for the whole pass).
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub detector: DetectorSettings,
+    pub tracking: TrackingSettings,
+    /// UETrack-S visual recovery + propagation (pack-dependent).
+    pub recovery: RecoverySettings,
+    /// EfficientViT-SAM-L0 mask refinement (pack-dependent).
+    pub masks: MaskSettings,
+    pub render: RenderSettings,
+    pub export: ExportSettings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetectorSettings {
+    pub high_score_threshold: f32,
+    pub low_score_threshold: f32,
+    /// Class names selected for redaction ("face", "plate" default).
+    pub selected_classes: Vec<String>,
+    pub view_schedule: ViewSchedule,
+    pub merge_iou: f32,
+    pub box_margin: f32,
+    /// Which RF-DETR variant this job uses (`Auto` resolves at job start to
+    /// the installed-best detector: Large 704 -> Medium 576 -> Nano 384).
+    pub variant: DetectorVariantChoice,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetectorVariantChoice {
+    /// Prefer RF-DETR Large 704; fall back to an installed Medium 576 or Nano 384.
+    #[default]
+    Auto,
+    /// RF-DETR Large 704 only (pack `"detection"`, `models/detection`).
+    Large,
+    /// RF-DETR Medium 576 only (pack `"detection-medium"`, `models/detection-medium`).
+    Medium,
+    /// RF-DETR Nano 384 only (pack `"detection-nano"`, `models/detection-nano`).
+    Nano,
+}
+
+impl DetectorVariantChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DetectorVariantChoice::Auto => "auto",
+            DetectorVariantChoice::Large => "large",
+            DetectorVariantChoice::Medium => "medium",
+            DetectorVariantChoice::Nano => "nano",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(DetectorVariantChoice::Auto),
+            "large" => Some(DetectorVariantChoice::Large),
+            "medium" => Some(DetectorVariantChoice::Medium),
+            "nano" => Some(DetectorVariantChoice::Nano),
+            _ => None,
+        }
+    }
+
+    pub fn catalog_pack_id(self) -> &'static str {
+        match self {
+            DetectorVariantChoice::Auto | DetectorVariantChoice::Large => "detection",
+            DetectorVariantChoice::Medium => "detection-medium",
+            DetectorVariantChoice::Nano => "detection-nano",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewSchedule {
+    FullFrameOnly,
+    Auto {
+        tile_size_px: u32,
+        tile_overlap: f32,
+        min_full_frame_dim: u32,
+    },
+}
+
+impl From<ViewSchedule> for blurcue_inference::detector::ViewSchedule {
+    fn from(s: ViewSchedule) -> Self {
+        match s {
+            ViewSchedule::FullFrameOnly => Self::FullFrameOnly,
+            ViewSchedule::Auto {
+                tile_size_px,
+                tile_overlap,
+                min_full_frame_dim,
+            } => Self::Auto {
+                tile_size_px,
+                tile_overlap,
+                min_full_frame_dim,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackingSettings {
+    pub high_gate_distance: f32,
+    pub low_gate_distance: f32,
+    pub max_age_frames: u32,
+    pub min_hits: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackerVariantChoice {
+    /// Prefer UETrack-B; fall back to an installed UETrack-S explicitly.
+    #[default]
+    Auto,
+    /// UETrack-B only (missing pack → explicit download/import request).
+    Base,
+    /// UETrack-S only (low-resource comparison option).
+    Small,
+}
+
+impl TrackerVariantChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrackerVariantChoice::Auto => "auto",
+            TrackerVariantChoice::Base => "base",
+            TrackerVariantChoice::Small => "small",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(TrackerVariantChoice::Auto),
+            "base" => Some(TrackerVariantChoice::Base),
+            "small" => Some(TrackerVariantChoice::Small),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecoverySettings {
+    pub enabled: bool,
+    /// Bounded gap: recovery attempts stop after this many missed frames.
+    pub max_recovery_gap_frames: u32,
+    /// Minimum tracker confidence for an accepted recovery step.
+    pub min_confidence: f32,
+    /// Consecutive rejected attempts after which the ID retires for review.
+    pub max_failed_attempts: u32,
+    /// Until-loss walks stop when the view-clipped box collapses below this
+    /// fraction of the last accepted area at the frame edge (left the view).
+    pub min_visible_fraction: f32,
+    /// Until-loss walks stop when the box overlaps another track above this
+    /// IoU (merge / ID-switch risk).
+    pub max_cross_iou: f32,
+    /// Which UETrack variant this job uses. `Auto` resolves at job start to
+    /// the installed-best pack (Base preferred, Small the explicit
+    /// fallback); the RESOLVED variant is recorded back here so the
+    /// generation's settings hash captures the exact variant per job.
+    pub variant: TrackerVariantChoice,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskSettings {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderSettings {
+    pub effect: EffectChoice,
+    pub blur_radius_px: u32,
+    pub pixelate_block_px: u32,
+    pub review_overlays_default: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EffectChoice {
+    Blur,
+    Pixelate,
+    Blackout,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportSettings {
+    pub also_save_project: bool,
+    pub video_crf: u32,
+    pub video_preset: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            detector: DetectorSettings {
+                high_score_threshold: 0.35,
+                low_score_threshold: 0.10,
+                selected_classes: vec!["face".into(), "plate".into()],
+                view_schedule: ViewSchedule::Auto {
+                    tile_size_px: 1080,
+                    tile_overlap: 0.15,
+                    min_full_frame_dim: 1280,
+                },
+                merge_iou: 0.5,
+                box_margin: 0.0,
+                variant: DetectorVariantChoice::Auto,
+            },
+            tracking: TrackingSettings {
+                // Cost gates (1 - IoU), following upstream ByteTrack.
+                high_gate_distance: 0.8,
+                low_gate_distance: 0.5,
+                max_age_frames: 30,
+                min_hits: 3,
+            },
+            recovery: RecoverySettings {
+                enabled: true,
+                max_recovery_gap_frames: 45,
+                min_confidence: 0.10,
+                max_failed_attempts: 2,
+                min_visible_fraction: 0.35,
+                max_cross_iou: 0.7,
+                variant: TrackerVariantChoice::Auto,
+            },
+            masks: MaskSettings { enabled: true },
+            render: RenderSettings {
+                effect: EffectChoice::Blur,
+                blur_radius_px: 24,
+                pixelate_block_px: 24,
+                review_overlays_default: true,
+            },
+            export: ExportSettings {
+                also_save_project: false,
+                video_crf: 20,
+                video_preset: "veryfast".into(),
+            },
+        }
+    }
+}
+
+/// Serde mirror of the TOML schema. Unknown fields are an error in shipped
+/// configs (the file is canonical), but loader-level defaults apply when the
+/// file is missing entirely.
+#[derive(Deserialize, Debug, Default)]
+#[serde(default, deny_unknown_fields)]
+struct SettingsFile {
+    detector: Option<DetectorFile>,
+    tracking: Option<TrackingFile>,
+    recovery: Option<RecoveryFile>,
+    masks: Option<MasksFile>,
+    render: Option<RenderFile>,
+    export: Option<ExportFile>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+struct DetectorFile {
+    high_score_threshold: f32,
+    low_score_threshold: f32,
+    selected_classes: Vec<String>,
+    view_schedule: String,
+    tile_size: u32,
+    tile_overlap: f32,
+    /// Tiling engages only when the LONGER image edge strictly exceeds
+    /// this (px); the full-frame view alone runs at or below it.
+    min_full_frame_dim: u32,
+    merge_iou: f32,
+    box_margin: f32,
+    /// "auto" | "large" | "medium" | "nano" — which RF-DETR variant to use.
+    variant: String,
+}
+
+impl Default for DetectorFile {
+    fn default() -> Self {
+        let d = Settings::default().detector;
+        let ViewSchedule::Auto {
+            tile_size_px,
+            tile_overlap,
+            min_full_frame_dim,
+        } = d.view_schedule
+        else {
+            unreachable!("engine defaults schedule Auto");
+        };
+        Self {
+            high_score_threshold: d.high_score_threshold,
+            low_score_threshold: d.low_score_threshold,
+            selected_classes: d.selected_classes.clone(),
+            view_schedule: "auto".into(),
+            tile_size: tile_size_px,
+            tile_overlap,
+            min_full_frame_dim,
+            merge_iou: d.merge_iou,
+            box_margin: d.box_margin,
+            variant: d.variant.as_str().into(),
+        }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+struct TrackingFile {
+    high_gate_distance: f32,
+    low_gate_distance: f32,
+    max_age_frames: u32,
+    min_hits: u32,
+}
+
+impl Default for TrackingFile {
+    fn default() -> Self {
+        let t = Settings::default().tracking;
+        Self {
+            high_gate_distance: t.high_gate_distance,
+            low_gate_distance: t.low_gate_distance,
+            max_age_frames: t.max_age_frames,
+            min_hits: t.min_hits,
+        }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+struct RecoveryFile {
+    enabled: bool,
+    max_recovery_gap_frames: u32,
+    min_confidence: f32,
+    max_failed_attempts: u32,
+    min_visible_fraction: f32,
+    max_cross_iou: f32,
+    /// "auto" | "base" | "small" — which UETrack variant to use.
+    variant: String,
+}
+
+impl Default for RecoveryFile {
+    fn default() -> Self {
+        let s = Settings::default().recovery;
+        Self {
+            enabled: s.enabled,
+            max_recovery_gap_frames: s.max_recovery_gap_frames,
+            min_confidence: s.min_confidence,
+            max_failed_attempts: s.max_failed_attempts,
+            min_visible_fraction: s.min_visible_fraction,
+            max_cross_iou: s.max_cross_iou,
+            variant: s.variant.as_str().into(),
+        }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+struct MasksFile {
+    enabled: bool,
+}
+
+impl Default for MasksFile {
+    fn default() -> Self {
+        let m = Settings::default().masks;
+        Self { enabled: m.enabled }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+struct RenderFile {
+    effect: String,
+    blur_radius_px: u32,
+    pixelate_block_px: u32,
+    review_overlays_default: bool,
+}
+
+impl Default for RenderFile {
+    fn default() -> Self {
+        let r = Settings::default().render;
+        Self {
+            effect: "blur".into(),
+            blur_radius_px: r.blur_radius_px,
+            pixelate_block_px: r.pixelate_block_px,
+            review_overlays_default: r.review_overlays_default,
+        }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+struct ExportFile {
+    also_save_project: bool,
+    video_crf: u32,
+    video_preset: String,
+}
+
+impl Default for ExportFile {
+    fn default() -> Self {
+        let e = Settings::default().export;
+        Self {
+            also_save_project: e.also_save_project,
+            video_crf: e.video_crf,
+            video_preset: e.video_preset,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Result<Self, crate::EngineError> {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            crate::EngineError::Config(format!("cannot read {}: {e}", path.display()))
+        })?;
+        Self::parse(&raw)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, crate::EngineError> {
+        let file: SettingsFile = toml::from_str(raw)
+            .map_err(|e| crate::EngineError::Config(format!("invalid settings: {e}")))?;
+        let mut s = Self::default();
+        if let Some(d) = file.detector {
+            s.detector.high_score_threshold = d.high_score_threshold;
+            s.detector.low_score_threshold = d.low_score_threshold;
+            s.detector.selected_classes = d.selected_classes;
+            s.detector.view_schedule = match d.view_schedule.as_str() {
+                "full" => ViewSchedule::FullFrameOnly,
+                "auto" => ViewSchedule::Auto {
+                    tile_size_px: d.tile_size,
+                    tile_overlap: d.tile_overlap,
+                    min_full_frame_dim: d.min_full_frame_dim,
+                },
+                other => {
+                    return Err(crate::EngineError::Config(format!(
+                        "unknown view_schedule: {other}"
+                    )));
+                }
+            };
+            s.detector.merge_iou = d.merge_iou;
+            s.detector.box_margin = d.box_margin;
+            s.detector.variant = DetectorVariantChoice::parse(&d.variant).ok_or_else(|| {
+                crate::EngineError::Config(format!(
+                    "unknown detector variant: {:?} (expected auto|large|medium|nano)",
+                    d.variant
+                ))
+            })?;
+        }
+        if let Some(t) = file.tracking {
+            s.tracking = TrackingSettings {
+                high_gate_distance: t.high_gate_distance,
+                low_gate_distance: t.low_gate_distance,
+                max_age_frames: t.max_age_frames,
+                min_hits: t.min_hits,
+            };
+        }
+        if let Some(recovery) = file.recovery {
+            s.recovery = RecoverySettings {
+                enabled: recovery.enabled,
+                max_recovery_gap_frames: recovery.max_recovery_gap_frames,
+                min_confidence: recovery.min_confidence,
+                max_failed_attempts: recovery.max_failed_attempts,
+                min_visible_fraction: recovery.min_visible_fraction,
+                max_cross_iou: recovery.max_cross_iou,
+                variant: TrackerVariantChoice::parse(&recovery.variant).ok_or_else(|| {
+                    crate::EngineError::Config(format!(
+                        "unknown tracker variant: {:?} (expected auto|base|small)",
+                        recovery.variant
+                    ))
+                })?,
+            };
+        }
+        if let Some(masks) = file.masks {
+            s.masks = MaskSettings {
+                enabled: masks.enabled,
+            };
+        }
+        if let Some(r) = file.render {
+            s.render.effect = match r.effect.as_str() {
+                "blur" => EffectChoice::Blur,
+                "pixelate" => EffectChoice::Pixelate,
+                "blackout" => EffectChoice::Blackout,
+                other => {
+                    return Err(crate::EngineError::Config(format!(
+                        "unknown effect: {other}"
+                    )));
+                }
+            };
+            s.render.blur_radius_px = r.blur_radius_px;
+            s.render.pixelate_block_px = r.pixelate_block_px;
+            s.render.review_overlays_default = r.review_overlays_default;
+        }
+        if let Some(e) = file.export {
+            s.export = ExportSettings {
+                also_save_project: e.also_save_project,
+                video_crf: e.video_crf,
+                video_preset: e.video_preset,
+            };
+        }
+        Ok(s)
+    }
+
+    /// Locate the canonical config: exe-relative resource dirs, CWD, repo
+    /// layout. Returns None when nothing exists (pure defaults then apply).
+    pub fn find_config() -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        candidates.push(PathBuf::from("config/desktop.toml"));
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("resources/desktop.toml"));
+                if let Some(parent) = dir.parent() {
+                    candidates.push(parent.join("Resources/desktop.toml"));
+                }
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_parse_from_shipped_config() {
+        let raw = include_str!("../../../config/desktop.toml");
+        let s = Settings::parse(raw).expect("shipped config must parse");
+        assert_eq!(s.detector.selected_classes, vec!["face", "plate"]);
+        assert_eq!(s.render.effect, EffectChoice::Blur);
+        assert!(!s.export.also_save_project);
+        assert!(s.recovery.enabled);
+        assert!(s.masks.enabled);
+    }
+
+    #[test]
+    fn unknown_fields_rejected() {
+        assert!(Settings::parse("[detector]\nbogus = 1\n").is_err());
+    }
+
+    #[test]
+    fn toml_carries_the_tiling_threshold() {
+        let s = Settings::parse(
+            "[detector]\nview_schedule = \"auto\"\ntile_size = 768\n\
+             tile_overlap = 0.27\nmin_full_frame_dim = 1536\n",
+        )
+        .expect("parse");
+        assert_eq!(
+            s.detector.view_schedule,
+            ViewSchedule::Auto {
+                tile_size_px: 768,
+                tile_overlap: 0.27,
+                min_full_frame_dim: 1536,
+            }
+        );
+        // Full frame only ignores the tile values (mode is independent).
+        let full = Settings::parse(
+            "[detector]\nview_schedule = \"full\"\ntile_size = 768\n\
+             tile_overlap = 0.27\nmin_full_frame_dim = 1536\n",
+        )
+        .expect("parse full");
+        assert_eq!(full.detector.view_schedule, ViewSchedule::FullFrameOnly);
+    }
+
+    #[test]
+    fn defaults_sane() {
+        let s = Settings::default();
+        assert!(s.detector.high_score_threshold > s.detector.low_score_threshold);
+        assert!(s.detector.merge_iou > 0.0 && s.detector.merge_iou < 1.0);
+    }
+}

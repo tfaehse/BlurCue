@@ -1,0 +1,55 @@
+# Detector manifest for BlurCue Desktop.
+#
+# Machine-readable source of truth for the pinned RF-DETR Nano bbox detector:
+# origin, digest, I/O contract and decoding semantics. The semantics fields
+# are filled from measured ONNX behavior on labeled reference images; the
+# Rust implementation and the golden fixtures must agree with these values.
+
+[model]
+name = "rfdetr-nano"
+task = "detect"
+framework = "rfdetr"
+architecture = "RFDETRNano"
+file = "rfdetr-nano.onnx"
+sha256 = "b724d1bff02165258e7e875ff4fbbec2761541662fcf69b37e95318e4693fc77"
+bytes = 115905454
+onnx_opset = 17
+self_contained = true          # initializers embedded; no external data files
+committed_chunks = ["rfdetr-nano.onnx.partaa", "rfdetr-nano.onnx.partab"]
+
+[io]
+input_name = "input"
+input_shape = [1, 3, 384, 384]
+input_dtype = "float32"
+output_dets = "dets"            # float32 [1,300,4]
+output_labels = "labels"        # float32 [1,300,6]
+mask_output = false             # bbox-only graph; segmentation_head = false
+
+[classes]
+# Application classes in detector channel order (verbatim from the run).
+names = ["bicycle", "face", "person", "plate", "vehicle"]
+num_queries = 300
+
+[preprocess]
+# Measured on labeled reference images (tools/model-export/verify_rfdetr_semantics.py,
+# 2026-11): stretch to 384x384 with ImageNet normalization beats letterbox
+# (30/39 GT found at IoU>0.5, meanIoU 0.663 vs 23/39 and 0.524 letterboxed;
+# BGR worse in every variant; raw 0..255 input collapses to ~0 detections).
+# Matches RF-DETR predict()/export reference preprocessing exactly.
+layout = "NCHW"
+channel_order = "rgb"
+resize = "stretch-384x384"       # aspect ignored; bilinear half-pixel, antialias=false
+mean = [0.485, 0.456, 0.406]
+std = [0.229, 0.224, 0.225]
+normalize_input = true           # /255 then (x - mean) / std
+
+[postprocess]
+# Measured and cross-checked against the RF-DETR 1.12.0 export decoder
+# (rfdetr/export/_runtime/decode.py) and PostProcess.forward.
+box_parameterization = "normalized-cxcywh"  # over the 384x384 input; invert by stretching to frame
+score_channel_semantics = "sigmoid-per-channel-raw-logits"  # labels are raw logits; apply sigmoid
+background_channel = 5           # num_classes(5) + 1 untrained no-object slot; drop before ranking
+# Evidence: labeled 1280-box val images, score>=0.3, class-matched best IoU:
+#   face 0.977@0.961, person 0.967@0.990, plate 0.837@0.875, vehicle 0.970@0.973;
+#   matched GT-class scores 0.39-0.99 vs max other-class score <= 0.03.
+# dets value range measured [0.003, 0.999]; labels (logits) [-10.7, 3.6].

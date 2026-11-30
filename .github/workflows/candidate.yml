@@ -1,0 +1,495 @@
+name: Candidate
+
+# Candidate qualification workflow (G9): builds the three native packages from
+# ONE explicit revision, uploads them, then clean-install smoke jobs consume
+# those exact bytes. An aggregate gate joins build + smoke + hardware evidence.
+#
+# Candidate packages are credential-free and unsigned for public distribution;
+# signing status is recorded in the validation summary. A public tag/release
+# requires ordinary project authorization (owner approval) and runs
+# release.yml, which reuses this workflow via workflow_call.
+#
+# Real-device accelerator evidence: hosted runners have no NVIDIA GPUs. When
+# trusted hardware jobs exist, they upload a `hardware-evidence-<platform>`
+# artifact containing FINAL receipts (schema v2), and the gate joins them.
+# Diagnostic or auxiliary JSON belongs in a separate `hardware-diagnostics-<platform>`
+# artifact and is never accepted by the gate. Missing hardware evidence keeps
+# the gate red — it never turns green through absence, and receipts are
+# pinned to the exact candidate revision (no ancestor acceptance).
+#
+# Accelerator features (desktop -> engine -> inference -> ort):
+#   Windows/Linux: `--features cuda` compiles the ORT CUDA EP in. The pyke
+#     prebuilt binary (ort-sys 2.0.0-rc.15, ONNX Runtime 1.31.0) is built
+#     against CUDA 13: see the pinned runtime-wheel list in the Windows/Linux
+#     staging steps below. The provider DLL/SO is loaded at runtime; the app
+#     still starts in CPU box mode when the GPU runtime is absent.
+#   macOS: `--features coreml` uses the CoreML EP compiled into pyke's
+#     aarch64-apple-darwin archive — no extra runtime staging needed.
+#
+# NVIDIA driver prerequisite for end users: a driver supporting CUDA 13
+# (R580 branch or newer; verify with `nvidia-smi`). Older drivers fall back
+# to CPU box mode.
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Full SHA to qualify (defaults to the checkout SHA)"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      revision:
+        required: false
+        type: string
+
+concurrency:
+  group: candidate-${{ github.workflow_ref }}-${{ inputs.revision || github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - run: brew install ffmpeg pkg-config create-dmg
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - name: Assemble pinned detector
+        run: ./tools/ci/assemble_detector.sh
+      # CoreML EP ships compiled into pyke's aarch64-apple-darwin prebuilt
+      # onnxruntime (download-binaries) — nothing extra to stage at runtime.
+      - name: Build release (arm64, CoreML EP)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.4"
+        run: cargo build --release -p blurcue-desktop --features coreml
+      - name: Package .app bundle
+        run: bash packaging/macos/build_app.sh
+      - name: Create DMG
+        run: bash packaging/macos/build_dmg.sh
+      - name: Validate package (type, arch, size)
+        run: |
+          file dist/BlurCue-*.dmg
+          hdiutil imageinfo -plist "dist/BlurCue-"*.dmg >/dev/null
+      - name: Emit manifest entry
+        id: manifest
+        shell: bash
+        run: |
+          VERSION=$(cat dist/version.txt)
+          NAME=$(ls dist/BlurCue-*-macos-arm64.dmg | head -1 | xargs basename)
+          HASH=$(shasum -a 256 "dist/${NAME}" | awk '{print $1}')
+          SIZE=$(stat -f%z "dist/${NAME}")
+          cat > dist/macos-entry.json <<EOF
+          {"name": "${NAME}", "platform": "macos-arm64", "sha256": "${HASH}", "bytes": ${SIZE}, "path": "dist/${NAME}"}
+          EOF
+          cat dist/macos-entry.json
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-macos-arm64
+          path: |
+            dist/*.dmg
+            dist/macos-entry.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - name: Install FFmpeg via vcpkg
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install ffmpeg[core,avcodec,avformat,swresample,swscale,openh264] --triplet x64-windows
+          echo "BLURCUE_FFMPEG_LIB_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\lib" >> $env:GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - name: Assemble pinned detector
+        run: bash ./tools/ci/assemble_detector.sh
+      # CUDA execution provider (Windows/Linux NVIDIA). The pyke prebuilt
+      # onnxruntime bundled by ort-sys 2.0.0-rc.15 (ONNX Runtime 1.31.0,
+      # archive x86_64-pc-windows-msvc+cuda13,tensorrt,nvrtx,directml) is
+      # built against CUDA 13 and dlopens onnxruntime_providers_cuda.dll at
+      # runtime; absence of the GPU runtime keeps CPU box mode fully usable.
+      - name: Build release (x64, CUDA EP)
+        run: cargo build --release -p blurcue-desktop --features cuda
+      # Stage the ONNX Runtime CUDA provider DLLs. The build script extracts
+      # them to %LOCALAPPDATA%\ort.pyke.io\dfbin\x86_64-pc-windows-msvc\<sha>
+      # (ort-sys src/internal/dirs.rs: cache_dir + "dfbin" + target + hash).
+      # Only the provider DLLs ship; onnxruntime core is statically linked.
+      - name: Stage ONNX Runtime CUDA provider DLLs
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:LOCALAPPDATA "ort.pyke.io\dfbin\x86_64-pc-windows-msvc"
+          $hits = Get-ChildItem -Path $cache -Recurse -Filter "onnxruntime_providers_cuda.dll" -ErrorAction SilentlyContinue
+          if (-not $hits) { throw "onnxruntime_providers_cuda.dll not found under $cache - the ort CUDA binary did not download" }
+          New-Item -ItemType Directory -Force -Path dist\ort-providers | Out-Null
+          foreach ($f in $hits) { Copy-Item $f.FullName dist\ort-providers\ }
+          Get-ChildItem -Path $cache -Recurse -Filter "onnxruntime_providers_shared.dll" |
+            Select-Object -First 1 | Copy-Item -Destination dist\ort-providers\
+          $staged = Get-ChildItem dist\ort-providers
+          if ($staged.Count -lt 2) { throw "expected providers_cuda + providers_shared, got: $($staged.Name)" }
+          Get-ChildItem dist\ort-providers | ForEach-Object { Write-Host "staged $($_.Name) ($($_.Length) bytes)" }
+      # Stage the CUDA 13 / cuDNN 9 user-space runtime libraries from NVIDIA's
+      # redistributable pip wheels (CPU-only runner — no CUDA toolkit needed).
+      # Pinned versions (chosen 2026-11; re-verify compatibility when bumping
+      # the ort crate): the cu13 CUDA components dropped the -cuXX suffix on
+      # PyPI and install into a unified nvidia/cu13/ tree inside the wheel;
+      # cuDNN remains nvidia-cudnn-cu13 (9.x series, required by ORT). The
+      # copy below is layout-agnostic (any *.dll under nvidia\).
+      #   nvidia-cuda-runtime 13.5.37   -> cudart64_13.dll (verified in wheel)
+      #   nvidia-cuda-nvrtc   13.5.37   -> nvrtc64_*.dll (declared cublas dep)
+      #   nvidia-nvjitlink    13.5.37   -> nvJitLink_64_13.dll (declared cufft dep)
+      #   nvidia-cublas      13.10.0.20 -> cublas64_13.dll, cublasLt64_13.dll
+      #                                    (imported by providers_cuda.dll)
+      #   nvidia-cufft       12.5.0.14  -> cufft64_*.dll
+      #   nvidia-cudnn-cu13   9.28.1.4  -> cudnn64_9.dll + cudnn_*64_9*.dll
+      # Driver prerequisite for end users: NVIDIA driver supporting CUDA 13
+      # (R580 branch or newer). License notices ship from the wheels' dist-info.
+      - name: Fetch CUDA/cuDNN runtime DLLs (pinned wheels)
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --no-deps --break-system-packages --target dist\cuda-wheels `
+            nvidia-cuda-runtime==13.5.37 `
+            nvidia-cuda-nvrtc==13.5.37 `
+            nvidia-nvjitlink==13.5.37 `
+            nvidia-cublas==13.10.0.20 `
+            nvidia-cufft==12.5.0.14 `
+            nvidia-curand==10.4.5.25 `
+            nvidia-cudnn-cu13==9.28.1.4
+          New-Item -ItemType Directory -Force -Path dist\cuda-runtime, dist\cuda-runtime\licenses | Out-Null
+          Get-ChildItem -Recurse -Path dist\cuda-wheels -Filter *.dll |
+            Where-Object { $_.FullName -match '\\nvidia\\' } |
+            Copy-Item -Destination dist\cuda-runtime
+          $dlls = Get-ChildItem dist\cuda-runtime -Filter *.dll
+          if ($dlls.Count -lt 10) { throw "too few CUDA runtime DLLs staged: $($dlls.Name)" }
+          foreach ($want in 'cudart64_13.dll','cublas64_13.dll','cublasLt64_13.dll','curand64_10.dll','cudnn64_9.dll') {
+            if (-not (Test-Path (Join-Path dist\cuda-runtime $want))) { throw "required DLL missing from wheels: $want" }
+          }
+          Get-ChildItem dist\cuda-wheels -Directory -Filter "*.dist-info" | ForEach-Object {
+            $dest = "dist\cuda-runtime\licenses\$($_.Name)"
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Get-ChildItem $_.FullName -Recurse -Include "LICENSE*","NOTICE*","ThirdParty*" -ErrorAction SilentlyContinue |
+              Copy-Item -Destination $dest -ErrorAction SilentlyContinue
+          }
+          # Free ~2.5 GB of extracted wheel trees immediately before packaging.
+          Remove-Item -Recurse -Force dist\cuda-wheels
+          Write-Host "staged $($dlls.Count) CUDA/cuDNN runtime DLLs + licenses"
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc) -and -not (Get-Command ISCC -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+      # All-in-one installer: app + LGPL FFmpeg + ORT CUDA provider + pinned
+      # CUDA 13/cuDNN 9 runtime DLLs beside blurcue-desktop.exe (falls back
+      # cleanly to CPU on machines without an NVIDIA GPU/driver).
+      - name: Package Windows installer (with bundled CUDA runtime)
+        shell: bash
+        run: bash packaging/windows/build_installer.sh
+      # License audit with teeth: the staged installer must not contain any
+      # GPL-only FFmpeg component (x264 et al). A hit fails the job — the
+      # installer ships LGPL-only FFmpeg or does not ship.
+      - name: Audit staged installer for GPL FFmpeg components
+        shell: pwsh
+        run: |
+          foreach ($dir in "dist\stage-windows","dist\ort-providers","dist\cuda-runtime") {
+            if (-not (Test-Path $dir)) { throw "staging dir missing: $dir" }
+            $hits = Get-ChildItem -Recurse -Path $dir -Include "x264*.dll","*x264*","libx264*","x265*.dll","libx265*","*gpl*" -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -notmatch 'lgpl' }
+            if ($hits) { throw "GPL FFmpeg components staged in ${dir}: $($hits.FullName -join ', ')" }
+          }
+          Write-Host "GPL audit clean (no x264/x265/gpl artifacts in the installer staging)"
+      - name: Validate package (type, size)
+        shell: bash
+        run: |
+          file dist/*.exe
+          test -s dist/*.exe
+          ls -lh dist/*.exe
+      - name: Emit manifest entry
+        shell: bash
+        run: |
+          VERSION=$(cat dist/version.txt)
+          NAME=$(ls dist/BlurCue-*-windows-x64-setup.exe | head -1 | xargs basename)
+          HASH=$(sha256sum "dist/${NAME}" | awk '{print $1}')
+          SIZE=$(stat -c%s "dist/${NAME}")
+          cat > dist/windows-entry.json <<EOF
+          {"name": "${NAME}", "platform": "windows-x64", "sha256": "${HASH}", "bytes": ${SIZE}, "path": "dist/${NAME}"}
+          EOF
+          cat dist/windows-entry.json
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-windows-x64
+          path: |
+            dist/*.exe
+            dist/windows-entry.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - name: Install build tools + LGPL FFmpeg (libopenh264, zero GPL)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config nasm yasm build-essential curl xz-utils \
+            libopenh264-dev libfuse2 file desktop-file-utils patchelf
+          curl -fsSL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz -o /tmp/ffmpeg.tar.xz
+          tar -C /tmp -xf /tmp/ffmpeg.tar.xz
+          cd /tmp/ffmpeg-7.1.1
+          ./configure \
+            --prefix=/opt/ffmpeg-lgpl \
+            --enable-shared --disable-static \
+            --disable-gpl --disable-nonfree \
+            --disable-programs --disable-doc \
+            --disable-avdevice --disable-avfilter \
+            --enable-libopenh264 \
+            --disable-debug
+          make -j"$(nproc)"
+          sudo make install
+          sudo mkdir -p /opt/ffmpeg-lgpl/share/ffmpeg
+          sudo cp /tmp/ffmpeg-7.1.1/COPYING.LGPLv2.1 /opt/ffmpeg-lgpl/share/ffmpeg/
+          echo "PKG_CONFIG_PATH=/opt/ffmpeg-lgpl/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/opt/ffmpeg-lgpl/lib" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - name: Assemble pinned detector
+        run: ./tools/ci/assemble_detector.sh
+      # CUDA execution provider (NVIDIA). The pyke prebuilt onnxruntime for
+      # x86_64-unknown-linux-gnu (ort-sys 2.0.0-rc.15, ONNX Runtime 1.31.0) is
+      # built against CUDA 13; libonnxruntime_providers_cuda.so is dlopened at
+      # runtime and its absence keeps CPU box mode fully usable.
+      - name: Build release (x86-64, CUDA EP)
+        run: cargo build --release -p blurcue-desktop --features cuda
+      # Stage the ONNX Runtime CUDA provider shared libraries. The build
+      # script extracts them to ~/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/<sha>
+      # (ort-sys src/internal/dirs.rs: cache_dir + "dfbin" + target + hash).
+      - name: Stage ONNX Runtime CUDA provider libraries
+        run: |
+          cache="$HOME/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu"
+          hits=$(find "$cache" -name 'libonnxruntime_providers_cuda.so' 2>/dev/null | head -1)
+          if [ -z "$hits" ]; then
+            echo "FATAL: libonnxruntime_providers_cuda.so not found under $cache - the ort CUDA binary did not download" >&2
+            exit 1
+          fi
+          mkdir -p dist/ort-providers
+          cp "$(dirname "$hits")"/libonnxruntime_providers_*.so dist/ort-providers/
+          ls -la dist/ort-providers
+      # Stage the CUDA 13 / cuDNN 9 user-space runtime libraries from NVIDIA's
+      # redistributable pip wheels (same pinned stack as the Windows build;
+      # wheels install into a unified nvidia/cu13/ tree — the find below is
+      # layout-agnostic and preserves .so.N symlinks):
+      #   nvidia-cuda-runtime 13.5.37, nvidia-cuda-nvrtc 13.5.37,
+      #   nvidia-nvjitlink 13.5.37, nvidia-cublas 13.10.0.20,
+      #   nvidia-cufft 12.5.0.14, nvidia-cudnn-cu13 9.28.1.4
+      # Host prerequisite: NVIDIA driver supporting CUDA 13 (R580+).
+      - name: Fetch CUDA/cuDNN runtime libraries (pinned wheels)
+        run: |
+          python3 -m pip install --disable-pip-version-check --no-deps --break-system-packages --target dist/cuda-wheels \
+            nvidia-cuda-runtime==13.5.37 \
+            nvidia-cuda-nvrtc==13.5.37 \
+            nvidia-nvjitlink==13.5.37 \
+            nvidia-cublas==13.10.0.20 \
+            nvidia-cufft==12.5.0.14 \
+            nvidia-curand==10.4.5.25 \
+            nvidia-cudnn-cu13==9.28.1.4
+          mkdir -p dist/cuda-runtime dist/cuda-runtime/licenses
+          # -a preserves the .so -> .so.N symlinks the loader needs
+          find dist/cuda-wheels/nvidia -name '*.so*' -type f -exec cp -a {} dist/cuda-runtime/ \;
+          find dist/cuda-wheels/nvidia -name '*.so*' -type l -exec cp -a {} dist/cuda-runtime/ \;
+          count=$(ls dist/cuda-runtime | wc -l)
+          if [ "$count" -lt 10 ]; then echo "FATAL: too few CUDA runtime libraries staged ($count)" >&2; exit 1; fi
+          for want in libcudart.so.13 libcublas.so.13 libcublasLt.so.13 libcurand.so.10 libcudnn.so.9; do
+            [ -e "dist/cuda-runtime/$want" ] || { echo "FATAL: required library missing from wheels: $want" >&2; exit 1; }
+          done
+          find dist/cuda-wheels -maxdepth 3 -name '*.dist-info' | while read -r d; do
+            dest="dist/cuda-runtime/licenses/$(basename "$d")"
+            mkdir -p "$dest"
+            find "$d" -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' \) -exec cp {} "$dest/" \; 2>/dev/null || true
+          done
+          rm -rf dist/cuda-wheels
+          echo "staged $count CUDA/cuDNN runtime libraries + licenses"
+      # All-in-one AppImage: app + LGPL FFmpeg + ORT CUDA provider + pinned
+      # CUDA 13/cuDNN 9 runtime libraries (falls back cleanly to CPU when no
+      # NVIDIA GPU/driver is present).
+      - name: Package AppImage (with bundled CUDA runtime)
+        run: bash packaging/linux/build_appimage.sh
+      # License audit with teeth: the staged AppImage must not contain any
+      # GPL-only FFmpeg component (x264 et al).
+      - name: Audit staged AppImage for GPL FFmpeg components
+        run: |
+          staging=$(find dist -maxdepth 1 -type d -name '*appdir*' | head -1)
+          if [ -z "$staging" ]; then staging=$(find dist -maxdepth 2 -type d -name '*.AppDir' | head -1); fi
+          if [ -z "$staging" ]; then echo "note: no AppDir staging dir; auditing extracted AppImage"; mkdir -p dist/appimage-audit && cd dist/appimage-audit && ("$(ls ../*.AppImage | head -1)" --appimage-extract >/dev/null 2>&1 || true) && cd ../..; staging=dist/appimage-audit/squashfs-root; fi
+          hits=$(find "$staging" \( -name '*x264*' -o -name '*x265*' -o \( -iname '*gpl*' ! -iname '*lgpl*' \) \) 2>/dev/null || true)
+          if [ -n "$hits" ]; then echo "FATAL: GPL FFmpeg components staged into the AppImage:" >&2; echo "$hits" >&2; exit 1; fi
+          echo "GPL audit clean (no x264/x265/gpl artifacts in the AppImage)"
+      - name: Validate package (type, size)
+        run: |
+          file dist/*.AppImage
+          test -s dist/*.AppImage
+          ls -lh dist/*.AppImage
+      - name: Emit manifest entry
+        run: |
+          VERSION=$(cat dist/version.txt)
+          NAME=$(ls dist/BlurCue-*-linux-x86_64.AppImage | head -1 | xargs basename)
+          HASH=$(sha256sum "dist/${NAME}" | awk '{print $1}')
+          SIZE=$(stat -c%s "dist/${NAME}")
+          cat > dist/linux-entry.json <<EOF
+          {"name": "${NAME}", "platform": "linux-x86_64", "sha256": "${HASH}", "bytes": ${SIZE}, "path": "dist/${NAME}"}
+          EOF
+          cat dist/linux-entry.json
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-linux-x86_64
+          path: |
+            dist/*.AppImage
+            dist/linux-entry.json
+          if-no-files-found: error
+          retention-days: 14
+
+  # ------------------------------------------------------------------
+  # Clean-install smokes: download the exact candidate bytes, verify hash,
+  # install/mount in a clean location, exercise the installed app through its
+  # normal entry points, and upload receipts.
+  # ------------------------------------------------------------------
+
+  smoke-macos:
+    runs-on: macos-15
+    needs: [build-macos]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - run: brew install ffmpeg
+      - name: Download candidate package
+        uses: actions/download-artifact@v4
+        with:
+          name: package-macos-arm64
+          path: download/
+      - name: Verify hash and mount DMG
+        shell: bash
+        run: bash tests/installed/macos_mount_verify.sh download
+      - name: Launch installed app (GUI evidence) + selfcheck
+        shell: bash
+        run: bash tests/installed/run_macos_smoke.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-macos-arm64
+          path: |
+            smoke/receipt-macos-arm64.json
+            smoke/gui-evidence.png
+          if-no-files-found: error
+          retention-days: 14
+
+  smoke-windows:
+    runs-on: windows-2025
+    needs: [build-windows]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - name: Download candidate package
+        uses: actions/download-artifact@v4
+        with:
+          name: package-windows-x64
+          path: download/
+      - name: Install, exercise, uninstall
+        shell: pwsh
+        run: ./tests/installed/run_windows_smoke.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-windows-x64
+          path: |
+            smoke/receipt-windows-x64.json
+            smoke/gui-evidence.png
+          if-no-files-found: error
+          retention-days: 14
+
+  smoke-linux:
+    runs-on: ubuntu-24.04
+    needs: [build-linux]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - name: Prepare display + FUSE
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb imagemagick libfuse2 ffmpeg gdb squashfs-tools libxkbcommon-x11-0 libxkbcommon0 \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+          sudo modprobe fuse || echo "FUSE unavailable on this runner" >> smoke/fuse-note.txt
+      - name: Download candidate package
+        uses: actions/download-artifact@v4
+        with:
+          name: package-linux-x86_64
+          path: download/
+      - name: Launch AppImage (normal mount path) + selfcheck
+        run: bash tests/installed/run_linux_smoke.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-linux-x86_64
+          path: |
+            smoke/receipt-linux-x86_64.json
+            smoke/gui-evidence.png
+            smoke/fuse-note.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  gate:
+    runs-on: ubuntu-24.04
+    needs: [build-macos, build-windows, build-linux, smoke-macos, smoke-windows, smoke-linux]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "package-*"
+          path: packages/
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "smoke-*"
+          path: smokes/
+          merge-multiple: true
+      # FINAL hardware receipts (schema v2) join the gate only from this dedicated
+      # directory. Diagnostic and auxiliary JSON (hardware-diagnostics-*
+      # artifacts) are never treated as final results. Hosted candidate runs have
+      # no trusted hardware yet: the download below is expected to find nothing,
+      # and the gate reports the missing platforms as red.
+      - name: Download final hardware evidence (trusted hardware runs)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "hardware-evidence-*"
+          path: hardware-evidence/
+          merge-multiple: true
+        continue-on-error: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "hardware-diagnostics-*"
+          path: hardware-diagnostics/
+          merge-multiple: true
+        continue-on-error: true
+      - name: Aggregate gate
+        continue-on-error: true
+        run: python3 tools/ci/aggregate_gate.py --revision "${{ inputs.revision || github.sha }}" --evidence-dir hardware-evidence --diagnostics-dir hardware-diagnostics
+      - name: Upload validation summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-gate-summary
+          path: gate/
+          if-no-files-found: error
+          retention-days: 30

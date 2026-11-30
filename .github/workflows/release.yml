@@ -1,0 +1,88 @@
+name: Release
+
+# Release path: reuses the tested candidate packaging workflow for the tagged
+# revision and attaches the exact validated bytes to a GitHub Release.
+#
+# Publishing a public release requires ordinary project authorization: this
+# workflow creates a DRAFT release for owner review; it never publishes.
+# Signed/notarized public releases additionally require Developer ID /
+# Authenticode credentials, after which hashes must be recomputed and
+# validation re-run against the final signed bytes.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.sha.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      - id: sha
+        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  candidate:
+    # The revision input references the resolved tag commit: this job MUST
+    # declare the dependency, or `needs.resolve` is empty and a manual
+    # dispatch silently builds github.sha (the dispatch branch head) instead
+    # of the tagged revision.
+    needs: [resolve]
+    uses: ./.github/workflows/candidate.yml
+    with:
+      revision: ${{ needs.resolve.outputs.revision }}
+
+  release:
+    runs-on: ubuntu-24.04
+    needs: [resolve, candidate]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "package-*"
+          path: packages/
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "candidate-gate-summary"
+          path: gate/
+      - name: Extract package files (skip manifest entry JSONs)
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          mkdir -p release-assets
+          find packages -type f \( -name "*.dmg" -o -name "*.exe" -o -name "*.AppImage" \) \
+            -exec cp {} release-assets/ \;
+          cp gate/validation-summary.json release-assets/ 2>/dev/null || true
+          ls -la release-assets
+      - name: Create draft release with validated assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          # Replace any existing DRAFT release for this tag so re-tagging a
+          # draft rebuilds it cleanly without leaving duplicate drafts behind.
+          existing_drafts=$(gh api "repos/${{ github.repository }}/releases" \
+            --jq ".[] | select(.draft == true and .tag_name == \"$TAG\") | .id")
+          for rid in $existing_drafts; do
+            echo "Deleting previous draft release id=$rid for $TAG"
+            gh api -X DELETE "repos/${{ github.repository }}/releases/$rid"
+          done
+          gh release create "$TAG" --repo "${{ github.repository }}" \
+            --target "${{ needs.resolve.outputs.revision }}" \
+            --draft --generate-notes \
+            --title "BlurCue $TAG (draft — review before publishing)" \
+            release-assets/*
+          echo "Draft release created for $TAG — publishing requires owner review."

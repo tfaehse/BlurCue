@@ -1,0 +1,41 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python (dev-only tools/model-export)
+__pycache__/
+*.py[cod]
+.venv/
+
+# Pinned detector artifact is committed as verified chunks and assembled
+# locally/by CI; the assembled file itself is not tracked.
+models/detection/rfdetr-nano.onnx
+models/detection/*.part
+
+# Installed SAM model packs live off-repo (user directories)
+models/sam/packs/
+
+# Packaging artifacts (built per-run, uploaded by CI)
+dist/
+smoke/
+
+# Local environment
+.env
+tmp/
+
+# IDE
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows
+Thumbs.db
+[Dd]esktop.ini
+
+# Linux
+*~

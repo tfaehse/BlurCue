@@ -1,0 +1,16 @@
+[package]
+name = "blurcue-domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Shared domain types for BlurCue Desktop: frames, geometry, tracks, edits, revisions."
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

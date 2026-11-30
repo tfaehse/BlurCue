@@ -1,0 +1,38 @@
+[package]
+name = "blurcue-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Application engine: jobs, ByteTrack, recovery, compositor, pipelines."
+
+[features]
+default = []
+# Accelerator forwarding to the inference crate's execution providers.
+# `cuda` builds the ORT CUDA EP in (Windows/Linux NVIDIA); `coreml` targets
+# macOS Apple silicon. Neither is on by default: base builds stay
+# accelerator-free and CPU-startup remains fully functional.
+cuda = ["blurcue-inference/cuda"]
+coreml = ["blurcue-inference/coreml"]
+
+[dependencies]
+blurcue-domain = { workspace = true }
+blurcue-media = { workspace = true }
+blurcue-project = { workspace = true }
+blurcue-inference = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+toml = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+ed25519-dalek = "2"
+# Anonymous model-pack downloads (engine-owned; no other crate may fetch).
+ureq = { workspace = true }
+
+# statvfs for the pre-download disk-space gate.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"

@@ -1,0 +1,1013 @@
+{
+ "fps_hint": 30,
+ "frame_size": [
+  640,
+  360
+ ],
+ "classes": [
+  "face"
+ ],
+ "frames": [
+  {
+   "index": 0,
+   "detections": [
+    {
+     "rect": [
+      80.0,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      420.0,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 1,
+   "detections": [
+    {
+     "rect": [
+      88.72,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      411.28,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 2,
+   "detections": [
+    {
+     "rect": [
+      97.44,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      402.56,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 3,
+   "detections": [
+    {
+     "rect": [
+      106.15,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      393.85,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 4,
+   "detections": [
+    {
+     "rect": [
+      114.87,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      385.13,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 5,
+   "detections": [
+    {
+     "rect": [
+      123.59,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      376.41,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 6,
+   "detections": [
+    {
+     "rect": [
+      132.31,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      367.69,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 7,
+   "detections": [
+    {
+     "rect": [
+      141.03,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      358.97,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 8,
+   "detections": [
+    {
+     "rect": [
+      149.74,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      350.26,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 9,
+   "detections": [
+    {
+     "rect": [
+      158.46,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      341.54,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 10,
+   "detections": [
+    {
+     "rect": [
+      167.18,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      332.82,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 11,
+   "detections": [
+    {
+     "rect": [
+      175.9,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      324.1,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 12,
+   "detections": [
+    {
+     "rect": [
+      184.62,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      315.38,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 13,
+   "detections": [
+    {
+     "rect": [
+      193.33,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      306.67,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 14,
+   "detections": [
+    {
+     "rect": [
+      202.05,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      297.95,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 15,
+   "detections": [
+    {
+     "rect": [
+      210.77,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      289.23,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 16,
+   "detections": [
+    {
+     "rect": [
+      219.49,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      280.51,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 17,
+   "detections": [
+    {
+     "rect": [
+      228.21,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      271.79,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 18,
+   "detections": [
+    {
+     "rect": [
+      236.92,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      263.08,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 19,
+   "detections": [
+    {
+     "rect": [
+      245.64,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      254.36,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 20,
+   "detections": [
+    {
+     "rect": [
+      254.36,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      245.64,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 21,
+   "detections": [
+    {
+     "rect": [
+      263.08,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      236.92,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 22,
+   "detections": [
+    {
+     "rect": [
+      271.79,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      228.21,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 23,
+   "detections": [
+    {
+     "rect": [
+      280.51,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      219.49,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 24,
+   "detections": [
+    {
+     "rect": [
+      289.23,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      210.77,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 25,
+   "detections": [
+    {
+     "rect": [
+      297.95,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      202.05,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 26,
+   "detections": [
+    {
+     "rect": [
+      306.67,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      193.33,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 27,
+   "detections": [
+    {
+     "rect": [
+      315.38,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      184.62,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 28,
+   "detections": [
+    {
+     "rect": [
+      324.1,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      175.9,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 29,
+   "detections": [
+    {
+     "rect": [
+      332.82,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      167.18,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 30,
+   "detections": [
+    {
+     "rect": [
+      341.54,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      158.46,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 31,
+   "detections": [
+    {
+     "rect": [
+      350.26,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      149.74,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 32,
+   "detections": [
+    {
+     "rect": [
+      358.97,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      141.03,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 33,
+   "detections": [
+    {
+     "rect": [
+      367.69,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      132.31,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 34,
+   "detections": [
+    {
+     "rect": [
+      376.41,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      123.59,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 35,
+   "detections": [
+    {
+     "rect": [
+      385.13,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      114.87,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 36,
+   "detections": [
+    {
+     "rect": [
+      393.85,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      106.15,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 37,
+   "detections": [
+    {
+     "rect": [
+      402.56,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      97.44,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 38,
+   "detections": [
+    {
+     "rect": [
+      411.28,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      88.72,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  },
+  {
+   "index": 39,
+   "detections": [
+    {
+     "rect": [
+      420.0,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.9
+    },
+    {
+     "rect": [
+      80.0,
+      148.0,
+      64.0,
+      64.0
+     ],
+     "class": "face",
+     "score": 0.85
+    }
+   ]
+  }
+ ],
+ "notes": "Two faces swap positions over 40 frames; identical y, perfect overlap around frame 19-20. Expected: two stable IDs that survive the cross (deterministic tie-breaking required) - or at worst a documented single switch; no third ID, no dropped tail."
+}

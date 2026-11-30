@@ -1,0 +1,781 @@
+{
+ "fps_hint": 30,
+ "frame_size": [
+  640,
+  360
+ ],
+ "classes": [
+  "plate"
+ ],
+ "frames": [
+  {
+   "index": 0,
+   "detections": [
+    {
+     "rect": [
+      200.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 1,
+   "detections": [
+    {
+     "rect": [
+      202.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 2,
+   "detections": [
+    {
+     "rect": [
+      204.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 3,
+   "detections": [
+    {
+     "rect": [
+      206.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 4,
+   "detections": [
+    {
+     "rect": [
+      208.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 5,
+   "detections": [
+    {
+     "rect": [
+      210.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 6,
+   "detections": [
+    {
+     "rect": [
+      212.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 7,
+   "detections": [
+    {
+     "rect": [
+      214.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 8,
+   "detections": [
+    {
+     "rect": [
+      216.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 9,
+   "detections": [
+    {
+     "rect": [
+      218.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 10,
+   "detections": [
+    {
+     "rect": [
+      220.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 11,
+   "detections": [
+    {
+     "rect": [
+      222.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 12,
+   "detections": [
+    {
+     "rect": [
+      224.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 13,
+   "detections": [
+    {
+     "rect": [
+      226.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 14,
+   "detections": [
+    {
+     "rect": [
+      228.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 15,
+   "detections": [
+    {
+     "rect": [
+      230.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 16,
+   "detections": [
+    {
+     "rect": [
+      232.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 17,
+   "detections": [
+    {
+     "rect": [
+      234.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 18,
+   "detections": [
+    {
+     "rect": [
+      236.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 19,
+   "detections": [
+    {
+     "rect": [
+      238.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 20,
+   "detections": [
+    {
+     "rect": [
+      240.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 21,
+   "detections": [
+    {
+     "rect": [
+      242.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 22,
+   "detections": [
+    {
+     "rect": [
+      244.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 23,
+   "detections": [
+    {
+     "rect": [
+      246.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 24,
+   "detections": [
+    {
+     "rect": [
+      248.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 25,
+   "detections": [
+    {
+     "rect": [
+      250.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 26,
+   "detections": [
+    {
+     "rect": [
+      252.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 27,
+   "detections": [
+    {
+     "rect": [
+      254.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 28,
+   "detections": [
+    {
+     "rect": [
+      256.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 29,
+   "detections": [
+    {
+     "rect": [
+      258.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.88
+    }
+   ]
+  },
+  {
+   "index": 30,
+   "detections": []
+  },
+  {
+   "index": 31,
+   "detections": []
+  },
+  {
+   "index": 32,
+   "detections": []
+  },
+  {
+   "index": 33,
+   "detections": []
+  },
+  {
+   "index": 34,
+   "detections": []
+  },
+  {
+   "index": 35,
+   "detections": []
+  },
+  {
+   "index": 36,
+   "detections": []
+  },
+  {
+   "index": 37,
+   "detections": []
+  },
+  {
+   "index": 38,
+   "detections": []
+  },
+  {
+   "index": 39,
+   "detections": []
+  },
+  {
+   "index": 40,
+   "detections": []
+  },
+  {
+   "index": 41,
+   "detections": []
+  },
+  {
+   "index": 42,
+   "detections": [
+    {
+     "rect": [
+      284.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 43,
+   "detections": [
+    {
+     "rect": [
+      286.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 44,
+   "detections": [
+    {
+     "rect": [
+      288.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 45,
+   "detections": [
+    {
+     "rect": [
+      290.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 46,
+   "detections": [
+    {
+     "rect": [
+      292.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 47,
+   "detections": [
+    {
+     "rect": [
+      294.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 48,
+   "detections": [
+    {
+     "rect": [
+      296.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 49,
+   "detections": [
+    {
+     "rect": [
+      298.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 50,
+   "detections": [
+    {
+     "rect": [
+      300.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 51,
+   "detections": [
+    {
+     "rect": [
+      302.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 52,
+   "detections": [
+    {
+     "rect": [
+      304.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 53,
+   "detections": [
+    {
+     "rect": [
+      306.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 54,
+   "detections": [
+    {
+     "rect": [
+      308.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 55,
+   "detections": [
+    {
+     "rect": [
+      310.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 56,
+   "detections": [
+    {
+     "rect": [
+      312.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 57,
+   "detections": [
+    {
+     "rect": [
+      314.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 58,
+   "detections": [
+    {
+     "rect": [
+      316.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  },
+  {
+   "index": 59,
+   "detections": [
+    {
+     "rect": [
+      318.0,
+      250.0,
+      80.0,
+      32.0
+     ],
+     "class": "plate",
+     "score": 0.86
+    }
+   ]
+  }
+ ],
+ "notes": "Plate visible 0-29, detector gap 30-41 (12 frames), returns 42-59 with continued 2 px/frame motion. Expected: one track ID for the whole sequence (via prediction and/or offline linking); gap frames must still be ticked and, per policy, either covered or flagged - never silently skipped."
+}

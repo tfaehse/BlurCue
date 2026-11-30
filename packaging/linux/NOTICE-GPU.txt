@@ -1,0 +1,34 @@
+BlurCue Desktop — bundled GPU runtime components (Linux candidate builds that
+enable the CUDA execution provider)
+
+This AppImage may redistribute the following user-space GPU runtime libraries
+in usr/lib. They are optional at runtime: the application starts and runs CPU
+box mode when they or a CUDA 13-capable NVIDIA driver (R580 branch or newer)
+are absent.
+
+1. ONNX Runtime CUDA execution provider
+   - Files: libonnxruntime_providers_cuda.so, libonnxruntime_providers_shared.so
+   - Source: pyke.io prebuilt ONNX Runtime 1.31.0 distribution, downloaded at
+     build time by ort-sys 2.0.0-rc.15 ("download-binaries"); hash-pinned.
+   - License: MIT License. Copyright (c) Microsoft Corporation. Upstream:
+     https://github.com/microsoft/onnxruntime
+
+2. CUDA 13 user-space runtime libraries (NVIDIA pip wheels, pinned versions):
+   - nvidia-cuda-runtime 13.5.37   (libcudart.so.13)
+   - nvidia-cuda-nvrtc   13.5.37   (libnvrtc.so.13)
+   - nvidia-nvjitlink    13.5.37   (libnvJitLink.so.13)
+   - nvidia-cublas      13.10.0.20 (libcublas.so.13, libcublasLt.so.13)
+   - nvidia-cufft       12.5.0.14  (libcufft.so.12)
+   - nvidia-curand      10.4.5.25  (libcurand.so.10)
+   - nvidia-cudnn-cu13   9.28.1.4  (libcudnn.so.9 and libcudnn_*.so.9)
+   - License: NVIDIA software contains cuDNN, cuBLAS and other CUDA components
+     distributed under the NVIDIA Proprietary software license agreement and
+     the NVIDIA CUDA toolkit end-user license; the per-wheel license text
+     shipped in usr/share/licenses/blurcue/gpu-runtime/ governs redistribution.
+     NVIDIA driver requirement: R580 or newer.
+   - Upstream: https://pypi.org/project/nvidia-cudnn-cu13/ and the
+     corresponding nvidia-* wheel pages.
+
+The ONNX Runtime core is statically linked (MIT). FFmpeg and its codec
+libraries are covered by the notices shipped with this image. BlurCue itself
+is Apache-2.0; see LICENSE.

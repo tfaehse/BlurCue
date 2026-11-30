@@ -1,0 +1,132 @@
+{
+  "tracking": [
+    {
+      "file": "/Users/tfaehse/Developer/blurcue/tests/fixtures/tracking/reference_case0.npz",
+      "sha256": "c3a05b389863acd7fea21b4c8eea631e5ee244bc2fde5a4f14b30cfc3009ad9e",
+      "bytes": 417753,
+      "case": {
+        "init": [
+          300.0,
+          100.0,
+          140.0,
+          120.0
+        ],
+        "motion": [
+          18,
+          -12
+        ]
+      },
+      "has_graph_outputs": true,
+      "pred_box": [
+        [
+          0.5327085256576538,
+          0.4786117970943451,
+          0.2708032727241516,
+          0.21868279576301575
+        ]
+      ],
+      "conf_score": 0.5808199048042297
+    },
+    {
+      "file": "/Users/tfaehse/Developer/blurcue/tests/fixtures/tracking/reference_case1.npz",
+      "sha256": "7322570c06efe5096f6962031af75e6a4003b9497ad9f39ebbf24c710944c1e9",
+      "bytes": 506116,
+      "case": {
+        "init": [
+          460.0,
+          340.0,
+          80.0,
+          60.0
+        ],
+        "motion": [
+          -14,
+          6
+        ]
+      },
+      "has_graph_outputs": true,
+      "pred_box": [
+        [
+          0.5068710446357727,
+          0.3634176552295685,
+          0.3756190538406372,
+          0.36327049136161804
+        ]
+      ],
+      "conf_score": 0.13320399820804596
+    },
+    {
+      "file": "/Users/tfaehse/Developer/blurcue/tests/fixtures/tracking/reference_case2.npz",
+      "sha256": "68d4fcee85f9bbf5f0e0409fac1ecfefab81f34d4932ad303d4a1f8d445161ed",
+      "bytes": 477306,
+      "case": {
+        "init": [
+          40.0,
+          360.0,
+          56.0,
+          44.0
+        ],
+        "motion": [
+          4,
+          5
+        ]
+      },
+      "has_graph_outputs": true,
+      "pred_box": [
+        [
+          0.5567147135734558,
+          0.4316842257976532,
+          0.39226263761520386,
+          0.40272611379623413
+        ]
+      ],
+      "conf_score": 0.12879616022109985
+    },
+    {
+      "file": "/Users/tfaehse/Developer/blurcue/tests/fixtures/tracking/reference_case3.npz",
+      "sha256": "6a4f7d4956014a6b53fb1612d92cfaa13dbd2d594e29cc2857bf1e8e539fa505",
+      "bytes": 53670,
+      "case": {
+        "init": [
+          200.0,
+          140.0,
+          240.0,
+          180.0
+        ],
+        "motion": [
+          -25,
+          18
+        ]
+      },
+      "has_graph_outputs": true,
+      "pred_box": [
+        [
+          0.497698038816452,
+          0.4899233877658844,
+          0.22797951102256775,
+          0.186742901802063
+        ]
+      ],
+      "conf_score": 0.7060683965682983
+    }
+  ],
+  "segmentation": {
+    "file": "/Users/tfaehse/Developer/blurcue/tests/fixtures/segmentation/evitsam_l0_reference.npz",
+    "sha256": "5584bb343213e3194b68e20a3fcf896111b7a8dbe97c51519761f4e868f00ef7",
+    "bytes": 4509522,
+    "prepadded": [
+      384,
+      512
+    ],
+    "has_graph_outputs": true,
+    "ious": {
+      "center": 0.8410371541976929,
+      "edge": 0.7753098011016846,
+      "wide": 0.5710991024971008
+    }
+  },
+  "notes": {
+    "frames": "deterministic u8 formula textures (see synthetic_frame_u8)",
+    "crops": "Rust-equivalent: u8 gather, /255, cv2 INTER_LINEAR float resize",
+    "graph_outputs": "generated with the pinned ONNX graphs when present"
+  }
+}

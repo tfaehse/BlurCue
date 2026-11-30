@@ -1,0 +1,70 @@
+# Canonical shipping defaults for BlurCue Desktop (new schema; the legacy
+# config/ files are not part of the native desktop product).
+
+[detector]
+# The pinned detector is selected by the bundled manifest (see
+# models/detection/manifest.toml); settings here govern its behavior only.
+# ByteTrack high-score association threshold.
+high_score_threshold = 0.35
+# Low-score pool used only for association with already-tracked objects.
+low_score_threshold = 0.10
+# Classes selected for redaction by default.
+selected_classes = ["face", "plate"]
+# View scheduling: "full" = one full-frame view per frame (batch 1);
+# "auto" = full-frame view plus overlapping tiles on large sources.
+view_schedule = "auto"
+tile_size = 1080
+tile_overlap = 0.15
+# Automatic tiling engages only when the LONGER image edge strictly
+# exceeds this (px); at or below it the full-frame view runs alone.
+min_full_frame_dim = 1280
+# Duplicate merge across views (IoU, per class).
+merge_iou = 0.5
+# Box margin grown onto each box before rendering.
+box_margin = 0.0
+
+[tracking]
+# Deterministic ByteTrack parameters (normalized display space). Gate
+# distances are association-cost thresholds (cost = 1 - IoU), following
+# upstream ByteTrack (first stage 0.8, second stage 0.5).
+high_gate_distance = 0.8
+low_gate_distance = 0.5
+max_age_frames = 30
+min_hits = 3
+
+[recovery]
+# Optional UETrack-S pack; an absent pack leaves all box work fully usable
+# (recovery and tracker propagation simply do not run).
+enabled = true
+# Bounded gap: recovery attempts stop after this many missed frames and the
+# ID retires for review.
+max_recovery_gap_frames = 45
+# Minimum tracker confidence to accept a recovery step (rejected steps keep
+# the prior box and mark the gap for review).
+min_confidence = 0.10
+# Consecutive rejected attempts after which the ID retires.
+max_failed_attempts = 2
+# "Track until loss" (the default tracking mode): the walk stops when the
+# view-clipped box collapses below this fraction of the last accepted area
+# while touching the frame edge — the object left the view.
+min_visible_fraction = 0.35
+# ...or when it overlaps a DIFFERENT track's box above this IoU — the
+# tracker is about to merge into the other object (ID-switch risk).
+max_cross_iou = 0.7
+
+[masks]
+# Optional EfficientViT-SAM-L0 pack; absent pack leaves "Refine to mask"
+# unavailable while box redaction keeps working everywhere.
+enabled = true
+
+[render]
+effect = "blur"           # blur | pixelate | blackout
+blur_radius_px = 24       # at 1080p reference height, scaled by display height
+pixelate_block_px = 24
+review_overlays_default = true
+
+[export]
+# Default direct export writes only the anonymized video.
+also_save_project = false
+video_crf = 20
+video_preset = "veryfast"

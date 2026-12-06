@@ -83,9 +83,9 @@ impl RfDetrOnnx {
         &self.manifest
     }
 
-    /// Probe ascending power-of-two batch sizes (`2, 4, 8, ...` up to
-    /// `max_probe`) until OOM or error, then return a safe recommended batch
-    /// size with VRAM headroom for UETrack/decode/UI.
+    /// Probe ascending power-of-two batch sizes (`1, 2, 4, 8, ...` up to
+    /// `max_probe`), timing each to find the **fastest safe** batch size
+    /// (lowest ms/view) with VRAM headroom for UETrack/decode/UI.
     ///
     /// Non-CUDA/TRT providers (including macOS CoreML and CPU) and fixed
     /// batch-1 models immediately return `1`.
@@ -102,46 +102,101 @@ impl RfDetrOnnx {
 
         let s = self.input_size as usize;
         let per_view = 3 * s * s;
-        let mut max_ok = 1usize;
+        let mut measurements: Vec<(usize, f64)> = Vec::new();
+        let mut best_ms_per_view = f64::INFINITY;
         let mut failed_at: Option<usize> = None;
-        let mut b = 2usize;
+        let mut b = 1usize;
+
         while b <= max_probe {
-            let run_ok = if self.input_fp16 {
-                let buf = vec![half::f16::ZERO; b * per_view];
-                TensorRef::from_array_view(([b, 3, s, s], buf.as_slice()))
-                    .and_then(|arr| {
-                        self.session
-                            .run(ort::inputs![self.input_name.as_str() => arr])
-                    })
-                    .is_ok()
-            } else {
-                let buf = vec![0.0f32; b * per_view];
-                TensorRef::from_array_view(([b, 3, s, s], buf.as_slice()))
-                    .and_then(|arr| {
-                        self.session
-                            .run(ort::inputs![self.input_name.as_str() => arr])
-                    })
-                    .is_ok()
+            let run_once = |sess: &mut Session,
+                            input_name: &str,
+                            fp16: bool,
+                            buf_f32: &[f32],
+                            buf_f16: &[half::f16]|
+             -> bool {
+                if fp16 {
+                    TensorRef::from_array_view(([b, 3, s, s], buf_f16))
+                        .and_then(|arr| sess.run(ort::inputs![input_name => arr]))
+                        .is_ok()
+                } else {
+                    TensorRef::from_array_view(([b, 3, s, s], buf_f32))
+                        .and_then(|arr| sess.run(ort::inputs![input_name => arr]))
+                        .is_ok()
+                }
             };
-            if run_ok {
-                max_ok = b;
-                b = b.saturating_mul(2);
+
+            let (buf_f32, buf_f16) = if self.input_fp16 {
+                (Vec::new(), vec![half::f16::ZERO; b * per_view])
             } else {
+                (vec![0.0f32; b * per_view], Vec::new())
+            };
+
+            // 1 warmup pass (initializes cuDNN/workspace for this batch shape).
+            if !run_once(
+                &mut self.session,
+                self.input_name.as_str(),
+                self.input_fp16,
+                &buf_f32,
+                &buf_f16,
+            ) {
                 failed_at = Some(b);
                 break;
             }
+
+            // 2 timed passes to measure steady-state ms/view.
+            const TIMED_ITERS: usize = 2;
+            let t0 = std::time::Instant::now();
+            let mut ok = true;
+            for _ in 0..TIMED_ITERS {
+                if !run_once(
+                    &mut self.session,
+                    self.input_name.as_str(),
+                    self.input_fp16,
+                    &buf_f32,
+                    &buf_f16,
+                ) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                failed_at = Some(b);
+                break;
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let ms_per_view = elapsed_ms / (b * TIMED_ITERS) as f64;
+            measurements.push((b, ms_per_view));
+            if ms_per_view < best_ms_per_view {
+                best_ms_per_view = ms_per_view;
+            } else if b >= 8 && ms_per_view > best_ms_per_view * 1.15 {
+                // Throughput already peaked and regressed by >15%; stop early.
+                break;
+            }
+            b = b.saturating_mul(2);
         }
 
-        // Keep 50% VRAM headroom when >= 4 fit so UETrack, decoder, and UI
-        // share GPU memory safely without borderline OOMs.
-        let recommended = if max_ok >= 4 { max_ok / 2 } else { max_ok };
-        let detail = match failed_at {
-            Some(fail_b) => format!(
-                "Recommended batch size {recommended} ({provider}; max fit {max_ok}, hit limit at {fail_b})"
+        let max_ok = measurements.last().map(|&(sz, _)| sz).unwrap_or(1);
+        let recommended = select_optimal_batch(&measurements, failed_at);
+        let b1_ms = measurements
+            .iter()
+            .find(|&&(sz, _)| sz == 1)
+            .map(|&(_, ms)| ms);
+        let rec_ms = measurements
+            .iter()
+            .find(|&&(sz, _)| sz == recommended)
+            .map(|&(_, ms)| ms);
+
+        let detail = match (rec_ms, b1_ms, failed_at) {
+            (Some(rms), Some(b1), Some(fail_b)) if recommended > 1 => format!(
+                "Fastest safe batch size {recommended} ({provider}; {rms:.1} ms/view vs {b1:.1} ms/view at B=1, max fit {max_ok}, limit at {fail_b})"
             ),
-            None => format!(
-                "Recommended batch size {recommended} ({provider}; tested cleanly up to {max_ok})"
+            (Some(rms), Some(b1), None) if recommended > 1 => format!(
+                "Fastest safe batch size {recommended} ({provider}; {rms:.1} ms/view vs {b1:.1} ms/view at B=1, max fit {max_ok})"
             ),
+            (Some(rms), _, _) => format!(
+                "Fastest safe batch size {recommended} ({provider}; {rms:.1} ms/view, max fit {max_ok})"
+            ),
+            _ => format!("Recommended batch size {recommended} ({provider}; max fit {max_ok})"),
         };
         BatchProbeResult {
             recommended,
@@ -671,6 +726,34 @@ fn validate_session_io(
     Ok((supports_dynamic_batch, is_fp16))
 }
 
+/// Pick the fastest safe batch size from `(batch_size, ms_per_view)` timings.
+///
+/// Avoids picking a batch right on the OOM cliff when `failed_at == Some(b * 2)`
+/// and `b >= 4` (leaving VRAM headroom for UETrack + decoder + UI), and prefers
+/// the smallest batch within 3% of the best ms/view.
+fn select_optimal_batch(measurements: &[(usize, f64)], failed_at: Option<usize>) -> usize {
+    if measurements.is_empty() {
+        return 1;
+    }
+    let max_ok = measurements.last().map(|&(b, _)| b).unwrap_or(1);
+    let safe: Vec<(usize, f64)> = measurements
+        .iter()
+        .copied()
+        .filter(|&(b, _)| !(b == max_ok && b >= 4 && failed_at == Some(b.saturating_mul(2))))
+        .collect();
+    let pool = if safe.is_empty() {
+        measurements
+    } else {
+        safe.as_slice()
+    };
+    let best_ms = pool.iter().map(|&(_, ms)| ms).fold(f64::INFINITY, f64::min);
+    let threshold = best_ms * 1.03;
+    pool.iter()
+        .find(|&&(_, ms)| ms <= threshold)
+        .map(|&(b, _)| b)
+        .unwrap_or(1)
+}
+
 fn is_oom_error_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("out of memory")
@@ -859,5 +942,20 @@ mod tests {
         assert!(msg.contains("batch of 8 views"));
         assert!(msg.contains("Max GPU batch size"));
         assert!(msg.contains("to 4"));
+    }
+
+    #[test]
+    fn select_optimal_batch_picks_fastest_with_headroom_and_tiebreak() {
+        // Large 704 on RTX 3060 profile: B=8 is fastest even though B=16 fits.
+        let rtx = [(1, 35.0), (2, 29.0), (4, 25.5), (8, 24.0), (16, 27.0)];
+        assert_eq!(select_optimal_batch(&rtx, None), 8);
+
+        // Within 3% tie-breaker prefers smaller batch size (saves VRAM).
+        let flat = [(1, 35.0), (2, 26.0), (4, 24.3), (8, 24.0), (16, 23.9)];
+        assert_eq!(select_optimal_batch(&flat, None), 4);
+
+        // Avoids sitting right on the OOM cliff (max_ok=16, failed_at=32).
+        let cliff = [(1, 40.0), (2, 30.0), (4, 25.0), (8, 22.0), (16, 20.0)];
+        assert_eq!(select_optimal_batch(&cliff, Some(32)), 8);
     }
 }

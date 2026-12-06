@@ -794,7 +794,7 @@ fn detection_section(
                                     egui::Button::new(btn_label),
                                 )
                                 .on_hover_text(
-                                    "Test ascending batch sizes for the selected model until GPU memory limit and pick a safe setting (CoreML/CPU uses 1)",
+                                    "Benchmark ascending batch sizes for the selected model and pick the fastest safe setting (CoreML/CPU uses 1)",
                                 )
                                 .clicked()
                             {
@@ -928,7 +928,7 @@ fn detection_section(
                                     egui::Button::new(btn_label),
                                 )
                                 .on_hover_text(
-                                    "Test ascending batch sizes for the selected model until GPU memory limit and pick a safe setting (CoreML/CPU uses 1)",
+                                    "Benchmark ascending batch sizes for the selected model and pick the fastest safe setting (CoreML/CPU uses 1)",
                                 )
                                 .clicked()
                             {

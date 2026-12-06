@@ -553,11 +553,32 @@ pub fn run_direct_pipeline(
         .join()
         .unwrap_or_else(|_| Err(EngineError::Job("audio worker panicked".into())));
 
-    let failure = decode_res
-        .err()
-        .or_else(|| analyze_res.err())
-        .or(frames_written.err())
-        .or(audio_written.err());
+    // Prefer root-cause worker errors over cascading channel disconnects
+    // (e.g. an analyzer error dropping `decode_rx` causes the decode worker
+    // to return `"decoder peer disconnected"`).
+    let is_peer_disconnect = |e: &EngineError| {
+        matches!(
+            e,
+            EngineError::Job(msg)
+                if msg == "decoder peer disconnected"
+                    || msg == "render peer disconnected"
+                    || msg == "audio sink disconnected"
+        )
+    };
+    let mut failure: Option<EngineError> = None;
+    for err in [
+        decode_res.err(),
+        analyze_res.err(),
+        frames_written.err(),
+        audio_written.err(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if failure.as_ref().is_none_or(is_peer_disconnect) {
+            failure = Some(err);
+        }
+    }
 
     // All workers have joined; the Arc refcount is 1 and can be unwrapped.
     let sink = Arc::try_unwrap(sink)

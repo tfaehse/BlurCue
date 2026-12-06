@@ -17,6 +17,10 @@ pub struct TrackerConfig {
     pub high_score_threshold: f32,
     /// Low-score floor for the stage-2 pool.
     pub low_score_threshold: f32,
+    /// Optional per-class `(class_id, high_score, low_score)` threshold
+    /// overrides. Classes not listed fall back to `high_score_threshold` /
+    /// `low_score_threshold`.
+    pub class_thresholds: Vec<(ClassId, f32, f32)>,
     /// Maximum association cost (1 - IoU) for stage 1.
     pub high_gate_distance: f32,
     /// Maximum association cost for stage 2.
@@ -43,6 +47,7 @@ impl Default for TrackerConfig {
         Self {
             high_score_threshold: 0.35,
             low_score_threshold: 0.10,
+            class_thresholds: Vec::new(),
             high_gate_distance: 0.8,
             low_gate_distance: 0.5,
             max_age_frames: 30,
@@ -219,25 +224,55 @@ impl ByteTracker {
             .collect()
     }
 
-    /// Advance exactly one frame. `dets` may be empty — the tick still runs.
+    /// Advance exactly one frame with zero camera shift.
     pub fn tick(&mut self, frame: FrameIndex, dets: &[TrackedDetection]) -> TrackerTick {
-        // 1. Predict motion for every track (and clear fresh_spawn from prior ticks).
+        self.tick_with_camera_shift(frame, dets, (0.0, 0.0))
+    }
+
+    /// Advance exactly one frame, compensating every active track's predicted
+    /// position for global camera translation `(dx, dy)` before association.
+    pub fn tick_with_camera_shift(
+        &mut self,
+        frame: FrameIndex,
+        dets: &[TrackedDetection],
+        camera_shift: (f32, f32),
+    ) -> TrackerTick {
+        // 1. Predict motion for every track (clearing fresh_spawn from prior
+        //    ticks) and apply camera motion compensation.
+        let has_shift = camera_shift.0.abs() > 1e-6 || camera_shift.1.abs() > 1e-6;
         for t in &mut self.tracks {
             t.fresh_spawn = false;
             t.motion.predict();
+            if has_shift {
+                t.motion.apply_camera_shift(camera_shift.0, camera_shift.1);
+            }
         }
 
-        // 2. Split pools deterministically (score desc, then position).
+        // 2. Split pools deterministically (score desc, then position),
+        //    honoring per-class thresholds when configured.
+        let high_for = |class: ClassId| -> f32 {
+            self.config
+                .class_thresholds
+                .iter()
+                .find(|(c, _, _)| *c == class)
+                .map(|(_, hi, _)| *hi)
+                .unwrap_or(self.config.high_score_threshold)
+        };
+        let low_for = |class: ClassId| -> f32 {
+            self.config
+                .class_thresholds
+                .iter()
+                .find(|(c, _, _)| *c == class)
+                .map(|(_, _, lo)| *lo)
+                .unwrap_or(self.config.low_score_threshold)
+        };
         let mut high: Vec<&TrackedDetection> = dets
             .iter()
-            .filter(|d| d.score >= self.config.high_score_threshold)
+            .filter(|d| d.score >= high_for(d.class))
             .collect();
         let mut low: Vec<&TrackedDetection> = dets
             .iter()
-            .filter(|d| {
-                d.score >= self.config.low_score_threshold
-                    && d.score < self.config.high_score_threshold
-            })
+            .filter(|d| d.score >= low_for(d.class) && d.score < high_for(d.class))
             .collect();
         high.sort_by(|a, b| {
             b.score

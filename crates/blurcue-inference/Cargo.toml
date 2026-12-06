@@ -46,5 +46,7 @@ objc2-foundation = { version = "0.3", features = [
 default = []
 # CUDA execution provider (Windows/Linux NVIDIA). Compiled only where built.
 cuda = ["ort/cuda"]
+# TensorRT execution provider (NVIDIA FP16 + disk engine cache, falls back to CUDA EP).
+tensorrt = ["cuda", "ort/tensorrt"]
 # CoreML execution provider (macOS Apple silicon).
 coreml = ["ort/coreml"]

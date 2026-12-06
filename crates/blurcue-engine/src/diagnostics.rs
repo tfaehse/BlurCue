@@ -174,6 +174,7 @@ fn run_inner(req: &SelfcheckRequest, checks: &mut Vec<String>) -> Result<Selfche
                 merge_iou: 0.5,
                 margin: 0.0,
                 view_schedule: blurcue_inference::ViewSchedule::FullFrameOnly,
+                ..blurcue_inference::DetectorConfig::default()
             };
             let started = Instant::now();
             let mut detections = Vec::new();
@@ -272,4 +273,54 @@ pub fn write_receipt(receipt: &SelfcheckReceipt, path: &std::path::Path) -> Resu
     }
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     serde_json::to_writer_pretty(file, receipt).map_err(|e| e.to_string())
+}
+
+/// Engine-level result of probing the safe GPU batch size for a detector variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchProbeReport {
+    pub recommended: u32,
+    pub max_ok: u32,
+    pub provider: String,
+    pub detail: String,
+}
+
+/// Probe the safe GPU batch size for `variant` on `device`.
+///
+/// On macOS (CoreML), batching is hardcoded to `1` without running a GPU probe.
+/// On Windows/Linux CUDA/TensorRT with a dynamic-batch model, probes ascending
+/// powers of two up to `32` until OOM and returns a safe setting with headroom.
+pub fn probe_detector_batch_size(
+    variant: crate::settings::DetectorVariantChoice,
+    device: blurcue_inference::DeviceChoice,
+) -> Result<BatchProbeReport, crate::EngineError> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (variant, device);
+        Ok(BatchProbeReport {
+            recommended: 1,
+            max_ok: 1,
+            provider: "CoreMLExecutionProvider".into(),
+            detail: "macOS CoreML uses batch size 1".into(),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (model_path, manifest_path) = crate::resources::resolve_detector_for_choice(variant)
+            .ok_or_else(|| {
+                crate::EngineError::Config(format!(
+                    "detector pack '{}' is not installed — download it in Models & device first",
+                    variant.catalog_pack_id()
+                ))
+            })?;
+        let mut detector =
+            blurcue_inference::detector::load_detector(&model_path, &manifest_path, device)?;
+        let res = detector.probe_safe_batch_size(32);
+        Ok(BatchProbeReport {
+            recommended: res.recommended.max(1) as u32,
+            max_ok: res.max_ok.max(1) as u32,
+            provider: res.provider,
+            detail: res.detail,
+        })
+    }
 }

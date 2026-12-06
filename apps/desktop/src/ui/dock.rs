@@ -150,28 +150,49 @@ pub struct ResultPanel {
     pub duration_seconds: Option<f64>,
 }
 
-/// "faces and plates" / "faces" / "license plates" — from the ENABLED
-/// detection classes (never hardcoded to both).
-pub fn classes_phrase(classes: &[String]) -> &'static str {
-    let faces = classes.iter().any(|c| c == "face");
-    let plates = classes.iter().any(|c| c == "plate");
-    match (faces, plates) {
-        (true, true) => "faces and plates",
-        (true, false) => "faces",
-        (false, true) => "license plates",
-        // An empty class list cannot Save, but a hand-edited mirror must
-        // still read sensibly.
-        (false, false) => "faces or plates",
+/// Human-readable phrase for the ENABLED detection classes (never hardcoded).
+pub fn classes_phrase(classes: &[String]) -> String {
+    let has = |name: &str| classes.iter().any(|c| c == name);
+    let faces = has("face");
+    let plates = has("plate");
+    let people = has("person");
+    let vehicles = has("vehicle");
+    let bicycles = has("bicycle");
+    if faces && plates && !people && !vehicles && !bicycles {
+        return "faces and plates".to_string();
+    }
+    let mut parts: Vec<&'static str> = Vec::new();
+    if faces {
+        parts.push("faces");
+    }
+    if plates {
+        parts.push("license plates");
+    }
+    if people {
+        parts.push("people");
+    }
+    if vehicles {
+        parts.push("vehicles");
+    }
+    if bicycles {
+        parts.push("bicycles");
+    }
+    match parts.as_slice() {
+        [] => "faces or plates".to_string(),
+        [only] => (*only).to_string(),
+        [a, b] => format!("{a} and {b}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
     }
 }
 
 /// The zero-detection first screen's message: capitalized classes phrase.
 pub fn zero_detection_message(classes: &[String]) -> String {
-    match classes_phrase(classes) {
+    match classes_phrase(classes).as_str() {
         "faces and plates" => "No faces or plates detected".to_string(),
         "faces" => "No faces detected".to_string(),
         "license plates" => "No license plates detected".to_string(),
-        _ => "Nothing was detected".to_string(),
+        "faces or plates" => "Nothing was detected".to_string(),
+        other => format!("No {other} detected"),
     }
 }
 

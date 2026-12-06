@@ -12,7 +12,7 @@ pub mod postprocess;
 pub mod preprocess;
 pub mod tiles;
 
-pub use onnx::{RfDetrOnnx, load_detector};
+pub use onnx::{BatchProbeResult, RfDetrOnnx, load_detector};
 
 use crate::{InferenceResult, PixelView};
 use blurcue_domain::{ClassId, FrameKey, NormalizedRect};
@@ -60,16 +60,41 @@ pub struct DetectorConfig {
     /// Lowest score still reported to the engine; the low-score pool is used
     /// only for association with already-tracked objects.
     pub low_score_threshold: f32,
+    /// Optional per-class low-score overrides `(class_id, threshold)`. Classes
+    /// not listed fall back to `low_score_threshold`.
+    pub class_low_thresholds: Vec<(ClassId, f32)>,
     /// Classes to report (by detector channel id). Others are dropped.
     pub selected_classes: Vec<ClassId>,
     /// Per-class IoU threshold at which duplicate detections from different
-    /// views are merged (greedy NMS).
+    /// views are fused (Weighted Boxes Fusion).
     pub merge_iou: f32,
     /// Proportional box margin grown onto each output rect after merging.
     /// The raw (tracking) rect is unaffected.
     pub margin: f32,
     /// View scheduling policy.
     pub view_schedule: ViewSchedule,
+    /// When true, schedule bounded centered square ROI zoom crops around
+    /// low-confidence detections and `roi_hints` (small active tracks) to
+    /// recover and tighten distant faces/plates.
+    pub roi_zoom_refine: bool,
+    /// Optional normalized rects (e.g. predicted positions of small active
+    /// tracks from ByteTrack) that should be considered for ROI zoom crops.
+    pub roi_hints: Vec<NormalizedRect>,
+    /// Maximum number of views per batched GPU inference call (`>= 1`).
+    /// Larger view counts are split into chunks of at most this size to bound
+    /// peak VRAM usage.
+    pub max_batch_size: usize,
+}
+
+impl DetectorConfig {
+    /// Effective low-score threshold for `class`.
+    pub fn low_threshold_for(&self, class: ClassId) -> f32 {
+        self.class_low_thresholds
+            .iter()
+            .find(|(c, _)| *c == class)
+            .map(|(_, t)| *t)
+            .unwrap_or(self.low_score_threshold)
+    }
 }
 
 impl Default for DetectorConfig {
@@ -77,10 +102,14 @@ impl Default for DetectorConfig {
         Self {
             high_score_threshold: 0.35,
             low_score_threshold: 0.10,
+            class_low_thresholds: Vec::new(),
             selected_classes: vec![ClassId(1), ClassId(3)], // face, plate
             merge_iou: 0.5,
             margin: 0.0,
             view_schedule: ViewSchedule::default(),
+            roi_zoom_refine: false,
+            roi_hints: Vec::new(),
+            max_batch_size: 8,
         }
     }
 }
@@ -137,4 +166,27 @@ pub trait FrameDetector: Send {
         cfg: &DetectorConfig,
         out: &mut Vec<Detection>,
     ) -> InferenceResult<DetectTrace>;
+
+    /// True when this detector can efficiently batch multiple independent
+    /// frames into a single GPU inference call (requires dynamic batch axis +
+    /// GPU EP and `max_batch_size > 1`).
+    fn can_batch_frames(&self, _max_batch_size: usize) -> bool {
+        false
+    }
+
+    /// Detect on a contiguous batch of frames, returning one `(detections, trace)`
+    /// pair per input frame in order. Default loops [`Self::detect_frame`].
+    fn detect_frames_batch(
+        &mut self,
+        frames: &[(&PixelView<'_>, FrameKey)],
+        cfg: &DetectorConfig,
+    ) -> InferenceResult<Vec<(Vec<Detection>, DetectTrace)>> {
+        let mut results = Vec::with_capacity(frames.len());
+        for &(view, key) in frames {
+            let mut dets = Vec::new();
+            let trace = self.detect_frame(view, key, cfg, &mut dets)?;
+            results.push((dets, trace));
+        }
+        Ok(results)
+    }
 }

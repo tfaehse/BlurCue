@@ -91,6 +91,76 @@ pub(crate) struct VideoEncoder {
 // because nothing else can reference the internals.
 unsafe impl Send for VideoEncoder {}
 
+/// Allocate, configure, and open one H.264 `AVCodecContext`.
+fn open_h264_context(
+    codec: *const ffi::AVCodec,
+    config: &EncoderConfig,
+    global_header: bool,
+    is_hw: bool,
+) -> MediaResult<*mut ffi::AVCodecContext> {
+    // SAFETY: allocation succeeds or returns null; freed on error paths below.
+    let mut ctx = unsafe { ffi::avcodec_alloc_context3(codec) };
+    if ctx.is_null() {
+        return Err(MediaError::Encode("failed to allocate encoder".into()));
+    }
+    // SAFETY: ctx fields are written before avcodec_open2; every value is valid.
+    unsafe {
+        let c = &mut *ctx;
+        c.codec_type = ffi::AVMEDIA_TYPE_VIDEO;
+        c.codec_id = ffi::AV_CODEC_ID_H264;
+        c.width = config.width as c_int;
+        c.height = config.height as c_int;
+        c.pix_fmt = ffi::AV_PIX_FMT_YUV420P;
+        c.time_base = ffi::AVRational::new(config.time_base.num, config.time_base.den);
+        // Target bitrate for bitrate-driven encoders (VideoToolbox, NVENC,
+        // QSV, libopenh264). At CRF 20 on 1080p (~2.07M px), ~8 Mbps gives
+        // crisp visual quality; scale with pixel area and 2^((20 - crf)/6).
+        let pixels = (config.width as f64) * (config.height as f64);
+        let crf_factor = 2.0_f64.powf((20.0 - (config.crf.min(51) as f64)) / 6.0);
+        let target_bps = (pixels * 4.0 * crf_factor).clamp(500_000.0, 80_000_000.0) as i64;
+        c.bit_rate = target_bps;
+        if global_header {
+            c.flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER;
+        }
+    }
+
+    let mut opts: *mut ffi::AVDictionary = std::ptr::null_mut();
+    // SAFETY: opts starts null; av_dict_set allocates; av_dict_free releases.
+    unsafe {
+        if is_hw {
+            // Disable B-frame reordering on hardware encoders (VideoToolbox /
+            // NVENC) so PTS == DTS and lookahead does not leak across edits.
+            ffi::av_dict_set(
+                &mut opts,
+                c"allow_frame_reordering".as_ptr(),
+                c"0".as_ptr(),
+                0,
+            );
+            ffi::av_dict_set(&mut opts, c"bf".as_ptr(), c"0".as_ptr(), 0);
+        } else {
+            ffi::av_dict_set(
+                &mut opts,
+                c"crf".as_ptr(),
+                format!("{}\0", config.crf).as_ptr().cast(),
+                0,
+            );
+            ffi::av_dict_set(
+                &mut opts,
+                c"preset".as_ptr(),
+                format!("{}\0", config.preset).as_ptr().cast(),
+                0,
+            );
+        }
+        let rc = ffi::avcodec_open2(ctx, codec, &mut opts);
+        ffi::av_dict_free(&mut opts);
+        if rc < 0 {
+            ffi::avcodec_free_context(&mut ctx);
+            return Err(ffi::ff_err(rc));
+        }
+    }
+    Ok(ctx)
+}
+
 impl VideoEncoder {
     /// Create and open the encoder. `global_header` must mirror
     /// `AVFMT_GLOBALHEADER` of the chosen output format so x264 puts the
@@ -116,69 +186,60 @@ impl VideoEncoder {
             )));
         }
 
-        // SAFETY: avcodec_find_encoder returns a libav-owned singleton or
-        // null; the default h264 encoder is libx264 wherever x264 is built
-        // in, and other h264 encoders still produce valid mux output.
-        let codec = unsafe { ffi::avcodec_find_encoder(ffi::AV_CODEC_ID_H264) };
-        if codec.is_null() {
-            return Err(MediaError::UnsupportedOutput(
-                "no h264 encoder available in the linked FFmpeg".into(),
-            ));
-        }
-        // SAFETY: allocation succeeds or returns null; freed in Drop and on
-        // error paths below.
-        let mut ctx = unsafe { ffi::avcodec_alloc_context3(codec) };
-        if ctx.is_null() {
-            return Err(MediaError::Encode("failed to allocate encoder".into()));
-        }
-        // SAFETY: ctx fields are written before avcodec_open2; every value is
-        // valid for the encoder.
-        unsafe {
-            let c = &mut *ctx;
-            c.codec_type = ffi::AVMEDIA_TYPE_VIDEO;
-            c.codec_id = ffi::AV_CODEC_ID_H264;
-            c.width = config.width as c_int;
-            c.height = config.height as c_int;
-            c.pix_fmt = ffi::AV_PIX_FMT_YUV420P;
-            c.time_base = ffi::AVRational::new(config.time_base.num, config.time_base.den);
-            // Fallback target bitrate for H.264 encoders that ignore `crf`
-            // (e.g. Cisco libopenh264 on Windows LGPL builds, which otherwise
-            // defaults to libavcodec's 200 kbps floor). Under libx264, `crf`
-            // in `opts` below takes precedence automatically.
-            // At CRF 20 on 1080p (~2.07M px), ~8 Mbps gives crisp visual
-            // quality; scale linearly with pixel area and by 2^((20 - crf)/6).
-            let pixels = (config.width as f64) * (config.height as f64);
-            let crf_factor = 2.0_f64.powf((20.0 - (config.crf.min(51) as f64)) / 6.0);
-            let target_bps = (pixels * 4.0 * crf_factor).clamp(500_000.0, 80_000_000.0) as i64;
-            c.bit_rate = target_bps;
-            if global_header {
-                c.flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER;
+        // Prefer LGPL-compatible hardware H.264 encoders that accept YUV420P
+        // frames directly (VideoToolbox on macOS, NVENC / QSV on Windows &
+        // Linux), falling back automatically to the default H.264 encoder
+        // (libopenh264 on LGPL builds) if unavailable or if open fails (e.g.
+        // headless VM or GPU-less machine). Set `BLURCUE_SW_ENCODE=1` to force
+        // software encoding.
+        let force_sw = std::env::var("BLURCUE_SW_ENCODE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let hw_candidates: &[&std::ffi::CStr] = if force_sw {
+            &[]
+        } else if cfg!(target_os = "macos") {
+            &[c"h264_videotoolbox"]
+        } else {
+            &[c"h264_nvenc", c"h264_qsv"]
+        };
+
+        let mut ctx: *mut ffi::AVCodecContext = std::ptr::null_mut();
+        for &hw_name in hw_candidates {
+            // SAFETY: avcodec_find_encoder_by_name returns a libav-owned
+            // singleton or null.
+            let hw_codec = unsafe { ffi::avcodec_find_encoder_by_name(hw_name.as_ptr()) };
+            if hw_codec.is_null() {
+                continue;
+            }
+            match open_h264_context(hw_codec, config, global_header, true) {
+                Ok(opened) => {
+                    log::info!(
+                        "using hardware H.264 encoder {:?}",
+                        hw_name.to_string_lossy()
+                    );
+                    ctx = opened;
+                    break;
+                }
+                Err(err) => {
+                    log::debug!(
+                        "hardware H.264 encoder {:?} unavailable ({err}); trying fallback",
+                        hw_name.to_string_lossy()
+                    );
+                }
             }
         }
 
-        let mut opts: *mut ffi::AVDictionary = std::ptr::null_mut();
-        // SAFETY: opts starts null; av_dict_set allocates. Options unknown to
-        // the encoder are warned about by libav and remain in the dict for
-        // av_dict_free.
-        unsafe {
-            ffi::av_dict_set(
-                &mut opts,
-                c"crf".as_ptr(),
-                format!("{}\0", config.crf).as_ptr().cast(),
-                0,
-            );
-            ffi::av_dict_set(
-                &mut opts,
-                c"preset".as_ptr(),
-                format!("{}\0", config.preset).as_ptr().cast(),
-                0,
-            );
-            let rc = ffi::avcodec_open2(ctx, codec, &mut opts);
-            ffi::av_dict_free(&mut opts);
-            if rc < 0 {
-                ffi::avcodec_free_context(&mut ctx);
-                return Err(ffi::ff_err(rc));
+        if ctx.is_null() {
+            // SAFETY: avcodec_find_encoder returns a libav-owned singleton or
+            // null; on LGPL builds this selects libopenh264.
+            let codec = unsafe { ffi::avcodec_find_encoder(ffi::AV_CODEC_ID_H264) };
+            if codec.is_null() {
+                return Err(MediaError::UnsupportedOutput(
+                    "no h264 encoder available in the linked FFmpeg".into(),
+                ));
             }
+            ctx = open_h264_context(codec, config, global_header, false)?;
         }
 
         // SAFETY: allocation + buffer setup for the encoder input frame;

@@ -134,6 +134,32 @@ pub fn probe_devices() -> Vec<DeviceReport> {
     reports
 }
 
+#[cfg(feature = "tensorrt")]
+fn tensorrt_cache_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("BLURCUE_TRT_CACHE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return std::path::PathBuf::from(local)
+            .join("BlurCue")
+            .join("trt-cache");
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        return std::path::PathBuf::from(xdg)
+            .join("blurcue")
+            .join("trt-cache");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return std::path::PathBuf::from(home)
+            .join(".cache")
+            .join("blurcue")
+            .join("trt-cache");
+    }
+    std::env::temp_dir().join("blurcue-trt-cache")
+}
+
 /// Map a CoreML compute-unit cap to the provider's preset profiles.
 #[cfg(feature = "coreml")]
 fn coreml_compute_units(max: Option<u32>) -> (ep::coreml::ComputeUnits, String) {
@@ -217,38 +243,93 @@ fn apply_device_provider(
                         "CUDA requested but the CUDA runtime libraries failed to load".into(),
                     ));
                 }
-                // SameAsRequested: the default NextPowerOfTwo strategy
-                // over-reserves the arena by up to 2x, which OOMs a 12 GiB
-                // GPU on the SAM multiplex profile (bundle-measured peak
-                // 11.94 GiB; measured on the RTX 3060 reference machine).
-                // The explicit gpu_mem_limit overrides the runtime's default
-                // arena ceiling, which on this stack stalls the arena near
-                // 5.3 GiB while >6 GiB stays free (measured).
-                let cuda = ep::CUDA::default()
+                // SameAsRequested avoids NextPowerOfTwo's 2x over-reservation on
+                // 12 GiB GPUs without artificially capping 16-24+ GiB GPUs.
+                // TF32 + conv max workspace + conv-bias fusion + NHWC unlock
+                // Ampere/Ada/Blackwell Tensor Cores for FP32 models.
+                let mut cuda_builder = ep::CUDA::default()
                     .with_device_id(device_id as i32)
                     .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
-                    .with_memory_limit(10 * 1024 * 1024 * 1024)
-                    .build();
+                    .with_tf32(true)
+                    .with_conv_max_workspace(true)
+                    .with_fuse_conv_bias(true)
+                    .with_prefer_nhwc(true);
+                if let Ok(mib) = std::env::var("BLURCUE_CUDA_MEM_LIMIT_MIB")
+                    && let Ok(mib) = mib.trim().parse::<usize>()
+                    && mib > 0
+                {
+                    cuda_builder = cuda_builder.with_memory_limit(mib * 1024 * 1024);
+                }
+                if std::env::var("BLURCUE_CUDA_GRAPH")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false)
+                {
+                    cuda_builder = cuda_builder.with_cuda_graph(true);
+                }
+                let cuda = cuda_builder.build();
+
+                // When compiled with the `tensorrt` feature and TensorRT is
+                // loadable, register TensorRT EP (FP16 + FP32 LayerNorm +
+                // persistent disk engine/timing cache) ahead of CUDA EP so any
+                // unsupported subgraph falls back to CUDA, never CPU.
+                #[cfg(feature = "tensorrt")]
+                let (providers, actual_provider, ep_detail) =
+                    if ep::TensorRT::is_available().unwrap_or(false) {
+                        let cache_dir = tensorrt_cache_dir();
+                        let _ = std::fs::create_dir_all(&cache_dir);
+                        let cache_str = cache_dir.to_string_lossy().into_owned();
+                        let trt = ep::TensorRT::default()
+                            .with_device_id(device_id as i32)
+                            .with_fp16(true)
+                            .with_layer_norm_fp32_fallback(true)
+                            .with_engine_cache(true)
+                            .with_engine_cache_path(&cache_str)
+                            .with_timing_cache(true)
+                            .with_timing_cache_path(&cache_str)
+                            .build();
+                        (
+                            vec![trt, cuda],
+                            "TensorrtExecutionProvider".to_string(),
+                            format!(
+                                "TensorRT EP (FP16 + FP32 LayerNorm, cache: {cache_str}) + \
+                                 CUDA EP fallback on device {device_id}"
+                            ),
+                        )
+                    } else {
+                        (
+                            vec![cuda],
+                            "CUDAExecutionProvider".to_string(),
+                            format!(
+                                "CUDA EP registered on device {device_id} (TF32, NHWC, \
+                                 arena: same-as-requested; CPU-EP fallback disabled)"
+                            ),
+                        )
+                    };
+                #[cfg(not(feature = "tensorrt"))]
+                let (providers, actual_provider, ep_detail) = (
+                    vec![cuda],
+                    "CUDAExecutionProvider".to_string(),
+                    format!(
+                        "CUDA EP registered on device {device_id} (TF32, NHWC, \
+                         arena: same-as-requested; CPU-EP fallback disabled)"
+                    ),
+                );
+
                 // A registered-but-unloadable provider (e.g. the CUDA EP
                 // dll missing beside the runtime) must FAIL the commit, not
-                // silently run on CPU while the report claims acceleration:
-                // `GetAvailableProviders` lists what the runtime COMPILED
-                // IN, which is exactly what is_available() returns, so the
-                // commit itself is the only honest gate.
+                // silently run on CPU while the report claims acceleration.
                 let builder = builder
-                    .with_execution_providers([cuda])
+                    .with_execution_providers(providers)
                     .and_then(|b| b.with_disable_cpu_fallback())
                     .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?;
                 Ok((
                     builder,
                     DeviceReport {
                         requested: choice,
-                        actual_provider: "CUDAExecutionProvider".into(),
+                        actual_provider,
                         accelerated: true,
                         detail: format!(
-                            "CUDA EP registered on device {device_id} (arena: same-as-requested; \
-                             CPU-EP fallback disabled); provider failure at session commit is a \
-                             hard error"
+                            "{ep_detail}; provider failure at session commit is a hard error"
                         ),
                     },
                 ))

@@ -68,38 +68,50 @@ pub struct DirectAnalyzer {
     /// Optional UETrack-S recovery driver (absent in box-only mode — a
     /// supported state; binding happens when a verified pack is installed).
     pub recovery: Option<TrackRecoveryDriver>,
+    /// Lightweight frame-to-frame camera motion estimator (CMC).
+    pub cmc: crate::tracking::CameraMotionEstimator,
     /// Project writer when project output is selected (None = video only).
     pub project: Option<blurcue_project::ProjectDocument>,
 }
 
-impl FrameAnalyzer for DirectAnalyzer {
-    fn finish(&mut self) -> Result<(), EngineError> {
-        Ok(())
-    }
-
-    fn analyze(&mut self, frame: &SourceFrame) -> Result<AnalysisOut, EngineError> {
-        let key = FrameKey::new(SourceId(1), FrameIndex(frame.index));
-        let view = PixelView::new(&frame.pixels, frame.width, frame.height, frame.width * 3);
-
-        // 1. Detector: every scheduled view is a separate batch-one call;
-        //    results merged into frame-normalized coordinates with low
-        //    scores retained for ByteTrack's second stage.
-        let mut dets: Vec<blurcue_inference::detector::Detection> = Vec::new();
-        let cfg = blurcue_inference::DetectorConfig {
+impl DirectAnalyzer {
+    fn build_detector_config(
+        &self,
+        roi_hints: Vec<blurcue_domain::NormalizedRect>,
+    ) -> blurcue_inference::DetectorConfig {
+        let class_map = blurcue_domain::ClassMap::application();
+        let class_low_thresholds: Vec<(ClassId, f32)> = self
+            .class_ids
+            .iter()
+            .filter_map(|&cid| {
+                let name = class_map.name(cid)?;
+                Some((cid, self.settings.detector.low_threshold_for(name)))
+            })
+            .collect();
+        blurcue_inference::DetectorConfig {
             high_score_threshold: self.settings.detector.high_score_threshold,
             low_score_threshold: self.settings.detector.low_score_threshold,
+            class_low_thresholds,
             selected_classes: self.class_ids.clone(),
             merge_iou: self.settings.detector.merge_iou,
             margin: 0.0, // raw geometry; margin applied only for rendering
             view_schedule: self.settings.detector.view_schedule.into(),
-        };
-        let trace = self
-            .detector
-            .detect_frame(&view, key, &cfg, &mut dets)
-            .map_err(EngineError::from)?;
+            roi_zoom_refine: self.settings.detector.roi_zoom_refine,
+            roi_hints,
+            max_batch_size: self.settings.detector.max_batch_size.max(1) as usize,
+        }
+    }
 
+    fn finish_frame_after_detect(
+        &mut self,
+        frame: &SourceFrame,
+        view: &PixelView<'_>,
+        camera_shift: (f32, f32),
+        dets: &[blurcue_inference::detector::Detection],
+        view_calls: u64,
+    ) -> Result<AnalysisOut, EngineError> {
         // 2. One ByteTrack tick for this frame (even when every view was
-        //    empty) — the tick happens after the merge, never per tile.
+        //    empty) — compensated for global camera motion, after cross-view merge.
         let tracked: Vec<TrackedDetection> = dets
             .iter()
             .map(|d| TrackedDetection {
@@ -108,7 +120,9 @@ impl FrameAnalyzer for DirectAnalyzer {
                 score: d.score,
             })
             .collect();
-        let mut tick = self.tracker.tick(FrameIndex(frame.index), &tracked);
+        let mut tick =
+            self.tracker
+                .tick_with_camera_shift(FrameIndex(frame.index), &tracked, camera_shift);
 
         // 3. Bounded UETrack recovery for eligible established tracks that
         //    both association passes missed. Ordinary matched frames incur
@@ -128,7 +142,7 @@ impl FrameAnalyzer for DirectAnalyzer {
             for state in self.tracker.states() {
                 if state.time_since_update == 0 {
                     if let Some(anchor) = state.anchor.clone() {
-                        driver.seed(state.id, anchor.frame, anchor.rect, anchor.score, &view);
+                        driver.seed(state.id, anchor.frame, anchor.rect, anchor.score, view);
                     }
                 }
             }
@@ -151,7 +165,7 @@ impl FrameAnalyzer for DirectAnalyzer {
                     current_frame: FrameIndex(frame.index),
                     consecutive_failed_attempts: 0, // per-track counter lives in the driver
                 };
-                match driver.recover(state.id, &ctx, &view, state.class) {
+                match driver.recover(state.id, &ctx, view, state.class) {
                     RecoveryOutcome::Accepted { rect, confidence } => {
                         accepted_recovery.push((
                             state.id,
@@ -249,11 +263,107 @@ impl FrameAnalyzer for DirectAnalyzer {
         }
 
         Ok(AnalysisOut {
-            view_calls: trace.view_calls,
+            view_calls,
             tracker_ticks: 1,
             detection_count: dets.len(),
             shapes: Vec::new(),
         })
+    }
+}
+
+impl FrameAnalyzer for DirectAnalyzer {
+    fn finish(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn preferred_batch_size(&self) -> usize {
+        let max_batch = self.settings.detector.max_batch_size.max(1) as usize;
+        if !self.settings.detector.roi_zoom_refine
+            && matches!(
+                self.settings.detector.view_schedule,
+                crate::settings::ViewSchedule::FullFrameOnly
+            )
+            && self.detector.can_batch_frames(max_batch)
+        {
+            max_batch
+        } else {
+            1
+        }
+    }
+
+    fn analyze(&mut self, frame: &SourceFrame) -> Result<AnalysisOut, EngineError> {
+        let key = FrameKey::new(SourceId(1), FrameIndex(frame.index));
+        let view = PixelView::new(&frame.pixels, frame.width, frame.height, frame.width * 3);
+
+        // 0. Estimate global camera translation (CMC) before prediction & ROI hints.
+        let camera_shift =
+            self.cmc
+                .estimate(&frame.pixels, frame.width, frame.height, frame.width * 3);
+
+        // Build ROI hints from small active tracks (compensated for camera shift).
+        let roi_hints: Vec<blurcue_domain::NormalizedRect> =
+            if self.settings.detector.roi_zoom_refine {
+                self.tracker
+                    .states()
+                    .into_iter()
+                    .filter(|s| s.predicted.w.max(s.predicted.h) <= 0.06)
+                    .filter_map(|s| {
+                        blurcue_domain::NormalizedRect::new(
+                            (s.predicted.x + camera_shift.0).clamp(0.0, 1.0 - s.predicted.w),
+                            (s.predicted.y + camera_shift.1).clamp(0.0, 1.0 - s.predicted.h),
+                            s.predicted.w,
+                            s.predicted.h,
+                        )
+                        .ok()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        let mut dets: Vec<blurcue_inference::detector::Detection> = Vec::new();
+        let cfg = self.build_detector_config(roi_hints);
+        let trace = self
+            .detector
+            .detect_frame(&view, key, &cfg, &mut dets)
+            .map_err(EngineError::from)?;
+
+        self.finish_frame_after_detect(frame, &view, camera_shift, &dets, trace.view_calls)
+    }
+
+    fn analyze_batch(&mut self, frames: &[SourceFrame]) -> Result<Vec<AnalysisOut>, EngineError> {
+        if frames.len() <= 1 || self.preferred_batch_size() <= 1 {
+            return frames.iter().map(|f| self.analyze(f)).collect();
+        }
+        let views: Vec<PixelView<'_>> = frames
+            .iter()
+            .map(|f| PixelView::new(&f.pixels, f.width, f.height, f.width * 3))
+            .collect();
+        let inputs: Vec<(&PixelView<'_>, FrameKey)> = frames
+            .iter()
+            .zip(&views)
+            .map(|(f, v)| (v, FrameKey::new(SourceId(1), FrameIndex(f.index))))
+            .collect();
+        let cfg = self.build_detector_config(Vec::new());
+        let batch_dets = self
+            .detector
+            .detect_frames_batch(&inputs, &cfg)
+            .map_err(EngineError::from)?;
+
+        let mut outs = Vec::with_capacity(frames.len());
+        for ((frame, view), (dets, trace)) in frames.iter().zip(&views).zip(batch_dets) {
+            let camera_shift =
+                self.cmc
+                    .estimate(&frame.pixels, frame.width, frame.height, frame.width * 3);
+            outs.push(self.finish_frame_after_detect(
+                frame,
+                view,
+                camera_shift,
+                &dets,
+                trace.view_calls,
+            )?);
+        }
+        Ok(outs)
     }
 }
 
@@ -558,23 +668,39 @@ pub(crate) fn build_detector_analyzer(
         detector.device_report().actual_provider,
         detector.device_report().detail
     );
+    let class_map = blurcue_domain::ClassMap::application();
     let class_ids: Vec<ClassId> = settings
         .detector
         .selected_classes
         .iter()
-        .filter_map(|n| blurcue_domain::ClassMap::application().id_of(n))
+        .filter_map(|n| class_map.id_of(n))
+        .collect();
+    let class_thresholds: Vec<(ClassId, f32, f32)> = settings
+        .detector
+        .classes
+        .iter()
+        .filter_map(|(name, _)| {
+            let cid = class_map.id_of(name)?;
+            Some((
+                cid,
+                settings.detector.high_threshold_for(name),
+                settings.detector.low_threshold_for(name),
+            ))
+        })
         .collect();
     Ok(DirectAnalyzer {
         detector: Box::new(detector),
         tracker: ByteTracker::new(TrackerConfig {
             high_score_threshold: settings.detector.high_score_threshold,
             low_score_threshold: settings.detector.low_score_threshold,
+            class_thresholds,
             high_gate_distance: settings.tracking.high_gate_distance,
             low_gate_distance: settings.tracking.low_gate_distance,
             max_age_frames: settings.tracking.max_age_frames,
             min_hits: settings.tracking.min_hits,
             ..TrackerConfig::default()
         }),
+        cmc: crate::tracking::CameraMotionEstimator::new(),
         class_ids,
         recovery: bind_recovery(&settings, detector_device),
         project,

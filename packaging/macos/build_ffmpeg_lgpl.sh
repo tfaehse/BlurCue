@@ -57,6 +57,7 @@ CONFIGURE_FLAGS=(
   "--disable-avdevice"
   "--disable-avfilter"
   "--enable-libopenh264"
+  "--enable-videotoolbox"
   "--disable-debug"
   "--extra-cflags=-mmacosx-version-min=${DEPLOY_TARGET}"
   "--extra-ldflags=-mmacosx-version-min=${DEPLOY_TARGET}"

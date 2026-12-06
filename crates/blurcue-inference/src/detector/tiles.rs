@@ -5,6 +5,8 @@
 //! Order is deterministic: the full frame first, then tiles row-major (y outer,
 //! x inner).
 
+use blurcue_domain::NormalizedRect;
+
 use super::ViewSchedule;
 
 /// One scheduled view region in normalized frame coordinates.
@@ -110,6 +112,70 @@ pub fn plan_views(frame_w: u32, frame_h: u32, schedule: &ViewSchedule) -> Vec<Vi
         }
     }
     views
+}
+
+/// Plan centered square ROI zoom views around small or low-confidence anchors
+/// (e.g. distant faces/plates or predicted positions of small active tracks).
+///
+/// Nearby anchors that fit inside the same `roi_size_px` window are merged into
+/// a single crop, and anchors already covered by an existing view of equal or
+/// smaller pixel size are skipped. Returns at most `max_rois` views, clamped
+/// inside the frame.
+pub fn plan_roi_zoom_views(
+    frame_w: u32,
+    frame_h: u32,
+    anchors: &[NormalizedRect],
+    existing_views: &[ViewRect],
+    roi_size_px: u32,
+    max_rois: usize,
+) -> Vec<ViewRect> {
+    if frame_w == 0 || frame_h == 0 || anchors.is_empty() || roi_size_px == 0 || max_rois == 0 {
+        return Vec::new();
+    }
+    let side = roi_size_px.min(frame_w).min(frame_h);
+    if side >= frame_w && side >= frame_h {
+        return Vec::new();
+    }
+    let roi_w_norm = side as f32 / frame_w as f32;
+    let roi_h_norm = side as f32 / frame_h as f32;
+
+    let mut rois: Vec<ViewRect> = Vec::new();
+    for anchor in anchors {
+        if rois.len() >= max_rois {
+            break;
+        }
+        // Only zoom small objects that benefit from higher resolution.
+        let max_px = (anchor.w * frame_w as f32).max(anchor.h * frame_h as f32);
+        if max_px >= (side as f32) * 0.45 {
+            continue;
+        }
+        let (cx, cy) = anchor.center();
+        // Skip if already well inside an existing view of similar or smaller scale.
+        let already_covered = existing_views.iter().chain(rois.iter()).any(|v| {
+            let vw_px = v.w * frame_w as f32;
+            let vh_px = v.h * frame_h as f32;
+            let margin_x = v.w * 0.1;
+            let margin_y = v.h * 0.1;
+            vw_px <= (side as f32) * 1.15
+                && vh_px <= (side as f32) * 1.15
+                && cx >= v.x + margin_x
+                && cx <= v.x + v.w - margin_x
+                && cy >= v.y + margin_y
+                && cy <= v.y + v.h - margin_y
+        });
+        if already_covered {
+            continue;
+        }
+        let x = (cx - roi_w_norm * 0.5).clamp(0.0, (1.0 - roi_w_norm).max(0.0));
+        let y = (cy - roi_h_norm * 0.5).clamp(0.0, (1.0 - roi_h_norm).max(0.0));
+        rois.push(ViewRect {
+            x,
+            y,
+            w: roi_w_norm,
+            h: roi_h_norm,
+        });
+    }
+    rois
 }
 
 #[cfg(test)]
@@ -285,5 +351,16 @@ mod tests {
             h: 0.2,
         };
         assert_eq!(v.to_pixel_rect(1000, 1000), (900, 900, 100, 100));
+    }
+
+    #[test]
+    fn roi_zoom_centers_square_crop_on_small_anchor_and_caps_budget() {
+        let small = NormalizedRect::new(0.49, 0.49, 0.02, 0.02).unwrap();
+        let rois = plan_roi_zoom_views(1920, 1080, &[small], &[ViewRect::full_frame()], 576, 4);
+        assert_eq!(rois.len(), 1);
+        let (x, y, w, h) = rois[0].to_pixel_rect(1920, 1080);
+        assert_eq!((w, h), (576, 576));
+        assert!((x as i32 - 672).abs() <= 2);
+        assert!((y as i32 - 252).abs() <= 2);
     }
 }

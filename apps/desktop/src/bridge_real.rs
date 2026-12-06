@@ -718,6 +718,9 @@ fn settings_to_engine(s: &SettingsUi) -> Settings {
             merge_iou: s.detector.merge_iou,
             box_margin: s.detector.box_margin,
             variant: detector_variant_to_engine(s.detector.variant),
+            roi_zoom_refine: s.detector.roi_zoom_refine,
+            max_batch_size: s.detector.max_batch_size.max(1),
+            ..Settings::default().detector
         },
         tracking: blurcue_engine::settings::TrackingSettings {
             high_gate_distance: s.tracking.high_gate_distance,
@@ -2107,6 +2110,32 @@ impl Bridge for RealBridge {
         self.settings.clone()
     }
 
+    fn start_batch_size_probe(
+        &self,
+        variant: crate::bridge::DetectorVariantUi,
+        device: crate::bridge::DeviceChoiceUi,
+    ) -> std::sync::mpsc::Receiver<Result<crate::bridge::BatchProbeUi, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let eng_variant = detector_variant_to_engine(variant);
+        let eng_device = match device {
+            crate::bridge::DeviceChoiceUi::Auto => blurcue_engine::DeviceChoice::Auto,
+            crate::bridge::DeviceChoiceUi::Cpu => blurcue_engine::DeviceChoice::Cpu,
+        };
+        std::thread::spawn(move || {
+            let res =
+                blurcue_engine::diagnostics::probe_detector_batch_size(eng_variant, eng_device)
+                    .map(|r| crate::bridge::BatchProbeUi {
+                        recommended: r.recommended,
+                        max_ok: r.max_ok,
+                        provider: r.provider,
+                        detail: r.detail,
+                    })
+                    .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
     fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()> {
         // Persist atomically BEFORE the in-memory swap. A failed write keeps
         // the previous saved AND live settings (the caller keeps the draft
@@ -2296,6 +2325,14 @@ mod tests {
             engine.detector.high_score_threshold,
             ui.detector.high_score_threshold
         );
+        assert_eq!(
+            engine.detector.low_score_threshold,
+            ui.detector.low_score_threshold
+        );
+        assert_eq!(engine.detector.roi_zoom_refine, ui.detector.roi_zoom_refine);
+        assert!(!engine.detector.roi_zoom_refine);
+        assert_eq!(engine.detector.max_batch_size, ui.detector.max_batch_size);
+        assert_eq!(engine.detector.max_batch_size, 8);
         assert_eq!(
             engine.detector.selected_classes,
             ui.detector.selected_classes

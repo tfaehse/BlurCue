@@ -36,9 +36,10 @@ manual box editing, and reviewed exports are fully available offline.
    detector keyframes, and stale spans clearly distinguished.
 4. **Correct** — draw a manual box anywhere (even where the detector found
    nothing), move/resize, exclude a false-positive span, split/merge/trim/delete
-   a track, track or propagate geometry forward/backward over a selected span. Undo
-   and redo cover every edit, and the composited preview re-resolves at the
-   current revision (it can never disagree with the export).
+   a track, track or propagate geometry forward/backward over a selected span.
+   While the box tool is active, a crosshair spanning the whole frame follows
+   the pointer. Undo and redo cover every edit, and the composited preview
+   re-resolves at the current revision (it can never disagree with the export).
 5. **Masks (optional, SAM pack required)** — with mask mode active, select a
    box and request a mask: the box shows immediately, the candidate mask
    appears when ready; accept, refine, cancel or revert to the box. The

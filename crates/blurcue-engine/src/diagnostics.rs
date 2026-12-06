@@ -296,12 +296,12 @@ pub fn probe_detector_batch_size(
     #[cfg(target_os = "macos")]
     {
         let _ = (variant, device);
-        return Ok(BatchProbeReport {
+        Ok(BatchProbeReport {
             recommended: 1,
             max_ok: 1,
             provider: "CoreMLExecutionProvider".into(),
             detail: "macOS CoreML uses batch size 1".into(),
-        });
+        })
     }
 
     #[cfg(not(target_os = "macos"))]

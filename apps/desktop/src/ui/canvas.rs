@@ -408,8 +408,12 @@ pub fn show(
         }
     }
 
-    // Pointer position in normalized coords.
-    let pointer = response.hover_pos();
+    // Pointer position in normalized coords. Fall back to `interact_pointer_pos`
+    // while dragging so a drag that leaves the canvas border stays pinned to the
+    // frame edge instead of dropping the pointer reading.
+    let pointer = response
+        .hover_pos()
+        .or_else(|| response.interact_pointer_pos());
     let pointer_norm = pointer.and_then(|p| screen_to_norm(p, draw_rect));
     // The same pointer read from the surround: pinned to the frame edge, so a
     // drag (and the box-mode crosshair) keeps tracking where it left the frame.
@@ -596,9 +600,15 @@ pub fn show(
     }
 
     // DrawBox crosshair: full-frame guides through the pointer, under the
-    // annotations so no outline, label or handle is obscured. The painter's
+    // annotations so no outline, label or handle is obscured. Hidden when no
+    // video frame is displayed or while middle-dragging to pan. The painter's
     // clip keeps them inside the canvas when the frame is zoomed in.
-    if let Some(lines) = pointer_clamped.and_then(|pn| crosshair_lines(state.tool, pn, draw_rect)) {
+    let is_panning = matches!(state.drag.as_ref().map(|d| &d.kind), Some(DragKind::Pan));
+    if data.texture.is_some()
+        && !is_panning
+        && let Some(lines) =
+            pointer_clamped.and_then(|pn| crosshair_lines(state.tool, pn, draw_rect))
+    {
         for (a, b) in lines {
             // As for the class outlines: a dark understroke, so white reads
             // over bright footage and the halo over dark.

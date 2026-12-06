@@ -95,6 +95,24 @@ impl MotionModel {
         }
     }
 
+    /// Apply a global camera-motion shift `(dx, dy)` in normalized coordinates
+    /// so the predicted position stays aligned with the current frame during
+    /// camera pans and shake.
+    pub fn apply_camera_shift(&mut self, dx: f32, dy: f32) {
+        self.state[0] += dx;
+        self.state[1] += dy;
+        if let Some((lx, ly)) = &mut self.last_measured {
+            *lx += dx;
+            *ly += dy;
+        }
+    }
+
+    /// Current estimated per-frame center velocity `(vx, vy)` in normalized
+    /// coordinates.
+    pub fn velocity(&self) -> (f32, f32) {
+        (self.state[4], self.state[5])
+    }
+
     /// Predicted box for the current (already predicted) state.
     pub fn predicted_rect(&self) -> NormalizedRect {
         NormalizedRect::from_cxcywh(

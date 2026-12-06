@@ -42,6 +42,7 @@ pub struct OfflineRefineReport {
     pub merged_pairs: usize,
     pub bridged_gaps: usize,
     pub bridged_frames: u32,
+    pub smoothed_frames: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -331,16 +332,192 @@ pub fn run_offline_refine(
         doc.apply_edits_batch(batch, head)?;
     }
 
-    if report.merged_pairs > 0 || report.bridged_gaps > 0 {
+    // --- 3. Zero-phase RTS Kalman smoothing over machine-origin spans -------
+    // Smooths frame-to-frame detector jitter (position + box size breathing)
+    // with zero lag, while leaving manual anchors and accepted masks untouched.
+    let mut smooth_batch = Vec::new();
+    for track in doc.tracks()? {
+        if cancel.is_cancelled() {
+            return Ok(report);
+        }
+        if track.origin == TrackOrigin::Manual {
+            continue;
+        }
+        let mut obs = doc.observations_for_track(track.id)?;
+        obs.sort_by_key(|o| o.frame.index.0);
+        if obs.len() < 3 {
+            continue;
+        }
+        // Split into contiguous frame spans of machine-origin box observations.
+        let mut span_start = 0usize;
+        while span_start < obs.len() {
+            let is_smoothable = |o: &Observation| {
+                o.mask.is_none()
+                    && matches!(
+                        o.origin,
+                        blurcue_domain::ObservationOrigin::Detection
+                            | blurcue_domain::ObservationOrigin::Recovery
+                            | blurcue_domain::ObservationOrigin::Interpolated
+                    )
+            };
+            if !is_smoothable(&obs[span_start]) {
+                span_start += 1;
+                continue;
+            }
+            let mut span_end = span_start + 1;
+            while span_end < obs.len()
+                && is_smoothable(&obs[span_end])
+                && obs[span_end].frame.index.0 == obs[span_end - 1].frame.index.0 + 1
+            {
+                span_end += 1;
+            }
+            let span = &obs[span_start..span_end];
+            if span.len() >= 3 {
+                let raw_rects: Vec<NormalizedRect> = span.iter().map(|o| o.rect).collect();
+                let smoothed = rts_smooth_rects(&raw_rects);
+                for (o, srect) in span.iter().zip(smoothed) {
+                    let delta = (o.rect.x - srect.x)
+                        .abs()
+                        .max((o.rect.y - srect.y).abs())
+                        .max((o.rect.w - srect.w).abs())
+                        .max((o.rect.h - srect.h).abs());
+                    if delta > 1e-4 {
+                        smooth_batch.push((track.id, o.frame, srect));
+                    }
+                }
+            }
+            span_start = span_end;
+        }
+    }
+    if !smooth_batch.is_empty() {
+        report.smoothed_frames = doc.smooth_machine_observations(&smooth_batch)? as u32;
+    }
+
+    if report.merged_pairs > 0 || report.bridged_gaps > 0 || report.smoothed_frames > 0 {
         log::info!(
-            "offline refine: merged {} tracklet pair(s), bridged {} interior gap(s) ({} frames)",
+            "offline refine: merged {} tracklet pair(s), bridged {} interior gap(s) ({} frames), \
+             RTS-smoothed {} frame(s)",
             report.merged_pairs,
             report.bridged_gaps,
             report.bridged_frames,
+            report.smoothed_frames,
         );
     }
 
     Ok(report)
+}
+
+/// 1D constant-velocity Rauch–Tung–Striebel (RTS) fixed-interval Kalman
+/// smoother. Zero phase lag: forward Kalman filter followed by backward RTS
+/// smoothing pass over `[position, velocity]`.
+fn rts_smooth_1d(values: &[f32], process_var: f32, meas_var: f32) -> Vec<f32> {
+    let n = values.len();
+    if n < 3 {
+        return values.to_vec();
+    }
+
+    // Forward pass: 2×2 symmetric covariance stored as (p00, p01, p11).
+    let mut x_filt = vec![[0.0f64; 2]; n];
+    let mut p_filt = vec![[0.0f64; 3]; n];
+    let mut x_pred = vec![[0.0f64; 2]; n];
+    let mut p_pred = vec![[0.0f64; 3]; n];
+
+    let q = process_var as f64;
+    let r = meas_var as f64;
+    // Constant-velocity process noise Q = q * [[1/4, 1/2], [1/2, 1]].
+    let q00 = 0.25 * q;
+    let q01 = 0.5 * q;
+    let q11 = q;
+
+    x_filt[0] = [values[0] as f64, (values[1] - values[0]) as f64];
+    p_filt[0] = [r, 0.0, r];
+
+    for k in 1..n {
+        // Predict: F = [[1, 1], [0, 1]].
+        let xp0 = x_filt[k - 1][0] + x_filt[k - 1][1];
+        let xp1 = x_filt[k - 1][1];
+        let [a, b, d] = p_filt[k - 1];
+        let pp00 = a + 2.0 * b + d + q00;
+        let pp01 = b + d + q01;
+        let pp11 = d + q11;
+        x_pred[k] = [xp0, xp1];
+        p_pred[k] = [pp00, pp01, pp11];
+
+        // Update with measurement z = values[k], H = [1, 0].
+        let s = pp00 + r;
+        let k0 = pp00 / s;
+        let k1 = pp01 / s;
+        let innov = (values[k] as f64) - xp0;
+        x_filt[k] = [xp0 + k0 * innov, xp1 + k1 * innov];
+        p_filt[k] = [
+            (1.0 - k0) * pp00,
+            (1.0 - k0) * pp01,
+            (pp11 - k1 * pp01).max(1e-12),
+        ];
+    }
+
+    // Backward RTS pass: G_k = P_filt[k] * F^T * P_pred[k+1]^{-1}.
+    let mut x_smooth = x_filt;
+    for k in (0..n - 1).rev() {
+        let [pf00, pf01, pf11] = p_filt[k];
+        let [pp00, pp01, pp11] = p_pred[k + 1];
+        let det = pp00 * pp11 - pp01 * pp01;
+        if det.abs() < 1e-18 {
+            continue;
+        }
+        let inv00 = pp11 / det;
+        let inv01 = -pp01 / det;
+        let inv11 = pp00 / det;
+
+        // M = P_filt[k] * F^T = [[pf00 + pf01, pf01], [pf01 + pf11, pf11]].
+        let m00 = pf00 + pf01;
+        let m01 = pf01;
+        let m10 = pf01 + pf11;
+        let m11 = pf11;
+
+        // G = M * P_pred^{-1}.
+        let g00 = m00 * inv00 + m01 * inv01;
+        let g01 = m00 * inv01 + m01 * inv11;
+        let g10 = m10 * inv00 + m11 * inv01;
+        let g11 = m10 * inv01 + m11 * inv11;
+
+        let dx0 = x_smooth[k + 1][0] - x_pred[k + 1][0];
+        let dx1 = x_smooth[k + 1][1] - x_pred[k + 1][1];
+        x_smooth[k][0] += g00 * dx0 + g01 * dx1;
+        x_smooth[k][1] += g10 * dx0 + g11 * dx1;
+    }
+
+    x_smooth.into_iter().map(|s| s[0] as f32).collect()
+}
+
+/// Zero-phase RTS Kalman smoothing over a contiguous sequence of normalized
+/// bounding boxes `(cx, cy, w, h)`. Size (`w, h`) is smoothed slightly more
+/// strongly than position (`cx, cy`) to eliminate box-size breathing while
+/// keeping fast motion responsive.
+pub fn rts_smooth_rects(rects: &[NormalizedRect]) -> Vec<NormalizedRect> {
+    if rects.len() < 3 {
+        return rects.to_vec();
+    }
+    let cxs: Vec<f32> = rects.iter().map(|r| r.center().0).collect();
+    let cys: Vec<f32> = rects.iter().map(|r| r.center().1).collect();
+    let ws: Vec<f32> = rects.iter().map(|r| r.w).collect();
+    let hs: Vec<f32> = rects.iter().map(|r| r.h).collect();
+
+    // Position: responsive to real acceleration; Size: steadier to suppress breathing.
+    let scx = rts_smooth_1d(&cxs, 2e-5, 6e-5);
+    let scy = rts_smooth_1d(&cys, 2e-5, 6e-5);
+    let sw = rts_smooth_1d(&ws, 5e-6, 8e-5);
+    let sh = rts_smooth_1d(&hs, 5e-6, 8e-5);
+
+    (0..rects.len())
+        .map(|i| {
+            let w = sw[i].clamp(1e-4, 1.0);
+            let h = sh[i].clamp(1e-4, 1.0);
+            NormalizedRect::from_cxcywh(scx[i], scy[i], w, h)
+                .map(|r| r.clamp_to_unit())
+                .unwrap_or(rects[i])
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -584,6 +761,33 @@ mod tests {
             tracks
                 .iter()
                 .any(|t| t.id != manual && t.origin == TrackOrigin::Detection)
+        );
+    }
+
+    #[test]
+    fn rts_smoother_reduces_jitter_without_lag() {
+        let raw: Vec<NormalizedRect> = (0..12)
+            .map(|i| {
+                let jitter = if i % 2 == 0 { 0.01 } else { -0.01 };
+                let x = 0.1 + i as f32 * 0.02 + jitter;
+                NormalizedRect::new(x, 0.3, 0.1, 0.1).unwrap()
+            })
+            .collect();
+        let smoothed = rts_smooth_rects(&raw);
+        assert_eq!(smoothed.len(), raw.len());
+        let raw_err: f32 = raw
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.x - (0.1 + i as f32 * 0.02)).abs())
+            .sum();
+        let smooth_err: f32 = smoothed
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.x - (0.1 + i as f32 * 0.02)).abs())
+            .sum();
+        assert!(
+            smooth_err < raw_err * 0.6,
+            "expected RTS smoother to cut jitter: raw_err={raw_err}, smooth_err={smooth_err}"
         );
     }
 }

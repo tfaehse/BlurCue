@@ -122,6 +122,7 @@ fn golden_reference_parity() {
         margin: 0.0,
         view_schedule: ViewSchedule::FullFrameOnly,
         high_score_threshold: 0.35,
+        ..DetectorConfig::default()
     };
     let mut out = Vec::new();
     let key =

@@ -162,7 +162,7 @@ pub fn geometry_summary(boxes: u32, masks: u32, exclusions: usize) -> String {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExportDialogAction {
-    Start(ExportRequest),
+    Start(Box<ExportRequest>),
     CancelJob(u64),
     /// Show the finished output in the platform file manager.
     RevealFile(PathBuf),
@@ -644,7 +644,9 @@ pub fn show(
                 let start_requested = start.clicked()
                     || (can_start && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if start_requested {
-                    action = Some(ExportDialogAction::Start(build_request(state, mode, cx)));
+                    action = Some(ExportDialogAction::Start(Box::new(build_request(
+                        state, mode, cx,
+                    ))));
                 }
             }
         });

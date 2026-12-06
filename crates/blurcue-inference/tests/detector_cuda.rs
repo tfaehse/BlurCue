@@ -94,6 +94,7 @@ fn cuda_detector_matches_golden_reference() {
         margin: 0.0,
         view_schedule: ViewSchedule::FullFrameOnly,
         high_score_threshold: 0.35,
+        ..DetectorConfig::default()
     };
     let mut out = Vec::new();
     let key =

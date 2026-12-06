@@ -1,6 +1,6 @@
 {
   "catalog_version": 1,
-  "created": "2026-11-29T07:01:31+00:00",
+  "created": "2026-12-06T19:49:26+00:00",
   "min_app_version": "0.1.0",
   "packs": [
     {
@@ -8,26 +8,26 @@
         {
           "bytes": 833,
           "path": "pack/manifest.toml",
-          "sha256": "595dcffe64211caa7569932f68345ab8fa8c48ed6a9975c16d97c84893d633c1",
-          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/dd1078900a75567956412995a854ecae88b49fcb/pack/manifest.toml"
+          "sha256": "1507acdc46dcfa682e4a672965c503660c6af9039f52d9ffd579ce8bfdc61ca7",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/94bab4059ba55e9fddca05cb60ea130a4068b9f6/pack/manifest.toml"
         },
         {
-          "bytes": 131050675,
+          "bytes": 121939464,
           "path": "pack/rfdetr-large.onnx",
-          "sha256": "9c656562838c9e421b947748dd856e6fcdb3b62f164b8da916bc338a6332d426",
-          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/dd1078900a75567956412995a854ecae88b49fcb/pack/rfdetr-large.onnx"
+          "sha256": "306a8532f713a66e1a011e866340c19ea3e1ebb2cae7775209007f8025bffbe3",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/94bab4059ba55e9fddca05cb60ea130a4068b9f6/pack/rfdetr-large.onnx"
         },
         {
           "bytes": 11358,
           "path": "pack/LICENSE",
           "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/dd1078900a75567956412995a854ecae88b49fcb/pack/LICENSE"
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/94bab4059ba55e9fddca05cb60ea130a4068b9f6/pack/LICENSE"
         },
         {
           "bytes": 168,
           "path": "pack/NOTICE.txt",
           "sha256": "29c7c2d2120c80dc7dd0eb60ff63b4f28af2e1f66a623f050175be25756f259f",
-          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/dd1078900a75567956412995a854ecae88b49fcb/pack/NOTICE.txt"
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-704-face-plate-onnx/resolve/94bab4059ba55e9fddca05cb60ea130a4068b9f6/pack/NOTICE.txt"
         }
       ],
       "format": "detector-manifest",
@@ -41,35 +41,35 @@
       "notice_file": "pack/NOTICE.txt",
       "publisher": "BlurCue",
       "repo": "BlurCue/rfdetr-large-704-face-plate-onnx",
-      "revision": "dd1078900a75567956412995a854ecae88b49fcb",
+      "revision": "94bab4059ba55e9fddca05cb60ea130a4068b9f6",
       "title": "Face & Plate Detector (RF-DETR Large 704, BlurCue)",
-      "total_bytes": 131063034
+      "total_bytes": 121951823
     },
     {
       "files": [
         {
           "bytes": 835,
           "path": "pack/manifest.toml",
-          "sha256": "c00c04c4eb62c51a1cbad8835c2016444c96cca68161c45b98f8b3d0a07f6af0",
-          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/a171f28a2ce1e9187a84a6136aa45ed65970df32/pack/manifest.toml"
+          "sha256": "df9ce3abf62d2ffc729205f31c568718693a1dad60471d8ecb9a624a37bacaaf",
+          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/3522bfdb17c6c1ac055a9f64c1d7e9f16a3c2f04/pack/manifest.toml"
         },
         {
-          "bytes": 130062448,
+          "bytes": 120956422,
           "path": "pack/rfdetr-medium.onnx",
-          "sha256": "a13bf55b3711d82c1ef35249c9b13f6600a476ffa00a164a0c53e92332489380",
-          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/a171f28a2ce1e9187a84a6136aa45ed65970df32/pack/rfdetr-medium.onnx"
+          "sha256": "d0929cd3d0c93b29fb4aa57cb42d73e1f95528a27e98e13664476835dcaa1e41",
+          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/3522bfdb17c6c1ac055a9f64c1d7e9f16a3c2f04/pack/rfdetr-medium.onnx"
         },
         {
           "bytes": 11358,
           "path": "pack/LICENSE",
           "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/a171f28a2ce1e9187a84a6136aa45ed65970df32/pack/LICENSE"
+          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/3522bfdb17c6c1ac055a9f64c1d7e9f16a3c2f04/pack/LICENSE"
         },
         {
           "bytes": 169,
           "path": "pack/NOTICE.txt",
           "sha256": "edfc7b7e1daed9e0d7024bc2c492b93e246a86aaf7e31aaedcebce10bd458729",
-          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/a171f28a2ce1e9187a84a6136aa45ed65970df32/pack/NOTICE.txt"
+          "url": "https://huggingface.co/BlurCue/rfdetr-medium-576-face-plate-onnx/resolve/3522bfdb17c6c1ac055a9f64c1d7e9f16a3c2f04/pack/NOTICE.txt"
         }
       ],
       "format": "detector-manifest",
@@ -83,35 +83,35 @@
       "notice_file": "pack/NOTICE.txt",
       "publisher": "BlurCue",
       "repo": "BlurCue/rfdetr-medium-576-face-plate-onnx",
-      "revision": "a171f28a2ce1e9187a84a6136aa45ed65970df32",
+      "revision": "3522bfdb17c6c1ac055a9f64c1d7e9f16a3c2f04",
       "title": "Face & Plate Detector (RF-DETR Medium 576, BlurCue)",
-      "total_bytes": 130074810
+      "total_bytes": 120968784
     },
     {
       "files": [
         {
           "bytes": 2518,
           "path": "pack/manifest.toml",
-          "sha256": "fbb2e18a609a5b91763738464330061edbed93393f32043e324e5c6df25781d1",
-          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/55eb949767a0aecf0da29ccaf60042b83759543c/pack/manifest.toml"
+          "sha256": "45f0c8e11ca88072095b3ca5f3c84007026f0ed39b00a8d8729093396a3df502",
+          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/5117f8de8b9bf3968a20703360bd95ca5d839fbb/pack/manifest.toml"
         },
         {
-          "bytes": 115905454,
+          "bytes": 107957272,
           "path": "pack/rfdetr-nano.onnx",
-          "sha256": "b724d1bff02165258e7e875ff4fbbec2761541662fcf69b37e95318e4693fc77",
-          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/55eb949767a0aecf0da29ccaf60042b83759543c/pack/rfdetr-nano.onnx"
+          "sha256": "90d97b6021721b13ac2bab8db8f62c2236428d436da0d294f5e8d76fd0ca1bcf",
+          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/5117f8de8b9bf3968a20703360bd95ca5d839fbb/pack/rfdetr-nano.onnx"
         },
         {
           "bytes": 11358,
           "path": "pack/LICENSE",
           "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/55eb949767a0aecf0da29ccaf60042b83759543c/pack/LICENSE"
+          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/5117f8de8b9bf3968a20703360bd95ca5d839fbb/pack/LICENSE"
         },
         {
           "bytes": 167,
           "path": "pack/NOTICE.txt",
           "sha256": "7c56cb6dfeb42dbb802c9a8f0d4c92d052ccd233fde87c0d7fcbb2e66e877e6a",
-          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/55eb949767a0aecf0da29ccaf60042b83759543c/pack/NOTICE.txt"
+          "url": "https://huggingface.co/BlurCue/rfdetr-nano-384-face-plate-onnx/resolve/5117f8de8b9bf3968a20703360bd95ca5d839fbb/pack/NOTICE.txt"
         }
       ],
       "format": "detector-manifest",
@@ -125,9 +125,9 @@
       "notice_file": "pack/NOTICE.txt",
       "publisher": "BlurCue",
       "repo": "BlurCue/rfdetr-nano-384-face-plate-onnx",
-      "revision": "55eb949767a0aecf0da29ccaf60042b83759543c",
+      "revision": "5117f8de8b9bf3968a20703360bd95ca5d839fbb",
       "title": "Face & Plate Detector (RF-DETR Nano 384, BlurCue)",
-      "total_bytes": 115919497
+      "total_bytes": 107971315
     },
     {
       "files": [
@@ -259,6 +259,6 @@
   "publisher": "BlurCue",
   "signature": {
     "algorithm": "ed25519",
-    "value": "f34e5da82e3d3f2d3e275d04ac5905e992a03e74ecbad893776bb3ebf3e238fa37f1b71e3a01571c26874b81e2db1dd21fd5468bcac1528f524881bf5d1a6809"
+    "value": "ad4efb42c5515c78e23432fa86d02d1aed49f9f19c5c83344188310d8b6299971a4a20374507baf332225c06f0bc5f93e2acf1b70be07b4ebf0512b0ce9b040c"
   }
 }

@@ -389,6 +389,9 @@ pub struct EditorDefaultsUi {
 fn default_tile_size_px() -> u32 {
     SettingsUi::default().detector.tile_size_px
 }
+fn default_max_batch_size() -> u32 {
+    SettingsUi::default().detector.max_batch_size
+}
 fn default_tile_overlap() -> f32 {
     SettingsUi::default().detector.tile_overlap
 }
@@ -416,6 +419,15 @@ impl DetectorVariantUi {
     }
 }
 
+/// Result of probing the safe GPU batch size for a detector model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchProbeUi {
+    pub recommended: u32,
+    pub max_ok: u32,
+    pub provider: String,
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DetectorSettingsUi {
     pub high_score_threshold: f32,
@@ -440,6 +452,13 @@ pub struct DetectorSettingsUi {
     pub min_full_frame_dim: u32,
     pub merge_iou: f32,
     pub box_margin: f32,
+    /// Optional dynamic ROI-zoom refinement around low-confidence detections
+    /// and small active tracks (off by default).
+    #[serde(default)]
+    pub roi_zoom_refine: bool,
+    /// Maximum number of views per batched GPU inference call (`>= 1`).
+    #[serde(default = "default_max_batch_size")]
+    pub max_batch_size: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -514,8 +533,8 @@ impl Default for SettingsUi {
     fn default() -> Self {
         Self {
             detector: DetectorSettingsUi {
-                high_score_threshold: 0.35,
-                low_score_threshold: 0.10,
+                high_score_threshold: 0.5,
+                low_score_threshold: 0.3,
                 selected_classes: vec!["face".into(), "plate".into()],
                 variant: DetectorVariantUi::Auto,
                 schedule_mode: Default::default(),
@@ -524,6 +543,8 @@ impl Default for SettingsUi {
                 min_full_frame_dim: 1280,
                 merge_iou: 0.5,
                 box_margin: 0.0,
+                roi_zoom_refine: false,
+                max_batch_size: 8,
             },
             tracking: TrackingSettingsUi {
                 // ByteTrack association-cost gates (1 - IoU), per upstream.
@@ -967,6 +988,22 @@ pub trait Bridge {
     /// saved settings stay authoritative and the caller keeps the draft
     /// open (the UI shows the error).
     fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()>;
+    /// Probe the maximum safe GPU batch size for `variant` on `device` in the
+    /// background. Returns a one-shot receiver delivering the probe result.
+    fn start_batch_size_probe(
+        &self,
+        _variant: DetectorVariantUi,
+        _device: DeviceChoiceUi,
+    ) -> std::sync::mpsc::Receiver<Result<BatchProbeUi, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(Ok(BatchProbeUi {
+            recommended: 1,
+            max_ok: 1,
+            provider: "CPUExecutionProvider".into(),
+            detail: "CPUExecutionProvider uses batch size 1".into(),
+        }));
+        rx
+    }
     /// Published analysis generations (0 = Auto-annotate has never run on
     /// this document). The UI uses it to tell "analysis hasn't run" apart
     /// from "analysis finished with no flagged spans", and to pick the

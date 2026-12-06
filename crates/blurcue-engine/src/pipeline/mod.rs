@@ -245,6 +245,19 @@ pub trait FrameSource: Send {
 pub trait FrameAnalyzer: Send {
     fn analyze(&mut self, frame: &SourceFrame) -> Result<AnalysisOut, EngineError>;
 
+    /// Preferred number of frames to group into one [`Self::analyze_batch`]
+    /// call (`1` = frame-by-frame). Used by GPU dynamic-batch single-frame
+    /// detectors while keeping tracking strictly frame-by-frame in order.
+    fn preferred_batch_size(&self) -> usize {
+        1
+    }
+
+    /// Analyze a contiguous slice of decoded frames in presentation order.
+    /// Default loops [`Self::analyze`].
+    fn analyze_batch(&mut self, frames: &[SourceFrame]) -> Result<Vec<AnalysisOut>, EngineError> {
+        frames.iter().map(|f| self.analyze(f)).collect()
+    }
+
     /// Stream end: flush per-analyzer state that outlives the last frame
     /// (e.g. open tracking-uncertainty intervals → persisted review gaps).
     /// Called once after the last frame, never on cancellation.
@@ -399,6 +412,64 @@ pub fn run_direct_pipeline(
     let analyze_cancel = cancel.clone();
     let analyze_trace = trace.clone();
     let analyzer_handle = std::thread::spawn(move || -> Result<(), EngineError> {
+        let batch_cap = analyzer.preferred_batch_size().max(1);
+        let emit_analyzed = |frame: SourceFrame, out: AnalysisOut| -> Result<(), EngineError> {
+            analyze_trace
+                .analysis_completions
+                .fetch_add(1, Ordering::SeqCst);
+            // Real detector boundary evidence: this frame's actual
+            // session-run count comes from the detector's own trace.
+            analyze_trace
+                .detector_view_calls
+                .fetch_add(out.view_calls, Ordering::SeqCst);
+            analyze_trace
+                .first_frame_width
+                .store(frame.width, Ordering::SeqCst);
+            analyze_trace
+                .first_frame_height
+                .store(frame.height, Ordering::SeqCst);
+            // Structural overlap evidence: this frame was finalized
+            // for the encoder while decode EOF had not yet reached
+            // analysis. (Timing-proof assertion lives in the
+            // pipeline tests, which instrument the fake source/sink.)
+            if !analyze_trace.eof_seen.load(Ordering::SeqCst) {
+                analyze_trace.overlap_proven.store(true, Ordering::SeqCst);
+            }
+            analyze_trace.render_queue.inc();
+            let analyzed = AnalyzedFrame {
+                index: frame.index,
+                pts: frame.pts,
+                time_base: frame.time_base,
+                pixels: frame.pixels,
+                width: frame.width,
+                height: frame.height,
+                view_calls: out.view_calls,
+                tracker_ticks: out.tracker_ticks,
+                detection_count: out.detection_count,
+                shapes: out.shapes,
+            };
+            let mut msg = AnalyzeMsg::Done(analyzed);
+            loop {
+                if analyze_cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                match analyze_tx.try_send(msg) {
+                    Ok(()) => {
+                        analyze_trace.render_queue.dec();
+                        return Ok(());
+                    }
+                    Err(mpsc::TrySendError::Full(back)) => {
+                        msg = back;
+                        std::thread::sleep(poll);
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        return Err(EngineError::Job("render peer disconnected".into()));
+                    }
+                }
+            }
+        };
+
+        let mut pending: Vec<SourceFrame> = Vec::with_capacity(batch_cap);
         loop {
             if analyze_cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
@@ -410,62 +481,26 @@ pub fn run_direct_pipeline(
             };
             match msg {
                 DecodeMsg::Frame(frame) => {
-                    let out = analyzer.analyze(&frame)?;
-                    analyze_trace
-                        .analysis_completions
-                        .fetch_add(1, Ordering::SeqCst);
-                    // Real detector boundary evidence: this frame's actual
-                    // session-run count comes from the detector's own trace.
-                    analyze_trace
-                        .detector_view_calls
-                        .fetch_add(out.view_calls, Ordering::SeqCst);
-                    analyze_trace
-                        .first_frame_width
-                        .store(frame.width, Ordering::SeqCst);
-                    analyze_trace
-                        .first_frame_height
-                        .store(frame.height, Ordering::SeqCst);
-                    // Structural overlap evidence: this frame was finalized
-                    // for the encoder while decode EOF had not yet reached
-                    // analysis. (Timing-proof assertion lives in the
-                    // pipeline tests, which instrument the fake source/sink.)
-                    if !analyze_trace.eof_seen.load(Ordering::SeqCst) {
-                        analyze_trace.overlap_proven.store(true, Ordering::SeqCst);
-                    }
-                    analyze_trace.render_queue.inc();
-                    let analyzed = AnalyzedFrame {
-                        index: frame.index,
-                        pts: frame.pts,
-                        time_base: frame.time_base,
-                        pixels: frame.pixels,
-                        width: frame.width,
-                        height: frame.height,
-                        view_calls: out.view_calls,
-                        tracker_ticks: out.tracker_ticks,
-                        detection_count: out.detection_count,
-                        shapes: out.shapes,
-                    };
-                    let mut msg = AnalyzeMsg::Done(analyzed);
-                    loop {
-                        if analyze_cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        match analyze_tx.try_send(msg) {
-                            Ok(()) => {
-                                analyze_trace.render_queue.dec();
-                                break;
-                            }
-                            Err(mpsc::TrySendError::Full(back)) => {
-                                msg = back;
-                                std::thread::sleep(poll);
-                            }
-                            Err(mpsc::TrySendError::Disconnected(_)) => {
-                                return Err(EngineError::Job("render peer disconnected".into()));
+                    if batch_cap <= 1 {
+                        let out = analyzer.analyze(&frame)?;
+                        emit_analyzed(frame, out)?;
+                    } else {
+                        pending.push(frame);
+                        if pending.len() >= batch_cap {
+                            let outs = analyzer.analyze_batch(&pending)?;
+                            for (f, out) in pending.drain(..).zip(outs) {
+                                emit_analyzed(f, out)?;
                             }
                         }
                     }
                 }
                 DecodeMsg::Eof => {
+                    if !pending.is_empty() {
+                        let outs = analyzer.analyze_batch(&pending)?;
+                        for (f, out) in pending.drain(..).zip(outs) {
+                            emit_analyzed(f, out)?;
+                        }
+                    }
                     analyzer.finish()?;
                     analyze_trace.eof_seen.store(true, Ordering::SeqCst);
                     let _ = analyze_tx.try_send(AnalyzeMsg::Eof);

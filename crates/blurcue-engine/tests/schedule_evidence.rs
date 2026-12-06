@@ -97,6 +97,7 @@ fn run_frames(schedule: ViewSchedule, count: u32, w: u32, h: u32) -> RunEvidence
         settings: settings_with(schedule),
         class_ids: vec![ClassId(1)],
         recovery: None,
+        cmc: blurcue_engine::tracking::CameraMotionEstimator::new(),
         project: None,
     };
     let trace = Arc::new(PipelineTrace::default());
@@ -195,6 +196,7 @@ fn frozen_schedule_survives_a_running_job_while_the_next_gets_new_values() {
         settings: frozen.clone(),
         class_ids: vec![ClassId(1)],
         recovery: None,
+        cmc: blurcue_engine::tracking::CameraMotionEstimator::new(),
         project: None,
     };
     let out = analyzer_a.analyze(&frame(0, 1920, 1080)).expect("analyze");

@@ -771,6 +771,34 @@ impl ProjectDocument {
         snapshot::save_as(&self.conn, dest, source_row.id)
     }
 
+    /// Updates geometry in-place for existing machine-origin, mask-less
+    /// observations (e.g. offline RTS Kalman smoothing) in a single SQLite
+    /// transaction without altering `origin`, `score`, or `anchor` stamps.
+    /// Manual rows and observations with accepted masks are silently skipped.
+    pub fn smooth_machine_observations(
+        &mut self,
+        updates: &[(TrackId, FrameKey, NormalizedRect)],
+    ) -> ProjectResult<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let rev = self.head_revision()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let mut updated = 0usize;
+        for &(track, frame, rect) in updates {
+            let Some(row) = store::observation_row_at(&tx, track, frame)? else {
+                continue;
+            };
+            if row.origin.is_manual() || row.mask_id.is_some() {
+                continue;
+            }
+            store::set_observation_geometry(&tx, row.obs_id, rect, row.origin, rev)?;
+            updated += 1;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     // ---- test support ------------------------------------------------------
 
     #[cfg(test)]

@@ -173,6 +173,8 @@ pub struct BlurCueApp<B: Bridge> {
     analysis_result: Option<crate::ui::dock::ResultOutcome>,
     /// The ONE Settings page (draft + save/cancel; ⌘, from anywhere).
     settings_page: crate::ui::settings::SettingsPageState,
+    /// In-flight background GPU batch-size probe receiver (Settings → Detection).
+    batch_probe_rx: Option<std::sync::mpsc::Receiver<Result<crate::bridge::BatchProbeUi, String>>>,
     /// The document-side focused widget last frame (a dialog opener's
     /// restore target; captured BEFORE the dialog takes focus).
     last_focus: Option<egui::Id>,
@@ -412,6 +414,7 @@ impl<B: Bridge> BlurCueApp<B> {
             result_mode: false,
             analysis_result: None,
             settings_page: crate::ui::settings::SettingsPageState::default(),
+            batch_probe_rx: None,
             last_focus: None,
             dialog_stack: Vec::new(),
             model_settings,
@@ -4977,6 +4980,33 @@ impl<B: Bridge> BlurCueApp<B> {
     fn draw_settings_page(&mut self, ctx: &egui::Context) {
         let p = Palette::of(ctx);
         let caps = self.bridge.capabilities();
+        if let Some(rx) = &self.batch_probe_rx {
+            match rx.try_recv() {
+                Ok(Ok(report)) => {
+                    if let Some(draft) = self.settings_page.draft.as_mut() {
+                        draft.detector.max_batch_size = report.recommended.clamp(1, 64);
+                    }
+                    self.settings_page.batch_probe_running = false;
+                    self.settings_page.batch_probe_note = Some(report.detail);
+                    self.batch_probe_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.settings_page.batch_probe_running = false;
+                    self.settings_page.batch_probe_note =
+                        Some(format!("Auto-detect failed: {err}"));
+                    self.batch_probe_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.settings_page.batch_probe_running = false;
+                    self.settings_page.batch_probe_note =
+                        Some("Auto-detect probe stopped unexpectedly".into());
+                    self.batch_probe_rx = None;
+                }
+            }
+        }
         let mut page = std::mem::take(&mut self.settings_page);
         let statuses = self.bridge.delivery_statuses();
         // The same job the activity row shows, reflected here while Settings
@@ -5082,6 +5112,12 @@ impl<B: Bridge> BlurCueApp<B> {
             Some(crate::ui::settings::SettingsAction::Diagnostics) => {
                 self.show_diagnostics = true;
                 self.push_dialog(OwnedDialog::Diagnostics, self.ctx_focus());
+            }
+            Some(crate::ui::settings::SettingsAction::ProbeBatchSize(variant, device)) => {
+                self.settings_page.batch_probe_running = true;
+                self.settings_page.batch_probe_note = Some("Probing safe GPU batch size…".into());
+                self.batch_probe_rx = Some(self.bridge.start_batch_size_probe(variant, device));
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
             None => {}
         }
@@ -5407,7 +5443,7 @@ impl<B: Bridge> BlurCueApp<B> {
         let action = crate::ui::export::show(ctx, &mut dialog, &p, &cx);
         self.export_dialog = dialog;
         match action {
-            Some(ExportDialogAction::Start(request)) => self.start_export(request),
+            Some(ExportDialogAction::Start(request)) => self.start_export(*request),
             Some(ExportDialogAction::CancelJob(id)) => {
                 self.bridge.cancel_job(id);
                 self.toast("Cancelling…", ToastKind::Warn);

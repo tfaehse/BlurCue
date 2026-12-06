@@ -718,6 +718,7 @@ fn settings_to_engine(s: &SettingsUi) -> Settings {
             merge_iou: s.detector.merge_iou,
             box_margin: s.detector.box_margin,
             variant: detector_variant_to_engine(s.detector.variant),
+            roi_zoom_refine: s.detector.roi_zoom_refine,
             ..Settings::default().detector
         },
         tracking: blurcue_engine::settings::TrackingSettings {
@@ -2297,6 +2298,12 @@ mod tests {
             engine.detector.high_score_threshold,
             ui.detector.high_score_threshold
         );
+        assert_eq!(
+            engine.detector.low_score_threshold,
+            ui.detector.low_score_threshold
+        );
+        assert_eq!(engine.detector.roi_zoom_refine, ui.detector.roi_zoom_refine);
+        assert!(!engine.detector.roi_zoom_refine);
         assert_eq!(
             engine.detector.selected_classes,
             ui.detector.selected_classes

@@ -4,11 +4,12 @@
 [detector]
 # The pinned detector is selected by the bundled manifest (see
 # models/detection/manifest.toml); settings here govern its behavior only.
-# ByteTrack high-score association threshold.
-high_score_threshold = 0.35
-# Low-score pool used only for association with already-tracked objects.
-low_score_threshold = 0.10
-# Classes selected for redaction by default.
+# ByteTrack high-score association threshold (start a track at).
+high_score_threshold = 0.5
+# Low-score pool used only for association with already-tracked objects (keep down to).
+low_score_threshold = 0.3
+# Classes selected for redaction by default (all 5 detector classes are
+# face, plate, person, vehicle, bicycle; only face and plate are active by default).
 selected_classes = ["face", "plate"]
 # View scheduling: "full" = one full-frame view per frame (batch 1);
 # "auto" = full-frame view plus overlapping tiles on large sources.
@@ -22,37 +23,28 @@ min_full_frame_dim = 1280
 merge_iou = 0.5
 # Box margin grown onto each box before rendering.
 box_margin = 0.0
-# Dynamic ROI-zoom refinement: schedule bounded centered crops around
-# low-confidence detections and small active tracks.
-roi_zoom_refine = true
+# Optional dynamic ROI-zoom refinement: schedule bounded centered crops around
+# low-confidence detections and small active tracks (off by default).
+roi_zoom_refine = false
 # Velocity-aware asymmetric margin scale along track motion vector
 # (0.0 disables; raw tracking geometry is never modified).
 velocity_margin_scale = 0.0
 
-# Per-class threshold & margin overrides for all supported detector classes.
+# Optional per-class threshold & margin overrides for all 5 supported detector
+# classes. Omitting thresholds here inherits high_score_threshold / low_score_threshold.
 [detector.classes.face]
-high_score_threshold = 0.35
-low_score_threshold = 0.10
 box_margin = 0.0
 
 [detector.classes.plate]
-high_score_threshold = 0.30
-low_score_threshold = 0.08
 box_margin = 0.0
 
 [detector.classes.person]
-high_score_threshold = 0.40
-low_score_threshold = 0.12
 box_margin = 0.0
 
 [detector.classes.vehicle]
-high_score_threshold = 0.40
-low_score_threshold = 0.12
 box_margin = 0.0
 
 [detector.classes.bicycle]
-high_score_threshold = 0.38
-low_score_threshold = 0.10
 box_margin = 0.0
 
 [tracking]

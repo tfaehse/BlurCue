@@ -55,46 +55,16 @@ pub struct DetectorSettings {
 impl DetectorSettings {
     pub fn default_class_overrides() -> BTreeMap<String, ClassDetectorSettings> {
         let mut map = BTreeMap::new();
-        map.insert(
-            "face".into(),
-            ClassDetectorSettings {
-                high_score_threshold: Some(0.35),
-                low_score_threshold: Some(0.10),
-                box_margin: Some(0.0),
-            },
-        );
-        map.insert(
-            "plate".into(),
-            ClassDetectorSettings {
-                high_score_threshold: Some(0.30),
-                low_score_threshold: Some(0.08),
-                box_margin: Some(0.0),
-            },
-        );
-        map.insert(
-            "person".into(),
-            ClassDetectorSettings {
-                high_score_threshold: Some(0.40),
-                low_score_threshold: Some(0.12),
-                box_margin: Some(0.0),
-            },
-        );
-        map.insert(
-            "vehicle".into(),
-            ClassDetectorSettings {
-                high_score_threshold: Some(0.40),
-                low_score_threshold: Some(0.12),
-                box_margin: Some(0.0),
-            },
-        );
-        map.insert(
-            "bicycle".into(),
-            ClassDetectorSettings {
-                high_score_threshold: Some(0.38),
-                low_score_threshold: Some(0.10),
-                box_margin: Some(0.0),
-            },
-        );
+        for cls in ["face", "plate", "person", "vehicle", "bicycle"] {
+            map.insert(
+                cls.into(),
+                ClassDetectorSettings {
+                    high_score_threshold: None,
+                    low_score_threshold: None,
+                    box_margin: Some(0.0),
+                },
+            );
+        }
         map
     }
 
@@ -304,8 +274,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             detector: DetectorSettings {
-                high_score_threshold: 0.35,
-                low_score_threshold: 0.10,
+                high_score_threshold: 0.5,
+                low_score_threshold: 0.3,
                 selected_classes: vec!["face".into(), "plate".into()],
                 view_schedule: ViewSchedule::Auto {
                     tile_size_px: 1080,
@@ -315,7 +285,7 @@ impl Default for Settings {
                 merge_iou: 0.5,
                 box_margin: 0.0,
                 variant: DetectorVariantChoice::Auto,
-                roi_zoom_refine: true,
+                roi_zoom_refine: false,
                 velocity_margin_scale: 0.0,
                 classes: DetectorSettings::default_class_overrides(),
             },
@@ -638,6 +608,9 @@ mod tests {
         let raw = include_str!("../../../config/desktop.toml");
         let s = Settings::parse(raw).expect("shipped config must parse");
         assert_eq!(s.detector.selected_classes, vec!["face", "plate"]);
+        assert!((s.detector.high_score_threshold - 0.5).abs() < 1e-6);
+        assert!((s.detector.low_score_threshold - 0.3).abs() < 1e-6);
+        assert!(!s.detector.roi_zoom_refine);
         assert_eq!(s.render.effect, EffectChoice::Blur);
         assert!(!s.export.also_save_project);
         assert!(s.recovery.enabled);

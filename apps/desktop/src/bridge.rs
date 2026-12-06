@@ -440,6 +440,10 @@ pub struct DetectorSettingsUi {
     pub min_full_frame_dim: u32,
     pub merge_iou: f32,
     pub box_margin: f32,
+    /// Optional dynamic ROI-zoom refinement around low-confidence detections
+    /// and small active tracks (off by default).
+    #[serde(default)]
+    pub roi_zoom_refine: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -514,8 +518,8 @@ impl Default for SettingsUi {
     fn default() -> Self {
         Self {
             detector: DetectorSettingsUi {
-                high_score_threshold: 0.35,
-                low_score_threshold: 0.10,
+                high_score_threshold: 0.5,
+                low_score_threshold: 0.3,
                 selected_classes: vec!["face".into(), "plate".into()],
                 variant: DetectorVariantUi::Auto,
                 schedule_mode: Default::default(),
@@ -524,6 +528,7 @@ impl Default for SettingsUi {
                 min_full_frame_dim: 1280,
                 merge_iou: 0.5,
                 box_margin: 0.0,
+                roi_zoom_refine: false,
             },
             tracking: TrackingSettingsUi {
                 // ByteTrack association-cost gates (1 - IoU), per upstream.

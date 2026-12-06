@@ -18,9 +18,41 @@ tile_overlap = 0.15
 # Automatic tiling engages only when the LONGER image edge strictly
 # exceeds this (px); at or below it the full-frame view runs alone.
 min_full_frame_dim = 1280
-# Duplicate merge across views (IoU, per class).
+# Duplicate merge across views (IoU, per class, Weighted Boxes Fusion).
 merge_iou = 0.5
 # Box margin grown onto each box before rendering.
+box_margin = 0.0
+# Dynamic ROI-zoom refinement: schedule bounded centered crops around
+# low-confidence detections and small active tracks.
+roi_zoom_refine = true
+# Velocity-aware asymmetric margin scale along track motion vector
+# (0.0 disables; raw tracking geometry is never modified).
+velocity_margin_scale = 0.0
+
+# Per-class threshold & margin overrides for all supported detector classes.
+[detector.classes.face]
+high_score_threshold = 0.35
+low_score_threshold = 0.10
+box_margin = 0.0
+
+[detector.classes.plate]
+high_score_threshold = 0.30
+low_score_threshold = 0.08
+box_margin = 0.0
+
+[detector.classes.person]
+high_score_threshold = 0.40
+low_score_threshold = 0.12
+box_margin = 0.0
+
+[detector.classes.vehicle]
+high_score_threshold = 0.40
+low_score_threshold = 0.12
+box_margin = 0.0
+
+[detector.classes.bicycle]
+high_score_threshold = 0.38
+low_score_threshold = 0.10
 box_margin = 0.0
 
 [tracking]

@@ -14,7 +14,9 @@ use ort::value::{Shape, TensorElementType, TensorRef, ValueType};
 use blurcue_domain::FrameKey;
 
 use super::postprocess::{DecodedCandidate, decode_view, into_detections, merge_candidates};
-use super::preprocess::{ViewTransform, preprocess_view_sized_into};
+use super::preprocess::{
+    PreprocessCache, ViewTransform, preprocess_view_cached_into, preprocess_views_batch_into,
+};
 use super::{DetectTrace, Detection, DetectorConfig, FrameDetector, ViewRect};
 use crate::device::{DeviceChoice, DeviceReport, apply_device, finalize_accelerated_report};
 use crate::model_pack::{DetectorManifest, verify_file};
@@ -33,10 +35,24 @@ pub struct RfDetrOnnx {
     num_queries: usize,
     num_label_channels: usize,
     background_channel: usize,
+    /// True when the ONNX graph declares a dynamic batch axis (`dim[0] <= 0`).
+    supports_dynamic_batch: bool,
+    /// True when the ONNX graph expects `float16` inputs/outputs.
+    input_fp16: bool,
     scratch_input: Vec<f32>,
+    scratch_input_f16: Vec<half::f16>,
+    preprocess_cache: PreprocessCache,
 }
 
 impl RfDetrOnnx {
+    /// True when this session can batch multiple views in a single GPU call.
+    fn should_batch_views(&self, view_count: usize) -> bool {
+        view_count > 1
+            && self.supports_dynamic_batch
+            && (self.device_report.actual_provider == "CUDAExecutionProvider"
+                || self.device_report.actual_provider == "TensorrtExecutionProvider")
+    }
+
     /// The device report produced at load time (requested vs actual provider).
     pub fn device_report(&self) -> &DeviceReport {
         &self.device_report
@@ -52,55 +68,105 @@ impl RfDetrOnnx {
         &self.manifest
     }
 
-    /// Run one preprocessed scratch view (batch one) and decode candidates
-    /// directly from borrowed ORT output tensors without intermediate copies.
-    fn run_and_decode_view(
+    /// Run one or more preprocessed views (batch `transforms.len()`) from
+    /// `self.scratch_input` and decode candidates for each view.
+    fn run_and_decode_batch(
         &mut self,
-        transform: &ViewTransform,
+        transforms: &[ViewTransform],
         cfg: &DetectorConfig,
         out: &mut Vec<DecodedCandidate>,
     ) -> InferenceResult<()> {
+        let batch = transforms.len();
         let s = self.input_size as usize;
-        let array = TensorRef::from_array_view(([1usize, 3, s, s], self.scratch_input.as_slice()))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![self.input_name.as_str() => array])?;
+        let outputs = if self.input_fp16 {
+            self.scratch_input_f16.clear();
+            self.scratch_input_f16
+                .extend(self.scratch_input.iter().map(|&v| half::f16::from_f32(v)));
+            let array =
+                TensorRef::from_array_view(([batch, 3, s, s], self.scratch_input_f16.as_slice()))?;
+            self.session
+                .run(ort::inputs![self.input_name.as_str() => array])?
+        } else {
+            let array =
+                TensorRef::from_array_view(([batch, 3, s, s], self.scratch_input.as_slice()))?;
+            self.session
+                .run(ort::inputs![self.input_name.as_str() => array])?
+        };
 
-        let dets = outputs[self.dets_name.as_str()]
-            .try_extract_tensor::<f32>()
-            .map_err(InferenceError::from)?;
-        let labels = outputs[self.labels_name.as_str()]
-            .try_extract_tensor::<f32>()
-            .map_err(InferenceError::from)?;
-
-        // Shape re-check at the tensor level (defense in depth; the session
-        // metadata was validated at load).
         let q = self.num_queries;
         let c = self.num_label_channels;
-        let expect_dets = Shape::new([1i64, q as i64, 4]);
-        let expect_labels = Shape::new([1i64, q as i64, c as i64]);
-        if *dets.0 != expect_dets {
-            return Err(InferenceError::Detector(format!(
-                "dets output shape {} does not match contract {expect_dets}",
-                dets.0
-            )));
+        let expect_dets = Shape::new([batch as i64, q as i64, 4]);
+        let expect_labels = Shape::new([batch as i64, q as i64, c as i64]);
+
+        if self.input_fp16 {
+            let dets = outputs[self.dets_name.as_str()]
+                .try_extract_tensor::<half::f16>()
+                .map_err(InferenceError::from)?;
+            let labels = outputs[self.labels_name.as_str()]
+                .try_extract_tensor::<half::f16>()
+                .map_err(InferenceError::from)?;
+            if *dets.0 != expect_dets {
+                return Err(InferenceError::Detector(format!(
+                    "dets output shape {} does not match contract {expect_dets}",
+                    dets.0
+                )));
+            }
+            if *labels.0 != expect_labels {
+                return Err(InferenceError::Detector(format!(
+                    "labels output shape {} does not match contract {expect_labels}",
+                    labels.0
+                )));
+            }
+            let dets_f32: Vec<f32> = dets.1.iter().map(|v| v.to_f32()).collect();
+            let labels_f32: Vec<f32> = labels.1.iter().map(|v| v.to_f32()).collect();
+            for (b, transform) in transforms.iter().enumerate() {
+                let d_off = b * q * 4;
+                let l_off = b * q * c;
+                decode_view(
+                    &dets_f32[d_off..d_off + q * 4],
+                    &labels_f32[l_off..l_off + q * c],
+                    q,
+                    c,
+                    self.background_channel,
+                    transform,
+                    cfg,
+                    out,
+                );
+            }
+        } else {
+            let dets = outputs[self.dets_name.as_str()]
+                .try_extract_tensor::<f32>()
+                .map_err(InferenceError::from)?;
+            let labels = outputs[self.labels_name.as_str()]
+                .try_extract_tensor::<f32>()
+                .map_err(InferenceError::from)?;
+            if *dets.0 != expect_dets {
+                return Err(InferenceError::Detector(format!(
+                    "dets output shape {} does not match contract {expect_dets}",
+                    dets.0
+                )));
+            }
+            if *labels.0 != expect_labels {
+                return Err(InferenceError::Detector(format!(
+                    "labels output shape {} does not match contract {expect_labels}",
+                    labels.0
+                )));
+            }
+            for (b, transform) in transforms.iter().enumerate() {
+                let d_off = b * q * 4;
+                let l_off = b * q * c;
+                decode_view(
+                    &dets.1[d_off..d_off + q * 4],
+                    &labels.1[l_off..l_off + q * c],
+                    q,
+                    c,
+                    self.background_channel,
+                    transform,
+                    cfg,
+                    out,
+                );
+            }
         }
-        if *labels.0 != expect_labels {
-            return Err(InferenceError::Detector(format!(
-                "labels output shape {} does not match contract {expect_labels}",
-                labels.0
-            )));
-        }
-        decode_view(
-            dets.1,
-            labels.1,
-            q,
-            c,
-            self.background_channel,
-            transform,
-            cfg,
-            out,
-        );
         Ok(())
     }
 
@@ -139,26 +205,83 @@ impl FrameDetector for RfDetrOnnx {
         }
 
         let mut candidates: Vec<DecodedCandidate> = Vec::new();
-        let mut raw_detections: u64 = 0;
-        for view_rect in &views {
-            let transform = preprocess_view_sized_into(
+        let mut total_views = views.len();
+
+        if self.should_batch_views(views.len()) {
+            let transforms = preprocess_views_batch_into(
                 view,
-                *view_rect,
+                &views,
                 self.input_size,
+                &mut self.preprocess_cache,
                 &mut self.scratch_input,
             )?;
-            self.run_and_decode_view(&transform, cfg, &mut candidates)?;
-            raw_detections += self.num_queries as u64;
+            self.run_and_decode_batch(&transforms, cfg, &mut candidates)?;
+        } else {
+            for view_rect in &views {
+                let transform = preprocess_view_cached_into(
+                    view,
+                    *view_rect,
+                    self.input_size,
+                    &mut self.preprocess_cache,
+                    &mut self.scratch_input,
+                )?;
+                self.run_and_decode_batch(&[transform], cfg, &mut candidates)?;
+            }
         }
 
+        // Dynamic ROI-zoom refinement (optional): schedule centered square
+        // crops around low-confidence candidates and caller-provided small
+        // track hints so distant faces/plates get full model resolution.
+        if cfg.roi_zoom_refine && view.width.max(view.height) > self.input_size {
+            let mut anchors: Vec<blurcue_domain::NormalizedRect> = candidates
+                .iter()
+                .filter(|c| c.score < cfg.high_score_threshold)
+                .map(|c| c.raw_rect)
+                .collect();
+            anchors.extend(cfg.roi_hints.iter().copied());
+            let roi_views = super::tiles::plan_roi_zoom_views(
+                view.width,
+                view.height,
+                &anchors,
+                &views,
+                self.input_size,
+                4,
+            );
+            if !roi_views.is_empty() {
+                total_views += roi_views.len();
+                if self.should_batch_views(roi_views.len()) {
+                    let transforms = preprocess_views_batch_into(
+                        view,
+                        &roi_views,
+                        self.input_size,
+                        &mut self.preprocess_cache,
+                        &mut self.scratch_input,
+                    )?;
+                    self.run_and_decode_batch(&transforms, cfg, &mut candidates)?;
+                } else {
+                    for vr in &roi_views {
+                        let transform = preprocess_view_cached_into(
+                            view,
+                            *vr,
+                            self.input_size,
+                            &mut self.preprocess_cache,
+                            &mut self.scratch_input,
+                        )?;
+                        self.run_and_decode_batch(&[transform], cfg, &mut candidates)?;
+                    }
+                }
+            }
+        }
+
+        let raw_detections = (total_views as u64) * (self.num_queries as u64);
         let merged = merge_candidates(candidates, cfg.merge_iou);
         let kept = merged.len() as u64;
         *out = into_detections(merged, cfg);
 
         Ok(DetectTrace {
             frames: 1,
-            view_calls: views.len() as u64,
-            views_per_frame: vec![views.len() as u32],
+            view_calls: total_views as u64,
+            views_per_frame: vec![total_views as u32],
             raw_detections,
             kept_after_merge: kept,
         })
@@ -226,7 +349,7 @@ pub fn load_detector(
     device_report = finalize_accelerated_report(device_report);
 
     // I/O contract validation against the manifest before activation is done.
-    validate_session_io(&session, &manifest)?;
+    let (supports_dynamic_batch, input_fp16) = validate_session_io(&session, &manifest)?;
 
     let expected_input = manifest.io.input_name.clone();
     if session.inputs().len() != 1 || session.inputs()[0].name() != expected_input {
@@ -252,17 +375,25 @@ pub fn load_detector(
         num_queries: manifest.classes.num_queries,
         num_label_channels: manifest.classes.names.len() + 1,
         background_channel: manifest.postprocess.background_channel,
+        supports_dynamic_batch,
+        input_fp16,
         scratch_input: Vec::with_capacity(3 * input_size as usize * input_size as usize),
+        scratch_input_f16: Vec::new(),
+        preprocess_cache: PreprocessCache::new(),
         session,
         manifest,
     })
 }
 
 /// Validate the committed session's I/O signature against the manifest:
-/// exactly one float32 `[1,3,384,384]` input named per manifest, exactly two
-/// float32 outputs `dets [1,Q,4]` and `labels [1,Q,C+1]` in that order, and
-/// no additional (mask) outputs.
-fn validate_session_io(session: &Session, manifest: &DetectorManifest) -> InferenceResult<()> {
+/// exactly one float32/float16 `[B,3,S,S]` input (static `B=1` or dynamic
+/// `B<=0`) named per manifest, exactly two outputs `dets [B,Q,4]` and
+/// `labels [B,Q,C+1]` in that order, and no additional (mask) outputs.
+/// Returns `(supports_dynamic_batch, is_fp16)`.
+fn validate_session_io(
+    session: &Session,
+    manifest: &DetectorManifest,
+) -> InferenceResult<(bool, bool)> {
     let expected_input_shape = Shape::new(manifest.io.input_shape.clone());
     if session.inputs().len() != 1 {
         return Err(InferenceError::Detector(format!(
@@ -281,25 +412,29 @@ fn validate_session_io(session: &Session, manifest: &DetectorManifest) -> Infere
     let q = manifest.classes.num_queries as i64;
     let num_classes = manifest.classes.names.len() as i64;
 
-    match input.dtype() {
+    let (supports_dynamic_batch, is_fp16) = match input.dtype() {
         ValueType::Tensor {
-            ty: TensorElementType::Float32,
+            ty: ty @ (TensorElementType::Float32 | TensorElementType::Float16),
             shape,
             ..
         } => {
-            if shape[..] != expected_input_shape[..] {
+            if shape.len() != expected_input_shape.len()
+                || shape[1..] != expected_input_shape[1..]
+                || (shape[0] != 1 && shape[0] > 0)
+            {
                 return Err(InferenceError::Detector(format!(
                     "input shape {shape} does not match manifest {expected_input_shape} \
-                     (batch fixed at 1)"
+                     (batch must be 1 or dynamic)"
                 )));
             }
+            (shape[0] <= 0, *ty == TensorElementType::Float16)
         }
         other => {
             return Err(InferenceError::Detector(format!(
-                "input is not a float32 tensor: {other}"
+                "input is not a float32/float16 tensor: {other}"
             )));
         }
-    }
+    };
 
     if session.outputs().len() != 2 {
         // Any extra output (e.g. masks) violates the bbox-only contract.
@@ -315,14 +450,16 @@ fn validate_session_io(session: &Session, manifest: &DetectorManifest) -> Infere
         )));
     }
 
+    let expected_ty = if is_fp16 {
+        TensorElementType::Float16
+    } else {
+        TensorElementType::Float32
+    };
     let expected = [
-        (manifest.io.output_dets.as_str(), Shape::new([1i64, q, 4])),
-        (
-            manifest.io.output_labels.as_str(),
-            Shape::new([1i64, q, num_classes + 1]),
-        ),
+        (manifest.io.output_dets.as_str(), [q, 4]),
+        (manifest.io.output_labels.as_str(), [q, num_classes + 1]),
     ];
-    for (output, (want_name, want_shape)) in session.outputs().iter().zip(expected) {
+    for (output, (want_name, want_tail)) in session.outputs().iter().zip(expected) {
         if output.name() != want_name {
             return Err(InferenceError::Detector(format!(
                 "output name {:?} does not match manifest {:?}",
@@ -331,25 +468,27 @@ fn validate_session_io(session: &Session, manifest: &DetectorManifest) -> Infere
             )));
         }
         match output.dtype() {
-            ValueType::Tensor {
-                ty: TensorElementType::Float32,
-                shape,
-                ..
-            } => {
-                if shape[..] != want_shape[..] {
+            ValueType::Tensor { ty, shape, .. } if *ty == expected_ty => {
+                let batch_ok = if supports_dynamic_batch {
+                    shape[0] <= 0
+                } else {
+                    shape[0] == 1
+                };
+                if shape.len() != 3 || !batch_ok || shape[1..] != want_tail[..] {
                     return Err(InferenceError::Detector(format!(
-                        "output {want_name:?} shape {shape} does not match contract {want_shape}"
+                        "output {want_name:?} shape {shape} does not match contract [B, {}, {}]",
+                        want_tail[0], want_tail[1]
                     )));
                 }
             }
             other => {
                 return Err(InferenceError::Detector(format!(
-                    "output {want_name:?} is not a float32 tensor: {other}"
+                    "output {want_name:?} does not match expected tensor dtype {expected_ty:?}: {other}"
                 )));
             }
         }
     }
-    Ok(())
+    Ok((supports_dynamic_batch, is_fp16))
 }
 
 #[cfg(test)]

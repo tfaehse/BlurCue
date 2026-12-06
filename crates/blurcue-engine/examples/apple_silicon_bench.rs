@@ -262,6 +262,7 @@ fn bench_detector_inner(
         merge_iou: 0.5,
         margin: 0.0,
         view_schedule: blurcue_inference::ViewSchedule::FullFrameOnly,
+        ..blurcue_inference::DetectorConfig::default()
     };
 
     let mut warm = Vec::new();
@@ -661,6 +662,7 @@ fn combined_memory_workload(
         merge_iou: 0.5,
         margin: 0.0,
         view_schedule: blurcue_inference::ViewSchedule::FullFrameOnly,
+        ..blurcue_inference::DetectorConfig::default()
     };
 
     // Realistic edit session: detect → embed → track → snap box → composite.

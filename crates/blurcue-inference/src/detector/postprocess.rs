@@ -12,8 +12,15 @@ use blurcue_domain::{ClassId, NormalizedRect};
 use super::preprocess::ViewTransform;
 use super::{Detection, DetectorConfig};
 
-/// Smaller-box containment threshold for cross-view / duplicate NMS.
+/// Smaller-box containment threshold for cross-view / duplicate fusion.
 const CONTAINMENT_NMS_IO_MIN: f32 = 0.7;
+
+/// Model-space margin within which a box is considered touching a tile border.
+const TILE_EDGE_EPS: f32 = 0.02;
+
+/// Extra WBF weight for high-resolution square/tile/ROI views compared to the
+/// aspect-stretched full-frame view.
+const TILE_VIEW_WEIGHT: f32 = 1.35;
 
 fn io_min(a: &NormalizedRect, b: &NormalizedRect) -> f32 {
     let iw = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
@@ -30,6 +37,25 @@ pub struct DecodedCandidate {
     pub raw_rect: NormalizedRect,
     pub class: ClassId,
     pub score: f32,
+    /// Relative geometry weight of the view that produced this candidate
+    /// (higher for unstretched high-res tiles/ROIs than stretched full frames).
+    pub view_weight: f32,
+    /// True when the box touches an *internal* crop boundary (a tile edge that
+    /// is strictly inside the outer video frame), indicating possible clipping.
+    pub touches_internal_tile_edge: bool,
+}
+
+impl DecodedCandidate {
+    /// Convenience constructor for tests and single-view callers.
+    pub fn simple(raw_rect: NormalizedRect, class: ClassId, score: f32) -> Self {
+        Self {
+            raw_rect,
+            class,
+            score,
+            view_weight: 1.0,
+            touches_internal_tile_edge: false,
+        }
+    }
 }
 
 /// sigmoid(logit) with clamped exponent, matching the RF-DETR export decoder.
@@ -64,6 +90,14 @@ pub fn decode_view(
     for c in &cfg.selected_classes {
         selected_mask[(c.0 / 64) as usize] |= 1u64 << (c.0 % 64);
     }
+    let (cx, cy, cw, ch) = transform.crop;
+    let is_tile = cw < transform.frame_w || ch < transform.frame_h;
+    let view_weight = if is_tile { TILE_VIEW_WEIGHT } else { 1.0 };
+    let has_internal_left = cx > 0;
+    let has_internal_top = cy > 0;
+    let has_internal_right = cx + cw < transform.frame_w;
+    let has_internal_bottom = cy + ch < transform.frame_h;
+
     for q in 0..num_queries {
         let dets_row = &dets[q * 4..q * 4 + 4];
         let labels_row = &labels[q * num_channels..q * num_channels + num_channels];
@@ -72,19 +106,20 @@ pub fn decode_view(
             if c == background_channel || !is_selected {
                 continue;
             }
+            let class_id = ClassId(c as u8);
             let score = sigmoid(logit);
-            if score < cfg.low_score_threshold {
+            if score < cfg.low_threshold_for(class_id) {
                 continue;
             }
             // Normalized cxcywh -> normalized xyxy in model space -> frame space.
-            let cx = dets_row[0];
-            let cy = dets_row[1];
+            let cx_m = dets_row[0];
+            let cy_m = dets_row[1];
             let w = dets_row[2];
             let h = dets_row[3];
-            let x1 = cx - w / 2.0;
-            let y1 = cy - h / 2.0;
-            let x2 = cx + w / 2.0;
-            let y2 = cy + h / 2.0;
+            let x1 = cx_m - w / 2.0;
+            let y1 = cy_m - h / 2.0;
+            let x2 = cx_m + w / 2.0;
+            let y2 = cy_m + h / 2.0;
             let raw = transform.model_rect_to_frame(x1, y1, x2, y2);
             // Drop degenerate boxes and boxes entirely outside the frame.
             if raw.w <= 0.0 || raw.h <= 0.0 {
@@ -94,21 +129,27 @@ pub fn decode_view(
             if clamped.w <= 0.0 || clamped.h <= 0.0 {
                 continue;
             }
+            let touches_internal_tile_edge = (has_internal_left && x1 <= TILE_EDGE_EPS)
+                || (has_internal_top && y1 <= TILE_EDGE_EPS)
+                || (has_internal_right && x2 >= 1.0 - TILE_EDGE_EPS)
+                || (has_internal_bottom && y2 >= 1.0 - TILE_EDGE_EPS);
             out.push(DecodedCandidate {
                 raw_rect: clamped,
-                class: ClassId(c as u8),
+                class: class_id,
                 score,
+                view_weight,
+                touches_internal_tile_edge,
             });
         }
     }
 }
 
-/// Deterministic ordering for NMS: descending score, ties broken by geometry
-/// (x, y, w, h ascending) and finally by class. Stable sort keeps the input
-/// order (view order, then query order) for exact ties, so the outcome is a
-/// pure function of the input.
-fn candidate_order_key(c: &DecodedCandidate) -> (f32, f32, f32, f32, f32, u8) {
+/// Deterministic ordering for cross-view fusion: unclipped boxes first (when
+/// comparing tile-clipped vs full boxes), then descending score, ties broken
+/// by geometry `(x, y, w, h)` ascending and class.
+fn candidate_order_key(c: &DecodedCandidate) -> (u8, f32, f32, f32, f32, f32, u8) {
     (
+        u8::from(c.touches_internal_tile_edge),
         -c.score,
         c.raw_rect.x,
         c.raw_rect.y,
@@ -118,11 +159,19 @@ fn candidate_order_key(c: &DecodedCandidate) -> (f32, f32, f32, f32, f32, u8) {
     )
 }
 
-/// Per-class greedy NMS over all views' candidates at `merge_iou`.
+/// Per-class Weighted Boxes Fusion (WBF) over all views' candidates at
+/// `merge_iou`.
 ///
-/// Greedy selection: repeatedly keep the first (highest-ranked) candidate of
-/// a class and suppress all later candidates of the same class whose IoU with
-/// it exceeds the threshold.
+/// Overlapping same-class candidates (IoU > `merge_iou` or smaller-box
+/// containment > `CONTAINMENT_NMS_IO_MIN`) are grouped into clusters. Within
+/// each cluster:
+/// - If any candidate is NOT clipped by an internal tile edge, clipped
+///   candidates are excluded from geometry averaging so a sliced half-box
+///   never pulls the fused box inward.
+/// - Remaining boxes are averaged by `score * view_weight`, giving higher
+///   geometric fidelity to unstretched high-resolution tile/ROI views while
+///   keeping the cluster's highest confidence score.
+/// - Singleton clusters return their exact original box unchanged.
 pub fn merge_candidates(cands: Vec<DecodedCandidate>, merge_iou: f32) -> Vec<DecodedCandidate> {
     let mut sorted: Vec<DecodedCandidate> = cands;
     sorted.sort_by(|a, b| {
@@ -131,19 +180,85 @@ pub fn merge_candidates(cands: Vec<DecodedCandidate>, merge_iou: f32) -> Vec<Dec
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let apply_containment = merge_iou < 1.0;
-    let mut kept: Vec<DecodedCandidate> = Vec::new();
+
+    struct Cluster {
+        class: ClassId,
+        rep: NormalizedRect,
+        members: Vec<DecodedCandidate>,
+    }
+
+    let mut clusters: Vec<Cluster> = Vec::new();
     for cand in sorted {
-        let suppressed = kept.iter().any(|k| {
-            k.class == cand.class
-                && (k.raw_rect.iou(&cand.raw_rect) > merge_iou
+        let matched = clusters.iter_mut().find(|cl| {
+            cl.class == cand.class
+                && (cl.rep.iou(&cand.raw_rect) > merge_iou
                     || (apply_containment
-                        && io_min(&k.raw_rect, &cand.raw_rect) > CONTAINMENT_NMS_IO_MIN))
+                        && io_min(&cl.rep, &cand.raw_rect) > CONTAINMENT_NMS_IO_MIN))
         });
-        if !suppressed {
-            kept.push(cand);
+        if let Some(cl) = matched {
+            cl.members.push(cand);
+        } else {
+            clusters.push(Cluster {
+                class: cand.class,
+                rep: cand.raw_rect,
+                members: vec![cand],
+            });
         }
     }
-    kept
+
+    let mut fused: Vec<DecodedCandidate> = Vec::with_capacity(clusters.len());
+    for cl in clusters {
+        if cl.members.len() == 1 {
+            fused.push(cl.members[0]);
+            continue;
+        }
+        let has_unclipped = cl.members.iter().any(|m| !m.touches_internal_tile_edge);
+        let mut sum_w = 0.0f32;
+        let mut x1 = 0.0f32;
+        let mut y1 = 0.0f32;
+        let mut x2 = 0.0f32;
+        let mut y2 = 0.0f32;
+        let mut best_score = 0.0f32;
+        let mut best_view_weight = 1.0f32;
+        for m in &cl.members {
+            best_score = best_score.max(m.score);
+            if has_unclipped && m.touches_internal_tile_edge {
+                continue;
+            }
+            let w = (m.score * m.view_weight.max(0.01)).max(1e-6);
+            sum_w += w;
+            x1 += m.raw_rect.x * w;
+            y1 += m.raw_rect.y * w;
+            x2 += m.raw_rect.right() * w;
+            y2 += m.raw_rect.bottom() * w;
+            best_view_weight = best_view_weight.max(m.view_weight);
+        }
+        if sum_w <= 0.0 {
+            fused.push(cl.members[0]);
+            continue;
+        }
+        let fx1 = (x1 / sum_w).clamp(0.0, 1.0);
+        let fy1 = (y1 / sum_w).clamp(0.0, 1.0);
+        let fx2 = (x2 / sum_w).clamp(fx1, 1.0);
+        let fy2 = (y2 / sum_w).clamp(fy1, 1.0);
+        let rect = NormalizedRect::new(fx1, fy1, (fx2 - fx1).max(1e-6), (fy2 - fy1).max(1e-6))
+            .unwrap_or(cl.members[0].raw_rect)
+            .clamp_to_unit();
+        fused.push(DecodedCandidate {
+            raw_rect: rect,
+            class: cl.class,
+            score: best_score,
+            view_weight: best_view_weight,
+            touches_internal_tile_edge: !has_unclipped,
+        });
+    }
+
+    fused.sort_by(|a, b| {
+        candidate_order_key(a)
+            .partial_cmp(&candidate_order_key(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    fused
 }
 
 /// Convert merged candidates to output detections: margin growth applied
@@ -174,11 +289,7 @@ mod tests {
     }
 
     fn cand(x: f32, y: f32, w: f32, h: f32, class: u8, score: f32) -> DecodedCandidate {
-        DecodedCandidate {
-            raw_rect: rect(x, y, w, h),
-            class: ClassId(class),
-            score,
-        }
+        DecodedCandidate::simple(rect(x, y, w, h), ClassId(class), score)
     }
 
     #[test]
@@ -352,5 +463,35 @@ mod tests {
         assert!((d.rect.y - 0.3).abs() < 1e-6);
         assert!((d.rect.right() - 0.7).abs() < 1e-6);
         assert!((d.rect.bottom() - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wbf_prefers_unclipped_tile_and_fuses_weighted_geometry() {
+        let full = DecodedCandidate {
+            raw_rect: rect(0.20, 0.20, 0.20, 0.20),
+            class: ClassId(1),
+            score: 0.80,
+            view_weight: 1.0,
+            touches_internal_tile_edge: false,
+        };
+        let tile = DecodedCandidate {
+            raw_rect: rect(0.22, 0.22, 0.16, 0.16),
+            class: ClassId(1),
+            score: 0.78,
+            view_weight: TILE_VIEW_WEIGHT,
+            touches_internal_tile_edge: false,
+        };
+        let clipped = DecodedCandidate {
+            raw_rect: rect(0.22, 0.22, 0.08, 0.16),
+            class: ClassId(1),
+            score: 0.85,
+            view_weight: TILE_VIEW_WEIGHT,
+            touches_internal_tile_edge: true,
+        };
+        let merged = merge_candidates(vec![full, tile, clipped], 0.5);
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].score - 0.85).abs() < 1e-6);
+        assert!(merged[0].raw_rect.w > 0.17 && merged[0].raw_rect.w < 0.19);
+        assert!(!merged[0].touches_internal_tile_edge);
     }
 }

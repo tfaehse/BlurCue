@@ -297,6 +297,7 @@ fn cuda_benchmark_and_device_trace() {
         margin: 0.0,
         view_schedule: ViewSchedule::FullFrameOnly,
         high_score_threshold: 0.35,
+        ..DetectorConfig::default()
     };
     let n_frames = 30usize;
     let mut cuda_detector = load_detector(&model, &manifest, DeviceChoice::Cuda { device_id: 0 })

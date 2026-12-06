@@ -718,6 +718,7 @@ fn settings_to_engine(s: &SettingsUi) -> Settings {
             merge_iou: s.detector.merge_iou,
             box_margin: s.detector.box_margin,
             variant: detector_variant_to_engine(s.detector.variant),
+            ..Settings::default().detector
         },
         tracking: blurcue_engine::settings::TrackingSettings {
             high_gate_distance: s.tracking.high_gate_distance,

@@ -174,6 +174,7 @@ fn run_inner(req: &SelfcheckRequest, checks: &mut Vec<String>) -> Result<Selfche
                 merge_iou: 0.5,
                 margin: 0.0,
                 view_schedule: blurcue_inference::ViewSchedule::FullFrameOnly,
+                ..blurcue_inference::DetectorConfig::default()
             };
             let started = Instant::now();
             let mut detections = Vec::new();

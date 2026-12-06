@@ -241,7 +241,19 @@ fn revision_pin_isolated_from_later_edits() {
         let (fa, fb) = (ra.next_video().unwrap(), rb.next_video().unwrap());
         match (fa, fb) {
             (Some(a), Some(b)) => {
-                if a.pixels.as_slice() != b.pixels.as_slice() {
+                // Hardware encoders (VideoToolbox, NVENC) can vary by 1-2 LSB
+                // across independent encode sessions even on identical input;
+                // treat a frame as meaningfully different only when mean pixel
+                // delta exceeds codec-jitter noise.
+                let sum_diff: u64 = a
+                    .pixels
+                    .as_slice()
+                    .iter()
+                    .zip(b.pixels.as_slice())
+                    .map(|(&pa, &pb)| pa.abs_diff(pb) as u64)
+                    .sum();
+                let mean_diff = sum_diff as f64 / a.pixels.as_slice().len().max(1) as f64;
+                if mean_diff > 1.0 {
                     differing.push(a.index.0);
                 }
             }

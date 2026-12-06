@@ -2,8 +2,10 @@
 //! programmatic overrides. Settings freeze at job start (direct export pins
 //! them for the whole pass).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use blurcue_domain::NormalizedRect;
 use serde::Deserialize;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +20,15 @@ pub struct Settings {
     pub export: ExportSettings,
 }
 
+/// Per-class detection threshold and render-margin overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClassDetectorSettings {
+    pub high_score_threshold: Option<f32>,
+    pub low_score_threshold: Option<f32>,
+    pub box_margin: Option<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetectorSettings {
     pub high_score_threshold: f32,
@@ -30,6 +41,107 @@ pub struct DetectorSettings {
     /// Which RF-DETR variant this job uses (`Auto` resolves at job start to
     /// the installed-best detector: Large 704 -> Medium 576 -> Nano 384).
     pub variant: DetectorVariantChoice,
+    /// Dynamic ROI-zoom refinement around low-confidence detections and small
+    /// active tracks.
+    pub roi_zoom_refine: bool,
+    /// Asymmetric velocity-aware margin scale along track velocity `(vx, vy)`
+    /// applied at render time only (`0.0` disables).
+    pub velocity_margin_scale: f32,
+    /// Per-class threshold and margin overrides keyed by class name
+    /// (`face`, `plate`, `person`, `vehicle`, `bicycle`).
+    pub classes: BTreeMap<String, ClassDetectorSettings>,
+}
+
+impl DetectorSettings {
+    pub fn default_class_overrides() -> BTreeMap<String, ClassDetectorSettings> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "face".into(),
+            ClassDetectorSettings {
+                high_score_threshold: Some(0.35),
+                low_score_threshold: Some(0.10),
+                box_margin: Some(0.0),
+            },
+        );
+        map.insert(
+            "plate".into(),
+            ClassDetectorSettings {
+                high_score_threshold: Some(0.30),
+                low_score_threshold: Some(0.08),
+                box_margin: Some(0.0),
+            },
+        );
+        map.insert(
+            "person".into(),
+            ClassDetectorSettings {
+                high_score_threshold: Some(0.40),
+                low_score_threshold: Some(0.12),
+                box_margin: Some(0.0),
+            },
+        );
+        map.insert(
+            "vehicle".into(),
+            ClassDetectorSettings {
+                high_score_threshold: Some(0.40),
+                low_score_threshold: Some(0.12),
+                box_margin: Some(0.0),
+            },
+        );
+        map.insert(
+            "bicycle".into(),
+            ClassDetectorSettings {
+                high_score_threshold: Some(0.38),
+                low_score_threshold: Some(0.10),
+                box_margin: Some(0.0),
+            },
+        );
+        map
+    }
+
+    pub fn high_threshold_for(&self, class_name: &str) -> f32 {
+        self.classes
+            .get(class_name)
+            .and_then(|c| c.high_score_threshold)
+            .unwrap_or(self.high_score_threshold)
+    }
+
+    pub fn low_threshold_for(&self, class_name: &str) -> f32 {
+        self.classes
+            .get(class_name)
+            .and_then(|c| c.low_score_threshold)
+            .unwrap_or(self.low_score_threshold)
+    }
+
+    pub fn box_margin_for(&self, class_name: &str) -> f32 {
+        self.classes
+            .get(class_name)
+            .and_then(|c| c.box_margin)
+            .unwrap_or(self.box_margin)
+    }
+
+    /// Grow `rect` by the effective class margin plus an optional asymmetric
+    /// expansion along `(vx, vy) * velocity_margin_scale` (clamped to `[0, 1]`).
+    pub fn apply_render_margin(
+        &self,
+        rect: NormalizedRect,
+        class_name: &str,
+        vel: (f32, f32),
+    ) -> NormalizedRect {
+        let base = rect.grow(self.box_margin_for(class_name));
+        let scale = self.velocity_margin_scale;
+        if scale <= 0.0 || (vel.0.abs() < 1e-6 && vel.1.abs() < 1e-6) {
+            return base;
+        }
+        let dx = vel.0 * scale;
+        let dy = vel.1 * scale;
+        let x0 = (base.x + dx.min(0.0)).clamp(0.0, 1.0);
+        let y0 = (base.y + dy.min(0.0)).clamp(0.0, 1.0);
+        let x1 = (base.right() + dx.max(0.0)).clamp(x0, 1.0);
+        let y1 = (base.bottom() + dy.max(0.0)).clamp(y0, 1.0);
+        NormalizedRect::new(x0, y0, (x1 - x0).max(1e-6), (y1 - y0).max(1e-6))
+            .unwrap_or(base)
+            .clamp_to_unit()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -203,6 +315,9 @@ impl Default for Settings {
                 merge_iou: 0.5,
                 box_margin: 0.0,
                 variant: DetectorVariantChoice::Auto,
+                roi_zoom_refine: true,
+                velocity_margin_scale: 0.0,
+                classes: DetectorSettings::default_class_overrides(),
             },
             tracking: TrackingSettings {
                 // Cost gates (1 - IoU), following upstream ByteTrack.
@@ -266,6 +381,9 @@ struct DetectorFile {
     box_margin: f32,
     /// "auto" | "large" | "medium" | "nano" — which RF-DETR variant to use.
     variant: String,
+    roi_zoom_refine: bool,
+    velocity_margin_scale: f32,
+    classes: BTreeMap<String, ClassDetectorSettings>,
 }
 
 impl Default for DetectorFile {
@@ -290,6 +408,9 @@ impl Default for DetectorFile {
             merge_iou: d.merge_iou,
             box_margin: d.box_margin,
             variant: d.variant.as_str().into(),
+            roi_zoom_refine: d.roi_zoom_refine,
+            velocity_margin_scale: d.velocity_margin_scale,
+            classes: d.classes,
         }
     }
 }
@@ -427,6 +548,9 @@ impl Settings {
             };
             s.detector.merge_iou = d.merge_iou;
             s.detector.box_margin = d.box_margin;
+            s.detector.roi_zoom_refine = d.roi_zoom_refine;
+            s.detector.velocity_margin_scale = d.velocity_margin_scale;
+            s.detector.classes = d.classes;
             s.detector.variant = DetectorVariantChoice::parse(&d.variant).ok_or_else(|| {
                 crate::EngineError::Config(format!(
                     "unknown detector variant: {:?} (expected auto|large|medium|nano)",
@@ -554,5 +678,21 @@ mod tests {
         let s = Settings::default();
         assert!(s.detector.high_score_threshold > s.detector.low_score_threshold);
         assert!(s.detector.merge_iou > 0.0 && s.detector.merge_iou < 1.0);
+    }
+
+    #[test]
+    fn per_class_thresholds_and_velocity_margin_work_for_all_classes() {
+        let mut s = Settings::default();
+        for cls in ["face", "plate", "person", "vehicle", "bicycle"] {
+            assert!(s.detector.classes.contains_key(cls), "missing class {cls}");
+            assert!(s.detector.high_threshold_for(cls) > s.detector.low_threshold_for(cls));
+        }
+        s.detector.velocity_margin_scale = 0.5;
+        let base = NormalizedRect::new(0.4, 0.4, 0.1, 0.1).unwrap();
+        let grown = s.detector.apply_render_margin(base, "plate", (0.04, -0.02));
+        assert!((grown.x - 0.4).abs() < 1e-6);
+        assert!((grown.right() - 0.52).abs() < 1e-5);
+        assert!((grown.y - 0.39).abs() < 1e-5);
+        assert!((grown.bottom() - 0.5).abs() < 1e-6);
     }
 }

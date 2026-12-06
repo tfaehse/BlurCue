@@ -7,6 +7,9 @@
 //! half-pixel bilinear sampling without antialias, matching torchvision's
 //! `resize(..., antialias=False)` used by RF-DETR's own predict/export path.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use blurcue_domain::NormalizedRect;
 
 use super::ViewRect;
@@ -21,7 +24,8 @@ pub const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 pub const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 /// Exact compile-time LUT for `u8 as f32 / 255.0` (avoids per-pixel int->float
-/// casts and divisions while staying bit-identical to torchvision `ToTensor`).
+/// casts and divisions while staying bit-identical to torchvision `ToTensor`
+/// and the golden SHA-256 parity test).
 const U8_UNIT_LUT: [f32; 256] = {
     let mut lut = [0.0f32; 256];
     let mut i = 0;
@@ -31,6 +35,74 @@ const U8_UNIT_LUT: [f32; 256] = {
     }
     lut
 };
+
+/// Cached bilinear sampling tables for one `(crop_w, crop_h, model_size)` triple.
+#[derive(Clone, Debug)]
+struct BilinearTable {
+    x0: Vec<usize>,
+    x1: Vec<usize>,
+    wx: Vec<f32>,
+    y0: Vec<usize>,
+    y1: Vec<usize>,
+    wy: Vec<f32>,
+}
+
+impl BilinearTable {
+    fn build(cw: u32, ch: u32, model_size: u32) -> Self {
+        let n = model_size as usize;
+        let sx = sample_coords(cw as usize, n);
+        let sy = sample_coords(ch as usize, n);
+        let mut x0 = Vec::with_capacity(n);
+        let mut x1 = Vec::with_capacity(n);
+        let mut wx = Vec::with_capacity(n);
+        for &s in &sx {
+            let f = s.floor();
+            let i0 = (f as i64).clamp(0, cw as i64 - 1) as usize;
+            x0.push(i0);
+            x1.push((i0 + 1).min(cw as usize - 1));
+            wx.push((s - f) as f32);
+        }
+        let mut y0 = Vec::with_capacity(n);
+        let mut y1 = Vec::with_capacity(n);
+        let mut wy = Vec::with_capacity(n);
+        for &s in &sy {
+            let f = s.floor();
+            let i0 = (f as i64).clamp(0, ch as i64 - 1) as usize;
+            y0.push(i0);
+            y1.push((i0 + 1).min(ch as usize - 1));
+            wy.push((s - f) as f32);
+        }
+        Self {
+            x0,
+            x1,
+            wx,
+            y0,
+            y1,
+            wy,
+        }
+    }
+}
+
+/// Reusable per-session cache of bilinear sampling tables keyed by
+/// `(crop_w, crop_h, model_size)`. Eliminates all per-frame heap allocations
+/// during view preprocessing.
+#[derive(Default, Debug)]
+pub struct PreprocessCache {
+    tables: HashMap<(u32, u32, u32), Arc<BilinearTable>>,
+}
+
+impl PreprocessCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_build(&mut self, cw: u32, ch: u32, model_size: u32) -> Arc<BilinearTable> {
+        self.tables
+            .entry((cw, ch, model_size))
+            .or_insert_with(|| Arc::new(BilinearTable::build(cw, ch, model_size)))
+            .clone()
+    }
+}
 
 /// Per-view inversion record: maps model-input coordinates back to
 /// frame-normalized coordinates exactly as the pixels were sampled.
@@ -108,6 +180,19 @@ pub fn preprocess_view_sized_into(
     model_size: u32,
     out: &mut Vec<f32>,
 ) -> InferenceResult<ViewTransform> {
+    let mut cache = PreprocessCache::new();
+    preprocess_view_cached_into(view, view_rect, model_size, &mut cache, out)
+}
+
+/// Preprocess one view using a reusable [`PreprocessCache`] (zero heap
+/// allocations on cache hit).
+pub fn preprocess_view_cached_into(
+    view: &PixelView,
+    view_rect: ViewRect,
+    model_size: u32,
+    cache: &mut PreprocessCache,
+    out: &mut Vec<f32>,
+) -> InferenceResult<ViewTransform> {
     let (cx, cy, cw, ch) = view_rect_to_crop(view, view_rect)?;
     if view.stride < view.width * 3 {
         return Err(InferenceError::Detector(format!(
@@ -122,38 +207,99 @@ pub fn preprocess_view_sized_into(
     let n = model_size as usize;
     let plane = n * n;
     out.resize(3 * plane, 0.0f32);
+    let table = cache.get_or_build(cw, ch, model_size);
+    fill_chw_slice(view, cx, cy, n, &table, out.as_mut_slice());
 
-    // Half-pixel bilinear sample coordinates, clamped at the edges
-    // (torchvision antialias=False semantics).
-    let sx = sample_coords(cw as usize, n);
-    let sy = sample_coords(ch as usize, n);
+    Ok(ViewTransform {
+        crop: (cx, cy, cw, ch),
+        frame_w: view.width,
+        frame_h: view.height,
+    })
+}
 
-    // Precompute x-side weights per output column.
-    let mut x0 = vec![0usize; n];
-    let mut x1 = vec![0usize; n];
-    let mut wx = vec![0.0f32; n];
-    for (i, &s) in sx.iter().enumerate() {
-        let f = s.floor();
-        x0[i] = (f as i64).clamp(0, cw as i64 - 1) as usize;
-        x1[i] = (x0[i] + 1).min(cw as usize - 1);
-        wx[i] = (s - f) as f32;
+/// Preprocess a batch of scheduled views into a contiguous `[B, 3, S, S]`
+/// buffer. When `views.len() > 1`, tiles are preprocessed in parallel across
+/// OS threads using `std::thread::scope`.
+pub fn preprocess_views_batch_into(
+    view: &PixelView,
+    views: &[ViewRect],
+    model_size: u32,
+    cache: &mut PreprocessCache,
+    out: &mut Vec<f32>,
+) -> InferenceResult<Vec<ViewTransform>> {
+    if view.stride < view.width * 3 {
+        return Err(InferenceError::Detector(format!(
+            "pixel view stride {} is narrower than width {} * 3",
+            view.stride, view.width
+        )));
+    }
+    if model_size == 0 {
+        return Err(InferenceError::Detector("model_size must be > 0".into()));
+    }
+    let n = model_size as usize;
+    let per_view = 3 * n * n;
+    out.resize(views.len() * per_view, 0.0f32);
+
+    let mut plan: Vec<(u32, u32, ViewTransform, Arc<BilinearTable>)> =
+        Vec::with_capacity(views.len());
+    for &vr in views {
+        let (cx, cy, cw, ch) = view_rect_to_crop(view, vr)?;
+        let table = cache.get_or_build(cw, ch, model_size);
+        let tf = ViewTransform {
+            crop: (cx, cy, cw, ch),
+            frame_w: view.width,
+            frame_h: view.height,
+        };
+        plan.push((cx, cy, tf, table));
     }
 
+    if plan.len() <= 1 {
+        if let Some((cx, cy, _, table)) = plan.first() {
+            fill_chw_slice(view, *cx, *cy, n, table, out.as_mut_slice());
+        }
+    } else {
+        std::thread::scope(|scope| {
+            for (slot, (cx, cy, _, table)) in out.chunks_mut(per_view).zip(&plan) {
+                let cx = *cx;
+                let cy = *cy;
+                let table = table.as_ref();
+                scope.spawn(move || {
+                    fill_chw_slice(view, cx, cy, n, table, slot);
+                });
+            }
+        });
+    }
+
+    Ok(plan.into_iter().map(|(_, _, tf, _)| tf).collect())
+}
+
+fn fill_chw_slice(
+    view: &PixelView,
+    cx: u32,
+    cy: u32,
+    n: usize,
+    table: &BilinearTable,
+    out: &mut [f32],
+) {
+    let plane = n * n;
     let (plane0, rest) = out.split_at_mut(plane);
     let (plane1, plane2) = rest.split_at_mut(plane);
+    let stride = view.stride as usize;
+    let cx = cx as usize;
+    let cy = cy as usize;
 
-    for (oy, &s) in sy.iter().enumerate() {
-        let y0 = (s.floor() as i64).clamp(0, ch as i64 - 1) as usize;
-        let y1 = (y0 + 1).min(ch as usize - 1);
-        let wy = (s - s.floor()) as f32;
+    for oy in 0..n {
+        let y0 = table.y0[oy];
+        let y1 = table.y1[oy];
+        let wy = table.wy[oy];
         let inv_wy = 1.0 - wy;
-        let row0 = &view.data[(cy as usize + y0) * view.stride as usize..];
-        let row1 = &view.data[(cy as usize + y1) * view.stride as usize..];
+        let row0 = &view.data[(cy + y0) * stride..];
+        let row1 = &view.data[(cy + y1) * stride..];
         let out_row = oy * n;
         for ox in 0..n {
-            let col0 = ((cx as usize) + x0[ox]) * 3;
-            let col1 = ((cx as usize) + x1[ox]) * 3;
-            let ax = wx[ox];
+            let col0 = (cx + table.x0[ox]) * 3;
+            let col1 = (cx + table.x1[ox]) * 3;
+            let ax = table.wx[ox];
             let inv_ax = 1.0 - ax;
 
             let r = (U8_UNIT_LUT[row0[col0] as usize] * inv_ax
@@ -181,12 +327,6 @@ pub fn preprocess_view_sized_into(
             plane2[dst] = (b - MEAN[2]) / STD[2];
         }
     }
-
-    Ok(ViewTransform {
-        crop: (cx, cy, cw, ch),
-        frame_w: view.width,
-        frame_h: view.height,
-    })
 }
 
 /// Half-pixel sample positions for `in` -> `out`: `(i + 0.5) * in / out - 0.5`

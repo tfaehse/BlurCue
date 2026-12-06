@@ -4,6 +4,7 @@
 pub mod association;
 pub mod bytetrack;
 pub mod claims;
+pub mod cmc;
 pub mod motion;
 pub mod recovery;
 
@@ -12,6 +13,7 @@ pub use bytetrack::{
     TrackUpdate, TrackedDetection, TrackerConfig, TrackerTick,
 };
 pub use claims::{ClaimResolution, resolve_same_class_claims};
+pub use cmc::CameraMotionEstimator;
 pub use motion::MotionModel;
 pub use recovery::{
     Eligibility, RecoveryContext, RecoveryDecision, RecoveryPolicy, RecoveryResult, clamp_prompt,

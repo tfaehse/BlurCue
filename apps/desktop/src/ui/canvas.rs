@@ -2,7 +2,9 @@
 //! selectable object boxes, draw-new-box tool, move/resize handles, per-shape
 //! box-vs-mask styling. Nothing but the annotations is drawn over the
 //! footage: the tool, the shape mode and the zoom are stated by the tool rail
-//! and the transport bar, so the picture stays unobstructed.
+//! and the transport bar, so the picture stays unobstructed. The one
+//! exception is the DrawBox crosshair: a pair of full-frame guides that
+//! follow the pointer only while that tool is active.
 //!
 //! All interaction math is pure and unit tested (hit testing, letterboxing,
 //! drag-to-rect, corner resize). The egui widget only translates pointer
@@ -208,6 +210,31 @@ pub fn drag_rect_is_big_enough(rect: NormalizedRect, min_norm: f32) -> bool {
     rect.w >= min_norm && rect.h >= min_norm
 }
 
+/// The DrawBox crosshair: a vertical and a horizontal guide through the
+/// pointer, each spanning the WHOLE drawn frame, so the eye can carry the
+/// cursor's column and row out to any object edge (the labelling-tool
+/// standard). `None` in every other tool.
+pub fn crosshair_lines(
+    tool: Tool,
+    pointer_norm: (f32, f32),
+    frame_rect: Rect,
+) -> Option<[(Pos2, Pos2); 2]> {
+    if tool != Tool::DrawBox {
+        return None;
+    }
+    let p = norm_to_screen(pointer_norm, frame_rect);
+    Some([
+        (
+            Pos2::new(p.x, frame_rect.top()),
+            Pos2::new(p.x, frame_rect.bottom()),
+        ),
+        (
+            Pos2::new(frame_rect.left(), p.y),
+            Pos2::new(frame_rect.right(), p.y),
+        ),
+    ])
+}
+
 // ---------------------------------------------------------------------------
 // Widget state + actions
 // ---------------------------------------------------------------------------
@@ -384,15 +411,16 @@ pub fn show(
     // Pointer position in normalized coords.
     let pointer = response.hover_pos();
     let pointer_norm = pointer.and_then(|p| screen_to_norm(p, draw_rect));
+    // The same pointer read from the surround: pinned to the frame edge, so a
+    // drag (and the box-mode crosshair) keeps tracking where it left the frame.
+    let pointer_clamped = pointer.and_then(|p| screen_to_norm_clamped(p, draw_rect));
     state.last_pointer_norm = pointer_norm;
 
     let mut action: Option<CanvasAction> = None;
 
     // --- start drags --------------------------------------------------------
     if response.drag_started() {
-        let norm =
-            pointer_norm.or_else(|| pointer.and_then(|p| screen_to_norm_clamped(p, draw_rect)));
-        if let Some(norm) = norm {
+        if let Some(norm) = pointer_clamped {
             let middle = ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
             let (start, kind) = if middle {
                 (norm, DragKind::Pan)
@@ -460,9 +488,7 @@ pub fn show(
 
     // --- update drags ---------------------------------------------------------
     if let Some(drag) = state.drag.as_mut() {
-        if let Some(norm) =
-            pointer_norm.or_else(|| pointer.and_then(|p| screen_to_norm_clamped(p, draw_rect)))
-        {
+        if let Some(norm) = pointer_clamped {
             drag.current_norm = norm;
         }
         if response.dragged() {
@@ -566,6 +592,18 @@ pub fn show(
                 egui::FontId::proportional(tokens::TEXT_BODY),
                 p.text_faint,
             );
+        }
+    }
+
+    // DrawBox crosshair: full-frame guides through the pointer, under the
+    // annotations so no outline, label or handle is obscured. The painter's
+    // clip keeps them inside the canvas when the frame is zoomed in.
+    if let Some(lines) = pointer_clamped.and_then(|pn| crosshair_lines(state.tool, pn, draw_rect)) {
+        for (a, b) in lines {
+            // As for the class outlines: a dark understroke, so white reads
+            // over bright footage and the halo over dark.
+            painter.line_segment([a, b], Stroke::new(3.0, tokens::CANVAS_UNDERSTROKE));
+            painter.line_segment([a, b], Stroke::new(1.0, Color32::WHITE));
         }
     }
 
@@ -1062,5 +1100,41 @@ mod tests {
         assert!((handle_size_norm(10.0, frame) - 0.01).abs() < 1e-6);
         // Never exceeds half the frame.
         assert!(handle_size_norm(1e9, frame) <= 0.5);
+    }
+
+    #[test]
+    fn crosshair_spans_the_whole_frame_in_draw_box_only() {
+        // A zoomed, panned frame: the guides run edge to edge of the FRAME,
+        // not just the visible part of it.
+        let frame = Rect::from_min_max(Pos2::new(-400.0, -225.0), Pos2::new(1200.0, 675.0));
+        let [vertical, horizontal] = crosshair_lines(Tool::DrawBox, (0.25, 0.5), frame).unwrap();
+        assert_eq!(vertical, (Pos2::new(0.0, -225.0), Pos2::new(0.0, 675.0)));
+        assert_eq!(
+            horizontal,
+            (Pos2::new(-400.0, 225.0), Pos2::new(1200.0, 225.0))
+        );
+        // Any other tool: nothing is drawn.
+        assert!(crosshair_lines(Tool::Select, (0.25, 0.5), frame).is_none());
+    }
+
+    #[test]
+    fn pointer_in_the_surround_pins_to_the_frame_edge() {
+        let frame = canvas_rect();
+        // Over the frame: the exact position (so the crosshair sits on the
+        // pointer, not beside it).
+        assert_eq!(
+            screen_to_norm_clamped(Pos2::new(400.0, 300.0), frame),
+            Some((0.5, 0.5))
+        );
+        // Past the frame: pinned to the nearest edge, so the crosshair of a
+        // draw drag running off the frame stays on the box preview's corner.
+        assert_eq!(
+            screen_to_norm_clamped(Pos2::new(950.0, -20.0), frame),
+            Some((1.0, 0.0))
+        );
+        assert_eq!(
+            screen_to_norm_clamped(Pos2::new(-5.0, 150.0), frame),
+            Some((0.0, 0.25))
+        );
     }
 }

@@ -157,6 +157,10 @@ struct Trk {
     last_rect: NormalizedRect,
     last_score: f32,
     anchor: Option<ReliableAnchor>,
+    /// True only during the tick in which this track was spawned, so
+    /// same-class claim resolution can cancel suppressed spawns (including
+    /// promoted low-score chains that already carry an anchor and `hits > 1`).
+    fresh_spawn: bool,
 }
 
 /// ByteTrack engine instance. Session-local track IDs are allocated by the
@@ -217,8 +221,9 @@ impl ByteTracker {
 
     /// Advance exactly one frame. `dets` may be empty — the tick still runs.
     pub fn tick(&mut self, frame: FrameIndex, dets: &[TrackedDetection]) -> TrackerTick {
-        // 1. Predict motion for every track.
+        // 1. Predict motion for every track (and clear fresh_spawn from prior ticks).
         for t in &mut self.tracks {
+            t.fresh_spawn = false;
             t.motion.predict();
         }
 
@@ -372,6 +377,7 @@ impl ByteTracker {
                 last_rect: d.rect,
                 last_score: d.score,
                 anchor: None,
+                fresh_spawn: true,
             });
             spawns.push(TrackSpawn {
                 session_track: id,
@@ -455,6 +461,7 @@ impl ByteTracker {
                         rect: cand.last_rect,
                         score: self.config.high_score_threshold,
                     }),
+                    fresh_spawn: true,
                 });
                 spawns.push(TrackSpawn {
                     session_track: id,
@@ -614,11 +621,12 @@ impl ByteTracker {
 
     /// Remove a track created THIS frame whose spawn was suppressed by
     /// claim resolution (an established detection-backed claim already owns
-    /// the geometry). Only fresh tentative spawns (no anchor, one hit) are
-    /// cancellable — established tracks retire through `end_track`.
+    /// the geometry). Covers both tentative high-score spawns and promoted
+    /// low-score candidate chains — tracks from earlier frames retire through
+    /// `end_track`.
     pub fn cancel_spawn(&mut self, session_track: u64) -> bool {
         if let Some(pos) = self.tracks.iter().position(|t| t.id == session_track) {
-            if self.tracks[pos].anchor.is_none() && self.tracks[pos].hits <= 1 {
+            if self.tracks[pos].fresh_spawn {
                 self.tracks.remove(pos);
                 return true;
             }
@@ -915,5 +923,38 @@ mod tests {
             "unconfirmed track must prune quickly"
         );
         assert_eq!(tick.ends.len(), 1);
+    }
+
+    #[test]
+    fn cancel_spawn_removes_promoted_low_score_spawn_and_preserves_older_tracks() {
+        let mut trk = ByteTracker::new(cfg());
+        // Establish an older track on frame 0 so we verify cancel_spawn cannot
+        // remove tracks from earlier frames.
+        let t0 = trk.tick(FrameIndex(0), &[det(1, 0.1, 0.1, 0.9)]);
+        let older_id = t0.spawns[0].session_track;
+
+        // Build a 4-frame low-score chain at a separate location; it promotes
+        // on frame 3 with hits == 4 and anchor == Some(...).
+        let mut promoted_id = None;
+        for f in 1..=4u32 {
+            let x = 0.6 + 0.005 * (f - 1) as f32;
+            let tick = trk.tick(
+                FrameIndex(f),
+                &[det(1, 0.1, 0.1, 0.9), det(1, x, 0.6, 0.24)],
+            );
+            if f == 4 {
+                assert_eq!(tick.spawns.len(), 1);
+                promoted_id = Some(tick.spawns[0].session_track);
+            }
+        }
+        let promoted_id = promoted_id.expect("promoted low-score spawn");
+
+        // Older track must NOT be cancellable.
+        assert!(!trk.cancel_spawn(older_id));
+        // Freshly promoted low-score spawn MUST be cancellable so a suppressed
+        // spawn never lingers without a SessionFirstSeen in the project.
+        assert!(trk.cancel_spawn(promoted_id));
+        assert!(trk.states().iter().all(|s| s.id != promoted_id));
+        assert!(trk.states().iter().any(|s| s.id == older_id));
     }
 }

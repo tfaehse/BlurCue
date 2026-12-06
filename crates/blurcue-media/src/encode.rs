@@ -138,6 +138,8 @@ fn open_h264_context(
             );
             ffi::av_dict_set(&mut opts, c"bf".as_ptr(), c"0".as_ptr(), 0);
         } else {
+            ffi::av_dict_set(&mut opts, c"threads".as_ptr(), c"auto".as_ptr(), 0);
+            ffi::av_dict_set(&mut opts, c"slice_mode".as_ptr(), c"auto".as_ptr(), 0);
             ffi::av_dict_set(
                 &mut opts,
                 c"crf".as_ptr(),
@@ -200,6 +202,8 @@ impl VideoEncoder {
             &[]
         } else if cfg!(target_os = "macos") {
             &[c"h264_videotoolbox"]
+        } else if cfg!(target_os = "windows") {
+            &[c"h264_nvenc", c"h264_amf", c"h264_qsv", c"h264_mf"]
         } else {
             &[c"h264_nvenc", c"h264_qsv"]
         };
@@ -240,6 +244,7 @@ impl VideoEncoder {
                 ));
             }
             ctx = open_h264_context(codec, config, global_header, false)?;
+            log::info!("using software H.264 encoder (threads=auto)");
         }
 
         // SAFETY: allocation + buffer setup for the encoder input frame;

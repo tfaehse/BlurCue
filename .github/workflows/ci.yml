@@ -91,11 +91,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ steps.vcpkg-paths.outputs.installed }}
-          key: vcpkg-ffmpeg-openh264-x64-windows-2025-v1
+          key: vcpkg-ffmpeg-openh264-nvcodec-x64-windows-2025-v2
       - name: Install FFmpeg via vcpkg (dynamic, x64-windows)
         if: steps.cache-vcpkg-ffmpeg.outputs.cache-hit != 'true'
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install ffmpeg[core,avcodec,avformat,swresample,swscale,openh264] --triplet x64-windows
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install ffmpeg[core,avcodec,avformat,swresample,swscale,openh264,nvcodec] --triplet x64-windows
       - name: Configure FFmpeg environment & CLI
         run: |
           choco install ffmpeg -y --no-progress

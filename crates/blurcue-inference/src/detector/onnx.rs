@@ -15,12 +15,26 @@ use blurcue_domain::FrameKey;
 
 use super::postprocess::{DecodedCandidate, decode_view, into_detections, merge_candidates};
 use super::preprocess::{
-    PreprocessCache, ViewTransform, preprocess_view_cached_into, preprocess_views_batch_into,
+    PreprocessCache, ViewTransform, preprocess_frame_views_batch_into, preprocess_view_cached_into,
+    preprocess_views_batch_into,
 };
 use super::{DetectTrace, Detection, DetectorConfig, FrameDetector, ViewRect};
 use crate::device::{DeviceChoice, DeviceReport, apply_device, finalize_accelerated_report};
 use crate::model_pack::{DetectorManifest, verify_file};
 use crate::{InferenceError, InferenceResult, PixelView};
+
+/// Result of probing the maximum safe GPU batch size for a loaded detector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchProbeResult {
+    /// Recommended safe batch size (with VRAM headroom for tracking/UI).
+    pub recommended: usize,
+    /// Largest batch size that succeeded without OOM/error during probing.
+    pub max_ok: usize,
+    /// Active ONNX Runtime execution provider.
+    pub provider: String,
+    /// Human-readable summary of what was measured.
+    pub detail: String,
+}
 
 /// The pinned, verified RF-DETR detector session.
 pub struct RfDetrOnnx {
@@ -69,13 +83,82 @@ impl RfDetrOnnx {
         &self.manifest
     }
 
+    /// Probe ascending power-of-two batch sizes (`2, 4, 8, ...` up to
+    /// `max_probe`) until OOM or error, then return a safe recommended batch
+    /// size with VRAM headroom for UETrack/decode/UI.
+    ///
+    /// Non-CUDA/TRT providers (including macOS CoreML and CPU) and fixed
+    /// batch-1 models immediately return `1`.
+    pub fn probe_safe_batch_size(&mut self, max_probe: usize) -> BatchProbeResult {
+        let provider = self.device_report.actual_provider.clone();
+        if !self.can_batch_frames(2) || max_probe <= 1 {
+            return BatchProbeResult {
+                recommended: 1,
+                max_ok: 1,
+                provider: provider.clone(),
+                detail: format!("{provider} uses batch size 1"),
+            };
+        }
+
+        let s = self.input_size as usize;
+        let per_view = 3 * s * s;
+        let mut max_ok = 1usize;
+        let mut failed_at: Option<usize> = None;
+        let mut b = 2usize;
+        while b <= max_probe {
+            let run_ok = if self.input_fp16 {
+                let buf = vec![half::f16::ZERO; b * per_view];
+                TensorRef::from_array_view(([b, 3, s, s], buf.as_slice()))
+                    .and_then(|arr| {
+                        self.session
+                            .run(ort::inputs![self.input_name.as_str() => arr])
+                    })
+                    .is_ok()
+            } else {
+                let buf = vec![0.0f32; b * per_view];
+                TensorRef::from_array_view(([b, 3, s, s], buf.as_slice()))
+                    .and_then(|arr| {
+                        self.session
+                            .run(ort::inputs![self.input_name.as_str() => arr])
+                    })
+                    .is_ok()
+            };
+            if run_ok {
+                max_ok = b;
+                b = b.saturating_mul(2);
+            } else {
+                failed_at = Some(b);
+                break;
+            }
+        }
+
+        // Keep 50% VRAM headroom when >= 4 fit so UETrack, decoder, and UI
+        // share GPU memory safely without borderline OOMs.
+        let recommended = if max_ok >= 4 { max_ok / 2 } else { max_ok };
+        let detail = match failed_at {
+            Some(fail_b) => format!(
+                "Recommended batch size {recommended} ({provider}; max fit {max_ok}, hit limit at {fail_b})"
+            ),
+            None => format!(
+                "Recommended batch size {recommended} ({provider}; tested cleanly up to {max_ok})"
+            ),
+        };
+        BatchProbeResult {
+            recommended,
+            max_ok,
+            provider,
+            detail,
+        }
+    }
+
     /// Run one or more preprocessed views (batch `transforms.len()`) from
-    /// `self.scratch_input` and decode candidates for each view.
-    fn run_and_decode_batch(
+    /// `self.scratch_input` and decode each item into `per_frame_out[frame_indices[b]]`.
+    fn run_and_decode_batch_indexed(
         &mut self,
         transforms: &[ViewTransform],
+        frame_indices: &[usize],
         cfg: &DetectorConfig,
-        out: &mut Vec<DecodedCandidate>,
+        per_frame_out: &mut [Vec<DecodedCandidate>],
     ) -> InferenceResult<()> {
         let batch = transforms.len();
         let s = self.input_size as usize;
@@ -133,7 +216,7 @@ impl RfDetrOnnx {
                     self.background_channel,
                     transform,
                     cfg,
-                    out,
+                    &mut per_frame_out[frame_indices[b]],
                 );
             }
         } else {
@@ -166,11 +249,26 @@ impl RfDetrOnnx {
                     self.background_channel,
                     transform,
                     cfg,
-                    out,
+                    &mut per_frame_out[frame_indices[b]],
                 );
             }
         }
         Ok(())
+    }
+
+    /// Run one or more preprocessed views (batch `transforms.len()`) from
+    /// `self.scratch_input` and decode candidates for a single frame.
+    fn run_and_decode_batch(
+        &mut self,
+        transforms: &[ViewTransform],
+        cfg: &DetectorConfig,
+        out: &mut Vec<DecodedCandidate>,
+    ) -> InferenceResult<()> {
+        let indices = vec![0usize; transforms.len()];
+        let mut slot = [std::mem::take(out)];
+        let res = self.run_and_decode_batch_indexed(transforms, &indices, cfg, &mut slot);
+        *out = std::mem::take(&mut slot[0]);
+        res
     }
 
     #[cfg(test)]
@@ -293,6 +391,80 @@ impl FrameDetector for RfDetrOnnx {
             raw_detections,
             kept_after_merge: kept,
         })
+    }
+
+    fn can_batch_frames(&self, max_batch_size: usize) -> bool {
+        self.should_batch_views(2, max_batch_size.max(1))
+    }
+
+    fn detect_frames_batch(
+        &mut self,
+        frames: &[(&PixelView<'_>, FrameKey)],
+        cfg: &DetectorConfig,
+    ) -> InferenceResult<Vec<(Vec<Detection>, DetectTrace)>> {
+        let max_batch = cfg.max_batch_size.max(1);
+        if frames.len() <= 1 || cfg.roi_zoom_refine || !self.can_batch_frames(max_batch) {
+            let mut results = Vec::with_capacity(frames.len());
+            for &(view, key) in frames {
+                let mut dets = Vec::new();
+                let trace = self.detect_frame(view, key, cfg, &mut dets)?;
+                results.push((dets, trace));
+            }
+            return Ok(results);
+        }
+
+        let mut scheduled: Vec<(usize, &PixelView<'_>, ViewRect)> = Vec::new();
+        let mut views_per_frame: Vec<usize> = Vec::with_capacity(frames.len());
+        for (fi, &(view, _)) in frames.iter().enumerate() {
+            let views = super::tiles::plan_views(view.width, view.height, &cfg.view_schedule);
+            if views.is_empty() {
+                return Err(InferenceError::Detector(format!(
+                    "no views scheduled for frame {}x{}",
+                    view.width, view.height
+                )));
+            }
+            views_per_frame.push(views.len());
+            for vr in views {
+                scheduled.push((fi, view, vr));
+            }
+        }
+
+        let mut per_frame_candidates: Vec<Vec<DecodedCandidate>> =
+            (0..frames.len()).map(|_| Vec::new()).collect();
+        for chunk in scheduled.chunks(max_batch) {
+            let items: Vec<(&PixelView<'_>, ViewRect)> =
+                chunk.iter().map(|&(_, view, vr)| (view, vr)).collect();
+            let frame_indices: Vec<usize> = chunk.iter().map(|&(fi, _, _)| fi).collect();
+            let transforms = preprocess_frame_views_batch_into(
+                &items,
+                self.input_size,
+                &mut self.preprocess_cache,
+                &mut self.scratch_input,
+            )?;
+            self.run_and_decode_batch_indexed(
+                &transforms,
+                &frame_indices,
+                cfg,
+                &mut per_frame_candidates,
+            )?;
+        }
+
+        let mut results = Vec::with_capacity(frames.len());
+        for (candidates, vcount) in per_frame_candidates.into_iter().zip(views_per_frame) {
+            let raw_detections = (vcount as u64) * (self.num_queries as u64);
+            let merged = merge_candidates(candidates, cfg.merge_iou);
+            let kept = merged.len() as u64;
+            let dets = into_detections(merged, cfg);
+            let trace = DetectTrace {
+                frames: 1,
+                view_calls: vcount as u64,
+                views_per_frame: vec![vcount as u32],
+                raw_detections,
+                kept_after_merge: kept,
+            };
+            results.push((dets, trace));
+        }
+        Ok(results)
     }
 }
 

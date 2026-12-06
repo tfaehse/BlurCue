@@ -31,8 +31,8 @@ use super::kit::{self, ButtonStyle, Icon};
 use super::models::DETECTOR_OPTIONS;
 use super::tokens::{self, Palette};
 use crate::bridge::{
-    CapabilitiesUi, DeliveryPhaseUi, DetectorVariantUi, EffectUi, PackDeliveryStatusUi,
-    ScheduleModeUi, SettingsUi, TrackerVariantUi,
+    CapabilitiesUi, DeliveryPhaseUi, DetectorVariantUi, DeviceChoiceUi, EffectUi,
+    PackDeliveryStatusUi, ScheduleModeUi, SettingsUi, TrackerVariantUi,
 };
 
 /// Actual libx264 presets (encoding-speed / compression trade-off), fastest
@@ -77,6 +77,10 @@ pub struct SettingsPageState {
     /// The category the operator last visited (restored on reopen; the
     /// FIRST open ever lands on Detection).
     pub last_category: Option<usize>,
+    /// True while a background GPU batch-size probe is running.
+    pub batch_probe_running: bool,
+    /// Latest status/result message from the batch-size probe.
+    pub batch_probe_note: Option<String>,
 }
 
 impl SettingsPageState {
@@ -108,6 +112,8 @@ pub enum SettingsAction {
     CancelPackDownload(String),
     ImportPackDir(String),
     Diagnostics,
+    /// Probe the maximum safe GPU batch size for the selected model + device.
+    ProbeBatchSize(DetectorVariantUi, DeviceChoiceUi),
 }
 
 /// A validation failure: which nav section holds the field, which widget to
@@ -390,8 +396,18 @@ pub fn show(
                                         // (sections borrow `draft`; the
                                         // appearance section mutates this).
                                         let mut appearance = state.appearance;
+                                        let probe_running = state.batch_probe_running;
+                                        let probe_note = state.batch_probe_note.as_deref();
                                         edited = match state.active {
-                                            0 => detection_section(ui, p, draft, err.as_ref()),
+                                            0 => detection_section(
+                                                ui,
+                                                p,
+                                                draft,
+                                                err.as_ref(),
+                                                probe_running,
+                                                probe_note,
+                                                &mut action,
+                                            ),
                                             1 => tracking_section(ui, p, draft, err.as_ref()),
                                             2 => editor_section(ui, p, draft),
                                             3 => models_section(
@@ -512,6 +528,9 @@ fn detection_section(
     p: &Palette,
     d: &mut SettingsUi,
     err: Option<&ValidationError>,
+    probe_running: bool,
+    probe_note: Option<&str>,
+    action: &mut Option<SettingsAction>,
 ) -> bool {
     let mut edited = false;
     let err_field = err.map(|e| e.focus_field.unwrap_or(""));
@@ -754,18 +773,48 @@ fn detection_section(
                     ui,
                     p,
                     "Max GPU batch size",
-                    "Maximum tiles processed together in one GPU call (lower this if you hit GPU out-of-memory errors; 1 disables batching)",
+                    "Maximum tiles/frames processed together in one GPU call (lower if you hit GPU out-of-memory; 1 disables batching)",
                     |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut d.detector.max_batch_size)
-                                .range(1..=64)
-                                .speed(1.0),
-                        )
-                        .changed()
+                        ui.horizontal(|ui| {
+                            let drag_changed = ui
+                                .add(
+                                    egui::DragValue::new(&mut d.detector.max_batch_size)
+                                        .range(1..=64)
+                                        .speed(1.0),
+                                )
+                                .changed();
+                            let btn_label = if probe_running {
+                                "Probing…"
+                            } else {
+                                "Auto-detect"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !probe_running,
+                                    egui::Button::new(btn_label),
+                                )
+                                .on_hover_text(
+                                    "Test ascending batch sizes for the selected model until GPU memory limit and pick a safe setting (CoreML/CPU uses 1)",
+                                )
+                                .clicked()
+                            {
+                                *action = Some(SettingsAction::ProbeBatchSize(
+                                    d.detector.variant,
+                                    d.device,
+                                ));
+                            }
+                            drag_changed
+                        })
+                        .inner
                     },
                 );
                 if changed {
                     edited = true;
+                }
+                if let Some(note) = probe_note {
+                    ui.label("");
+                    ui.label(meta(note, p));
+                    ui.end_row();
                 }
                 let changed = form_row(
                     ui,
@@ -858,18 +907,48 @@ fn detection_section(
                     ui,
                     p,
                     "Max GPU batch size",
-                    "Maximum tiles processed together in one GPU call (lower this if you hit GPU out-of-memory errors; 1 disables batching)",
+                    "Maximum tiles/frames processed together in one GPU call (lower if you hit GPU out-of-memory; 1 disables batching)",
                     |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut d.detector.max_batch_size)
-                                .range(1..=64)
-                                .speed(1.0),
-                        )
-                        .changed()
+                        ui.horizontal(|ui| {
+                            let drag_changed = ui
+                                .add(
+                                    egui::DragValue::new(&mut d.detector.max_batch_size)
+                                        .range(1..=64)
+                                        .speed(1.0),
+                                )
+                                .changed();
+                            let btn_label = if probe_running {
+                                "Probing…"
+                            } else {
+                                "Auto-detect"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !probe_running,
+                                    egui::Button::new(btn_label),
+                                )
+                                .on_hover_text(
+                                    "Test ascending batch sizes for the selected model until GPU memory limit and pick a safe setting (CoreML/CPU uses 1)",
+                                )
+                                .clicked()
+                            {
+                                *action = Some(SettingsAction::ProbeBatchSize(
+                                    d.detector.variant,
+                                    d.device,
+                                ));
+                            }
+                            drag_changed
+                        })
+                        .inner
                     },
                 );
                 if changed {
                     edited = true;
+                }
+                if let Some(note) = probe_note {
+                    ui.label("");
+                    ui.label(meta(note, p));
+                    ui.end_row();
                 }
                 let changed = form_row(
                     ui,

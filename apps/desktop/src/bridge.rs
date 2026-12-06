@@ -419,6 +419,15 @@ impl DetectorVariantUi {
     }
 }
 
+/// Result of probing the safe GPU batch size for a detector model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchProbeUi {
+    pub recommended: u32,
+    pub max_ok: u32,
+    pub provider: String,
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DetectorSettingsUi {
     pub high_score_threshold: f32,
@@ -979,6 +988,22 @@ pub trait Bridge {
     /// saved settings stay authoritative and the caller keeps the draft
     /// open (the UI shows the error).
     fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()>;
+    /// Probe the maximum safe GPU batch size for `variant` on `device` in the
+    /// background. Returns a one-shot receiver delivering the probe result.
+    fn start_batch_size_probe(
+        &self,
+        _variant: DetectorVariantUi,
+        _device: DeviceChoiceUi,
+    ) -> std::sync::mpsc::Receiver<Result<BatchProbeUi, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(Ok(BatchProbeUi {
+            recommended: 1,
+            max_ok: 1,
+            provider: "CPUExecutionProvider".into(),
+            detail: "CPUExecutionProvider uses batch size 1".into(),
+        }));
+        rx
+    }
     /// Published analysis generations (0 = Auto-annotate has never run on
     /// this document). The UI uses it to tell "analysis hasn't run" apart
     /// from "analysis finished with no flagged spans", and to pick the

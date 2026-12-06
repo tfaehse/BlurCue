@@ -273,6 +273,61 @@ pub fn preprocess_views_batch_into(
     Ok(plan.into_iter().map(|(_, _, tf, _)| tf).collect())
 }
 
+/// Preprocess views from multiple frames into a contiguous `[B, 3, S, S]` NCHW
+/// buffer in parallel across CPU cores.
+pub fn preprocess_frame_views_batch_into(
+    items: &[(&PixelView<'_>, ViewRect)],
+    model_size: u32,
+    cache: &mut PreprocessCache,
+    out: &mut Vec<f32>,
+) -> InferenceResult<Vec<ViewTransform>> {
+    if model_size == 0 {
+        return Err(InferenceError::Detector("model_size must be > 0".into()));
+    }
+    let n = model_size as usize;
+    let per_view = 3 * n * n;
+    out.resize(items.len() * per_view, 0.0f32);
+
+    let mut plan: Vec<(&PixelView<'_>, u32, u32, ViewTransform, Arc<BilinearTable>)> =
+        Vec::with_capacity(items.len());
+    for &(view, vr) in items {
+        if view.stride < view.width * 3 {
+            return Err(InferenceError::Detector(format!(
+                "pixel view stride {} is narrower than width {} * 3",
+                view.stride, view.width
+            )));
+        }
+        let (cx, cy, cw, ch) = view_rect_to_crop(view, vr)?;
+        let table = cache.get_or_build(cw, ch, model_size);
+        let tf = ViewTransform {
+            crop: (cx, cy, cw, ch),
+            frame_w: view.width,
+            frame_h: view.height,
+        };
+        plan.push((view, cx, cy, tf, table));
+    }
+
+    if plan.len() <= 1 {
+        if let Some((view, cx, cy, _, table)) = plan.first() {
+            fill_chw_slice(view, *cx, *cy, n, table, out.as_mut_slice());
+        }
+    } else {
+        std::thread::scope(|scope| {
+            for (slot, (view, cx, cy, _, table)) in out.chunks_mut(per_view).zip(&plan) {
+                let view = *view;
+                let cx = *cx;
+                let cy = *cy;
+                let table = table.as_ref();
+                scope.spawn(move || {
+                    fill_chw_slice(view, cx, cy, n, table, slot);
+                });
+            }
+        });
+    }
+
+    Ok(plan.into_iter().map(|(_, _, _, tf, _)| tf).collect())
+}
+
 fn fill_chw_slice(
     view: &PixelView,
     cx: u32,

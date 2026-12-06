@@ -12,7 +12,7 @@ pub mod postprocess;
 pub mod preprocess;
 pub mod tiles;
 
-pub use onnx::{RfDetrOnnx, load_detector};
+pub use onnx::{BatchProbeResult, RfDetrOnnx, load_detector};
 
 use crate::{InferenceResult, PixelView};
 use blurcue_domain::{ClassId, FrameKey, NormalizedRect};
@@ -166,4 +166,27 @@ pub trait FrameDetector: Send {
         cfg: &DetectorConfig,
         out: &mut Vec<Detection>,
     ) -> InferenceResult<DetectTrace>;
+
+    /// True when this detector can efficiently batch multiple independent
+    /// frames into a single GPU inference call (requires dynamic batch axis +
+    /// GPU EP and `max_batch_size > 1`).
+    fn can_batch_frames(&self, _max_batch_size: usize) -> bool {
+        false
+    }
+
+    /// Detect on a contiguous batch of frames, returning one `(detections, trace)`
+    /// pair per input frame in order. Default loops [`Self::detect_frame`].
+    fn detect_frames_batch(
+        &mut self,
+        frames: &[(&PixelView<'_>, FrameKey)],
+        cfg: &DetectorConfig,
+    ) -> InferenceResult<Vec<(Vec<Detection>, DetectTrace)>> {
+        let mut results = Vec::with_capacity(frames.len());
+        for &(view, key) in frames {
+            let mut dets = Vec::new();
+            let trace = self.detect_frame(view, key, cfg, &mut dets)?;
+            results.push((dets, trace));
+        }
+        Ok(results)
+    }
 }

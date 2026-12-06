@@ -2110,6 +2110,32 @@ impl Bridge for RealBridge {
         self.settings.clone()
     }
 
+    fn start_batch_size_probe(
+        &self,
+        variant: crate::bridge::DetectorVariantUi,
+        device: crate::bridge::DeviceChoiceUi,
+    ) -> std::sync::mpsc::Receiver<Result<crate::bridge::BatchProbeUi, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let eng_variant = detector_variant_to_engine(variant);
+        let eng_device = match device {
+            crate::bridge::DeviceChoiceUi::Auto => blurcue_engine::DeviceChoice::Auto,
+            crate::bridge::DeviceChoiceUi::Cpu => blurcue_engine::DeviceChoice::Cpu,
+        };
+        std::thread::spawn(move || {
+            let res =
+                blurcue_engine::diagnostics::probe_detector_batch_size(eng_variant, eng_device)
+                    .map(|r| crate::bridge::BatchProbeUi {
+                        recommended: r.recommended,
+                        max_ok: r.max_ok,
+                        provider: r.provider,
+                        detail: r.detail,
+                    })
+                    .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
     fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()> {
         // Persist atomically BEFORE the in-memory swap. A failed write keeps
         // the previous saved AND live settings (the caller keeps the draft

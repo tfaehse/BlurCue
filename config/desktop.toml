@@ -26,6 +26,9 @@ box_margin = 0.0
 # Optional dynamic ROI-zoom refinement: schedule bounded centered crops around
 # low-confidence detections and small active tracks (off by default).
 roi_zoom_refine = false
+# Maximum number of views per batched GPU inference call (chunks larger tile
+# grids to bound peak VRAM usage; 1 disables multi-view batching).
+max_batch_size = 8
 # Velocity-aware asymmetric margin scale along track motion vector
 # (0.0 disables; raw tracking geometry is never modified).
 velocity_margin_scale = 0.0

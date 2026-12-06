@@ -80,6 +80,10 @@ pub struct DetectorConfig {
     /// Optional normalized rects (e.g. predicted positions of small active
     /// tracks from ByteTrack) that should be considered for ROI zoom crops.
     pub roi_hints: Vec<NormalizedRect>,
+    /// Maximum number of views per batched GPU inference call (`>= 1`).
+    /// Larger view counts are split into chunks of at most this size to bound
+    /// peak VRAM usage.
+    pub max_batch_size: usize,
 }
 
 impl DetectorConfig {
@@ -105,6 +109,7 @@ impl Default for DetectorConfig {
             view_schedule: ViewSchedule::default(),
             roi_zoom_refine: false,
             roi_hints: Vec::new(),
+            max_batch_size: 8,
         }
     }
 }

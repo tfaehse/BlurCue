@@ -46,8 +46,9 @@ pub struct RfDetrOnnx {
 
 impl RfDetrOnnx {
     /// True when this session can batch multiple views in a single GPU call.
-    fn should_batch_views(&self, view_count: usize) -> bool {
+    fn should_batch_views(&self, view_count: usize, max_batch_size: usize) -> bool {
         view_count > 1
+            && max_batch_size > 1
             && self.supports_dynamic_batch
             && (self.device_report.actual_provider == "CUDAExecutionProvider"
                 || self.device_report.actual_provider == "TensorrtExecutionProvider")
@@ -85,12 +86,14 @@ impl RfDetrOnnx {
             let array =
                 TensorRef::from_array_view(([batch, 3, s, s], self.scratch_input_f16.as_slice()))?;
             self.session
-                .run(ort::inputs![self.input_name.as_str() => array])?
+                .run(ort::inputs![self.input_name.as_str() => array])
+                .map_err(|e| map_session_run_error(e, batch))?
         } else {
             let array =
                 TensorRef::from_array_view(([batch, 3, s, s], self.scratch_input.as_slice()))?;
             self.session
-                .run(ort::inputs![self.input_name.as_str() => array])?
+                .run(ort::inputs![self.input_name.as_str() => array])
+                .map_err(|e| map_session_run_error(e, batch))?
         };
 
         let q = self.num_queries;
@@ -206,16 +209,19 @@ impl FrameDetector for RfDetrOnnx {
 
         let mut candidates: Vec<DecodedCandidate> = Vec::new();
         let mut total_views = views.len();
+        let max_batch = cfg.max_batch_size.max(1);
 
-        if self.should_batch_views(views.len()) {
-            let transforms = preprocess_views_batch_into(
-                view,
-                &views,
-                self.input_size,
-                &mut self.preprocess_cache,
-                &mut self.scratch_input,
-            )?;
-            self.run_and_decode_batch(&transforms, cfg, &mut candidates)?;
+        if self.should_batch_views(views.len(), max_batch) {
+            for chunk in views.chunks(max_batch) {
+                let transforms = preprocess_views_batch_into(
+                    view,
+                    chunk,
+                    self.input_size,
+                    &mut self.preprocess_cache,
+                    &mut self.scratch_input,
+                )?;
+                self.run_and_decode_batch(&transforms, cfg, &mut candidates)?;
+            }
         } else {
             for view_rect in &views {
                 let transform = preprocess_view_cached_into(
@@ -249,15 +255,17 @@ impl FrameDetector for RfDetrOnnx {
             );
             if !roi_views.is_empty() {
                 total_views += roi_views.len();
-                if self.should_batch_views(roi_views.len()) {
-                    let transforms = preprocess_views_batch_into(
-                        view,
-                        &roi_views,
-                        self.input_size,
-                        &mut self.preprocess_cache,
-                        &mut self.scratch_input,
-                    )?;
-                    self.run_and_decode_batch(&transforms, cfg, &mut candidates)?;
+                if self.should_batch_views(roi_views.len(), max_batch) {
+                    for chunk in roi_views.chunks(max_batch) {
+                        let transforms = preprocess_views_batch_into(
+                            view,
+                            chunk,
+                            self.input_size,
+                            &mut self.preprocess_cache,
+                            &mut self.scratch_input,
+                        )?;
+                        self.run_and_decode_batch(&transforms, cfg, &mut candidates)?;
+                    }
                 } else {
                     for vr in &roi_views {
                         let transform = preprocess_view_cached_into(
@@ -491,6 +499,33 @@ fn validate_session_io(
     Ok((supports_dynamic_batch, is_fp16))
 }
 
+fn is_oom_error_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("out of memory")
+        || lower.contains("cudaerrormemoryallocation")
+        || lower.contains("bfcarena")
+        || lower.contains("failed to allocate")
+        || lower.contains("not enough memory")
+        || lower.contains("oom")
+}
+
+fn format_batch_oom_message(msg: &str, batch: usize) -> String {
+    let suggested = (batch / 2).max(1);
+    format!(
+        "GPU ran out of memory while running a batch of {batch} views — \
+         lower \"Max GPU batch size\" in Detection → Advanced (e.g. to {suggested}): {msg}"
+    )
+}
+
+fn map_session_run_error(err: ort::Error, batch: usize) -> InferenceError {
+    let msg = err.to_string();
+    if batch > 1 && is_oom_error_message(&msg) {
+        InferenceError::Detector(format_batch_oom_message(&msg, batch))
+    } else {
+        InferenceError::from(err)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,5 +673,19 @@ mod tests {
         assert_eq!(labels.len(), 300 * 6);
         assert!(dets.iter().all(|v| v.is_finite()));
         assert!(labels.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn oom_error_detection_and_guidance_message() {
+        assert!(is_oom_error_message(
+            "BFCArena::AllocateRawInternal Failed to allocate memory for requested buffer"
+        ));
+        assert!(is_oom_error_message("CUDA out of memory"));
+        assert!(!is_oom_error_message("invalid input shape"));
+
+        let msg = format_batch_oom_message("CUDA out of memory", 8);
+        assert!(msg.contains("batch of 8 views"));
+        assert!(msg.contains("Max GPU batch size"));
+        assert!(msg.contains("to 4"));
     }
 }

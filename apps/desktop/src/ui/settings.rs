@@ -753,6 +753,23 @@ fn detection_section(
                 let changed = form_row(
                     ui,
                     p,
+                    "Max GPU batch size",
+                    "Maximum tiles processed together in one GPU call (lower this if you hit GPU out-of-memory errors; 1 disables batching)",
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut d.detector.max_batch_size)
+                                .range(1..=64)
+                                .speed(1.0),
+                        )
+                        .changed()
+                    },
+                );
+                if changed {
+                    edited = true;
+                }
+                let changed = form_row(
+                    ui,
+                    p,
                     "ROI zoom refinement",
                     "Run extra zoomed-in crops around small or low-confidence objects (improves distant recall at the cost of extra detector calls)",
                     |ui| {
@@ -830,6 +847,23 @@ fn detection_section(
                             egui::DragValue::new(&mut d.detector.box_margin)
                                 .range(0.0..=0.5)
                                 .speed(0.01)
+                        )
+                        .changed()
+                    },
+                );
+                if changed {
+                    edited = true;
+                }
+                let changed = form_row(
+                    ui,
+                    p,
+                    "Max GPU batch size",
+                    "Maximum tiles processed together in one GPU call (lower this if you hit GPU out-of-memory errors; 1 disables batching)",
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut d.detector.max_batch_size)
+                                .range(1..=64)
+                                .speed(1.0),
                         )
                         .changed()
                     },
@@ -1824,6 +1858,7 @@ mod tests {
         assert!((s.detector.low_score_threshold - 0.3).abs() < 1e-6);
         assert_eq!(s.detector.selected_classes, vec!["face", "plate"]);
         assert!(!s.detector.roi_zoom_refine);
+        assert_eq!(s.detector.max_batch_size, 8);
         assert_eq!(s.tracking.high_gate_distance, 0.8);
         assert_eq!(s.tracking.low_gate_distance, 0.5);
         assert_eq!(s.tracking.max_age_frames, 30);

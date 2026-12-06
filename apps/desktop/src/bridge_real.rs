@@ -719,6 +719,7 @@ fn settings_to_engine(s: &SettingsUi) -> Settings {
             box_margin: s.detector.box_margin,
             variant: detector_variant_to_engine(s.detector.variant),
             roi_zoom_refine: s.detector.roi_zoom_refine,
+            max_batch_size: s.detector.max_batch_size.max(1),
             ..Settings::default().detector
         },
         tracking: blurcue_engine::settings::TrackingSettings {
@@ -2304,6 +2305,8 @@ mod tests {
         );
         assert_eq!(engine.detector.roi_zoom_refine, ui.detector.roi_zoom_refine);
         assert!(!engine.detector.roi_zoom_refine);
+        assert_eq!(engine.detector.max_batch_size, ui.detector.max_batch_size);
+        assert_eq!(engine.detector.max_batch_size, 8);
         assert_eq!(
             engine.detector.selected_classes,
             ui.detector.selected_classes

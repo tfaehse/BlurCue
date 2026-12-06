@@ -5407,7 +5407,7 @@ impl<B: Bridge> BlurCueApp<B> {
         let action = crate::ui::export::show(ctx, &mut dialog, &p, &cx);
         self.export_dialog = dialog;
         match action {
-            Some(ExportDialogAction::Start(request)) => self.start_export(request),
+            Some(ExportDialogAction::Start(request)) => self.start_export(*request),
             Some(ExportDialogAction::CancelJob(id)) => {
                 self.bridge.cancel_job(id);
                 self.toast("Cancelling…", ToastKind::Warn);

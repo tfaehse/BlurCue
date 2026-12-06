@@ -389,6 +389,9 @@ pub struct EditorDefaultsUi {
 fn default_tile_size_px() -> u32 {
     SettingsUi::default().detector.tile_size_px
 }
+fn default_max_batch_size() -> u32 {
+    SettingsUi::default().detector.max_batch_size
+}
 fn default_tile_overlap() -> f32 {
     SettingsUi::default().detector.tile_overlap
 }
@@ -444,6 +447,9 @@ pub struct DetectorSettingsUi {
     /// and small active tracks (off by default).
     #[serde(default)]
     pub roi_zoom_refine: bool,
+    /// Maximum number of views per batched GPU inference call (`>= 1`).
+    #[serde(default = "default_max_batch_size")]
+    pub max_batch_size: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -529,6 +535,7 @@ impl Default for SettingsUi {
                 merge_iou: 0.5,
                 box_margin: 0.0,
                 roi_zoom_refine: false,
+                max_batch_size: 8,
             },
             tracking: TrackingSettingsUi {
                 // ByteTrack association-cost gates (1 - IoU), per upstream.

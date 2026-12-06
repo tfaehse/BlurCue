@@ -133,6 +133,7 @@ impl FrameAnalyzer for DirectAnalyzer {
             view_schedule: self.settings.detector.view_schedule.into(),
             roi_zoom_refine: self.settings.detector.roi_zoom_refine,
             roi_hints,
+            max_batch_size: self.settings.detector.max_batch_size.max(1) as usize,
         };
         let trace = self
             .detector

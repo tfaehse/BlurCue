@@ -44,6 +44,8 @@ pub struct DetectorSettings {
     /// Dynamic ROI-zoom refinement around low-confidence detections and small
     /// active tracks.
     pub roi_zoom_refine: bool,
+    /// Maximum number of views per batched GPU inference call (`>= 1`).
+    pub max_batch_size: u32,
     /// Asymmetric velocity-aware margin scale along track velocity `(vx, vy)`
     /// applied at render time only (`0.0` disables).
     pub velocity_margin_scale: f32,
@@ -286,6 +288,7 @@ impl Default for Settings {
                 box_margin: 0.0,
                 variant: DetectorVariantChoice::Auto,
                 roi_zoom_refine: false,
+                max_batch_size: 8,
                 velocity_margin_scale: 0.0,
                 classes: DetectorSettings::default_class_overrides(),
             },
@@ -352,6 +355,7 @@ struct DetectorFile {
     /// "auto" | "large" | "medium" | "nano" — which RF-DETR variant to use.
     variant: String,
     roi_zoom_refine: bool,
+    max_batch_size: u32,
     velocity_margin_scale: f32,
     classes: BTreeMap<String, ClassDetectorSettings>,
 }
@@ -379,6 +383,7 @@ impl Default for DetectorFile {
             box_margin: d.box_margin,
             variant: d.variant.as_str().into(),
             roi_zoom_refine: d.roi_zoom_refine,
+            max_batch_size: d.max_batch_size,
             velocity_margin_scale: d.velocity_margin_scale,
             classes: d.classes,
         }
@@ -519,6 +524,7 @@ impl Settings {
             s.detector.merge_iou = d.merge_iou;
             s.detector.box_margin = d.box_margin;
             s.detector.roi_zoom_refine = d.roi_zoom_refine;
+            s.detector.max_batch_size = d.max_batch_size.max(1);
             s.detector.velocity_margin_scale = d.velocity_margin_scale;
             s.detector.classes = d.classes;
             s.detector.variant = DetectorVariantChoice::parse(&d.variant).ok_or_else(|| {
@@ -611,6 +617,7 @@ mod tests {
         assert!((s.detector.high_score_threshold - 0.5).abs() < 1e-6);
         assert!((s.detector.low_score_threshold - 0.3).abs() < 1e-6);
         assert!(!s.detector.roi_zoom_refine);
+        assert_eq!(s.detector.max_batch_size, 8);
         assert_eq!(s.render.effect, EffectChoice::Blur);
         assert!(!s.export.also_save_project);
         assert!(s.recovery.enabled);

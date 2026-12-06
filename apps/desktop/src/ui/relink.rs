@@ -170,7 +170,8 @@ pub fn show_relink_dialog(ctx: &egui::Context, state: &mut RelinkDialog) -> Opti
                 .clicked()
             {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Video files", &["mp4", "mkv", "mov", "avi", "m4v", "webm"])
+                    .add_filter("Video files", super::VIDEO_EXTENSIONS)
+                    .add_filter("All files", &["*"])
                     .pick_file()
                 {
                     action = Some(RelinkAction::ProbeCandidate(path));

@@ -57,15 +57,30 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.revision || github.sha }}
+      - name: Prepare LGPL FFmpeg prefix
+        run: |
+          sudo mkdir -p /opt/ffmpeg-lgpl
+          sudo chown -R "$(id -u):$(id -g)" /opt/ffmpeg-lgpl
+      - name: Cache LGPL FFmpeg (macos-15)
+        id: cache-ffmpeg-macos
+        uses: actions/cache@v4
+        with:
+          path: /opt/ffmpeg-lgpl
+          key: ffmpeg-lgpl-7.1.1-openh264-macos-15-${{ hashFiles('packaging/macos/build_ffmpeg_lgpl.sh') }}
       - name: Install build tools + LGPL FFmpeg (libopenh264, zero GPL)
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.4"
         run: |
           brew install openh264 pkg-config nasm create-dmg
-          bash packaging/macos/build_ffmpeg_lgpl.sh
+          if [ "${{ steps.cache-ffmpeg-macos.outputs.cache-hit }}" != "true" ]; then
+            bash packaging/macos/build_ffmpeg_lgpl.sh
+          fi
           echo "PKG_CONFIG_PATH=/opt/ffmpeg-lgpl/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "DYLD_LIBRARY_PATH=/opt/ffmpeg-lgpl/lib" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: candidate-macos
       - name: Assemble pinned detector
         run: ./tools/ci/assemble_detector.sh
       # CoreML EP ships compiled into pyke's aarch64-apple-darwin prebuilt
@@ -123,11 +138,33 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.revision || github.sha }}
+      - name: Resolve Windows cache paths
+        id: win-paths
+        run: |
+          echo "vcpkg_installed=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" >> $env:GITHUB_OUTPUT
+          echo "ort_cache=$env:LOCALAPPDATA\ort.pyke.io" >> $env:GITHUB_OUTPUT
+      - name: Cache FFmpeg (vcpkg, x64-windows)
+        id: cache-vcpkg-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.win-paths.outputs.vcpkg_installed }}
+          key: vcpkg-ffmpeg-openh264-x64-windows-2025-v1
       - name: Install FFmpeg via vcpkg
+        if: steps.cache-vcpkg-ffmpeg.outputs.cache-hit != 'true'
         run: |
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install ffmpeg[core,avcodec,avformat,swresample,swscale,openh264] --triplet x64-windows
+      - name: Configure FFmpeg environment
+        run: |
           echo "BLURCUE_FFMPEG_LIB_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\lib" >> $env:GITHUB_ENV
       - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: candidate-windows
+      - name: Cache ONNX Runtime prebuilt binaries (ort.pyke.io)
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.win-paths.outputs.ort_cache }}
+          key: ort-pyke-windows-x64-${{ hashFiles('Cargo.lock') }}
       - name: Assemble pinned detector
         run: bash ./tools/ci/assemble_detector.sh
       # CUDA execution provider (Windows/Linux NVIDIA). The pyke prebuilt
@@ -266,30 +303,50 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.revision || github.sha }}
+      - name: Prepare LGPL FFmpeg prefix
+        run: |
+          sudo mkdir -p /opt/ffmpeg-lgpl
+          sudo chown -R "$(id -u):$(id -g)" /opt/ffmpeg-lgpl
+      - name: Cache LGPL FFmpeg (ubuntu-24.04)
+        id: cache-ffmpeg-linux
+        uses: actions/cache@v4
+        with:
+          path: /opt/ffmpeg-lgpl
+          key: ffmpeg-lgpl-7.1.1-openh264-ubuntu-24.04-v1
       - name: Install build tools + LGPL FFmpeg (libopenh264, zero GPL)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config nasm yasm build-essential curl xz-utils \
             libopenh264-dev libfuse2 file desktop-file-utils patchelf
-          curl -fsSL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz -o /tmp/ffmpeg.tar.xz
-          tar -C /tmp -xf /tmp/ffmpeg.tar.xz
-          cd /tmp/ffmpeg-7.1.1
-          ./configure \
-            --prefix=/opt/ffmpeg-lgpl \
-            --enable-shared --disable-static \
-            --disable-gpl --disable-nonfree \
-            --disable-programs --disable-doc \
-            --disable-avdevice --disable-avfilter \
-            --enable-libopenh264 \
-            --disable-debug
-          make -j"$(nproc)"
-          sudo make install
-          sudo mkdir -p /opt/ffmpeg-lgpl/share/ffmpeg
-          sudo cp /tmp/ffmpeg-7.1.1/COPYING.LGPLv2.1 /opt/ffmpeg-lgpl/share/ffmpeg/
+          if [ "${{ steps.cache-ffmpeg-linux.outputs.cache-hit }}" != "true" ]; then
+            curl -fsSL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz -o /tmp/ffmpeg.tar.xz
+            tar -C /tmp -xf /tmp/ffmpeg.tar.xz
+            cd /tmp/ffmpeg-7.1.1
+            ./configure \
+              --prefix=/opt/ffmpeg-lgpl \
+              --enable-shared --disable-static \
+              --disable-gpl --disable-nonfree \
+              --disable-programs --disable-doc \
+              --disable-avdevice --disable-avfilter \
+              --enable-libopenh264 \
+              --disable-debug
+            make -j"$(nproc)"
+            make install
+            mkdir -p /opt/ffmpeg-lgpl/share/ffmpeg
+            cp /tmp/ffmpeg-7.1.1/COPYING.LGPLv2.1 /opt/ffmpeg-lgpl/share/ffmpeg/
+          fi
           echo "PKG_CONFIG_PATH=/opt/ffmpeg-lgpl/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=/opt/ffmpeg-lgpl/lib" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: candidate-linux
+      - name: Cache ONNX Runtime prebuilt binaries (ort.pyke.io)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-pyke-linux-x86_64-${{ hashFiles('Cargo.lock') }}
       - name: Assemble pinned detector
         run: ./tools/ci/assemble_detector.sh
       # CUDA execution provider (NVIDIA). The pyke prebuilt onnxruntime for

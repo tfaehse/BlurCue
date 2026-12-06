@@ -1653,7 +1653,8 @@ impl<B: Bridge> BlurCueApp<B> {
 
     fn open_project_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("BlurCue project", &["blurcue"])
+            .add_filter("BlurCue project", crate::ui::PROJECT_EXTENSIONS)
+            .add_filter("All files", &["*"])
             .pick_file()
         {
             self.open_project_at(&path);
@@ -2210,8 +2211,9 @@ impl<B: Bridge> BlurCueApp<B> {
         let Some(picked) = rfd::FileDialog::new()
             .add_filter(
                 "Videos and BlurCue projects",
-                &["mp4", "mov", "mkv", "avi", "m4v", "ts", "blurcue"],
+                crate::ui::OPEN_MEDIA_AND_PROJECT_EXTENSIONS,
             )
+            .add_filter("All files", &["*"])
             .pick_file()
         else {
             return;

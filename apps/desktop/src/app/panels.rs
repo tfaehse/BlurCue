@@ -520,9 +520,9 @@ impl BlurCueApp {
                 let caps = self.bridge.capabilities();
                 let effect = self.model_settings.render.effect;
                 let redaction_label = match effect {
-                    crate::bridge::EffectUi::Blur => "Blur",
-                    crate::bridge::EffectUi::Pixelate => "Pixelate",
-                    crate::bridge::EffectUi::Blackout => "Blackout",
+                    blurcue_engine::runtime::EffectUi::Blur => "Blur",
+                    blurcue_engine::runtime::EffectUi::Pixelate => "Pixelate",
+                    blurcue_engine::runtime::EffectUi::Blackout => "Blackout",
                 };
                 // The post-analysis FIRST SCREEN: the dock shows the result
                 // panel (cloned outcome — the panel borrows only classes).
@@ -681,9 +681,7 @@ impl BlurCueApp {
                     }
                 }
                 let mask_overlay = self.mask_preview.as_ref().and_then(|preview| {
-                    let displayed = self
-                        .displayed_frame
-                        .unwrap_or(bridge::frame_key_at(self.playhead));
+                    let displayed = self.displayed_frame.unwrap_or(frame_key_at(self.playhead));
                     if displayed != preview.frame {
                         return None;
                     }
@@ -814,7 +812,7 @@ impl BlurCueApp {
                     ) {
                         self.thumb_tag += 1;
                         self.bridge.request_image(
-                            bridge::frame_key_at(slot),
+                            frame_key_at(slot),
                             ImageKind::Thumbnail { slot },
                             self.thumb_tag,
                         );

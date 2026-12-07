@@ -10,7 +10,7 @@ use super::empty_preview;
 use super::kit::{self, ButtonStyle};
 use super::models::{DETECTOR_OPTIONS, friendly_provider};
 use super::tokens::{self, Palette};
-use crate::bridge::{CapabilitiesUi, DetectorVariantUi, PackDeliveryStatusUi};
+use blurcue_engine::runtime::{CapabilitiesUi, DetectorVariantUi, PackDeliveryStatusUi};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum EmptyAction {
@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn detector_options_share_one_wording() {
-        use crate::bridge::DetectorVariantUi;
+        use blurcue_engine::runtime::DetectorVariantUi;
         assert_eq!(
             detector_option_label(DetectorVariantUi::Auto),
             DETECTOR_OPTIONS[0].1

@@ -30,7 +30,7 @@
 use super::kit::{self, ButtonStyle, Icon};
 use super::models::DETECTOR_OPTIONS;
 use super::tokens::{self, Palette};
-use crate::bridge::{
+use blurcue_engine::runtime::{
     CapabilitiesUi, DeliveryPhaseUi, DetectorVariantUi, DeviceChoiceUi, EffectUi,
     PackDeliveryStatusUi, ScheduleModeUi, SettingsUi, TrackerVariantUi,
 };
@@ -534,8 +534,8 @@ use sections::{
 /// editable control; the section view above shows provider facts).
 fn device_combo(ui: &mut egui::Ui, d: &mut SettingsUi) -> bool {
     let current = match d.device {
-        crate::bridge::DeviceChoiceUi::Auto => "Automatic",
-        crate::bridge::DeviceChoiceUi::Cpu => "CPU",
+        blurcue_engine::runtime::DeviceChoiceUi::Auto => "Automatic",
+        blurcue_engine::runtime::DeviceChoiceUi::Cpu => "CPU",
     };
     egui::ComboBox::from_id_salt("f-device")
         .selected_text(current)
@@ -543,8 +543,8 @@ fn device_combo(ui: &mut egui::Ui, d: &mut SettingsUi) -> bool {
         .show_ui(ui, |ui| {
             let mut changed = false;
             for (v, label) in [
-                (crate::bridge::DeviceChoiceUi::Auto, "Automatic"),
-                (crate::bridge::DeviceChoiceUi::Cpu, "CPU"),
+                (blurcue_engine::runtime::DeviceChoiceUi::Auto, "Automatic"),
+                (blurcue_engine::runtime::DeviceChoiceUi::Cpu, "CPU"),
             ] {
                 if ui.selectable_label(d.device == v, label).clicked() {
                     d.device = v;

@@ -592,8 +592,6 @@ pub enum BridgeError {
     Job(String),
     #[error("cancelled")]
     Cancelled,
-    #[error("not implemented yet: {0}")]
-    NotImplemented(String),
     #[error("i/o error: {0}")]
     Io(String),
 }

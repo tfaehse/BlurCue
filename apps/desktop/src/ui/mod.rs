@@ -1,6 +1,6 @@
 //! UI widgets for BlurCue Desktop. Every widget takes its data in and emits
 //! intent actions out; state transitions happen in [`crate::app`] through the
-//! [`crate::bridge::Bridge`].
+//! [`blurcue_engine::runtime::Bridge`].
 
 pub mod canvas;
 pub mod dock;

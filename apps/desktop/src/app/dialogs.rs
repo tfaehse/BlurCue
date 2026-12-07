@@ -80,12 +80,12 @@ impl BlurCueApp {
                     return;
                 };
                 let request = if forward {
-                    crate::bridge::WalkRequestUi::Forward {
+                    blurcue_engine::runtime::WalkRequestUi::Forward {
                         max_frames,
                         until_loss: false,
                     }
                 } else {
-                    crate::bridge::WalkRequestUi::Backward {
+                    blurcue_engine::runtime::WalkRequestUi::Backward {
                         max_frames,
                         until_loss: false,
                     }

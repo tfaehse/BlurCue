@@ -33,9 +33,6 @@
 pub mod types;
 pub use types::*;
 
-/// Alias for the desktop/adapter engine runtime handle.
-pub type EngineRuntime = RealBridge;
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -273,7 +270,7 @@ struct AnalysisJobState {
     staged: Option<PathBuf>,
 }
 
-pub struct RealBridge {
+pub struct EngineRuntime {
     session: Option<EditorSession>,
     info: Option<ProjectInfo>,
     /// Warm model workers (tracking + mask sessions opened once, reused
@@ -426,7 +423,7 @@ fn persist_settings(settings: &SettingsUi) -> std::io::Result<()> {
     std::fs::rename(&tmp, &path)
 }
 
-impl RealBridge {
+impl EngineRuntime {
     pub fn new() -> Self {
         let (img_tx, img_rx) = mpsc::channel();
         // Warm the capability cache off-thread: the first report verifies the
@@ -485,7 +482,7 @@ impl RealBridge {
         let Some(path) = self.info.as_ref().map(|i| i.path.clone()) else {
             return;
         };
-        let settings = engine_settings(&self.settings);
+        let settings = settings_to_engine(&self.settings);
         match crate::preview::PreviewSession::open(&path, settings.clone()) {
             Ok(preview) => {
                 self.img_worker = Some(ImageWorker::start(
@@ -687,7 +684,7 @@ enum StoredIndexResult {
     Check(Result<crate::media_index::IndexCheck, String>),
 }
 
-impl Default for RealBridge {
+impl Default for EngineRuntime {
     fn default() -> Self {
         Self::new()
     }
@@ -701,14 +698,6 @@ impl From<EngineError> for BridgeError {
     fn from(err: EngineError) -> Self {
         map_engine_err(err)
     }
-}
-
-fn engine_settings(ui: &SettingsUi) -> Settings {
-    settings_to_engine(ui)
-}
-
-fn preview_settings(ui: &SettingsUi) -> Settings {
-    settings_to_engine(ui)
 }
 
 /// One mask-probe request for the open document's source (the embedding key
@@ -751,7 +740,7 @@ fn map_engine_err(err: EngineError) -> BridgeError {
 /// no project). Live queries beat the stale `ProjectInfo` snapshot: the
 /// presentation index persists shortly after a video is opened, and job
 /// totals frozen from the pre-index snapshot render as "123 / ?" forever.
-fn live_frame_count(bridge: &RealBridge, source_path: &std::path::Path) -> u64 {
+fn live_frame_count(bridge: &EngineRuntime, source_path: &std::path::Path) -> u64 {
     let matches = bridge
         .info
         .as_ref()
@@ -824,7 +813,7 @@ fn settings_to_engine(s: &SettingsUi) -> Settings {
 // analysis job's Terminal event is drained)
 // ---------------------------------------------------------------------------
 
-impl RealBridge {
+impl EngineRuntime {
     /// Publish (or discard) the staged generation of an analysis job. The
     /// publish re-checks the base revision on the open document: an
     /// intervening edit makes the result stale — the staged copy is
@@ -887,7 +876,7 @@ fn source_info_from_session(session: &EditorSession) -> BridgeResult<SourceInfo>
     })
 }
 
-impl RealBridge {
+impl EngineRuntime {
     pub fn open_project(&mut self, path: &Path) -> BridgeResult<ProjectInfo> {
         let session = EditorSession::open(path).map_err(map_engine_err)?;
         let head = session.head_revision().map_err(map_engine_err)?;
@@ -1154,7 +1143,7 @@ impl RealBridge {
             tag,
             kind,
             key,
-            settings: preview_settings(&self.settings),
+            settings: settings_to_engine(&self.settings),
             head,
             document_id,
         };
@@ -1322,7 +1311,7 @@ impl RealBridge {
         let opts = staged_pipeline::StagedAnalysisOptions {
             project_path: info.path.clone(),
             base_revision: base,
-            settings: engine_settings(&self.settings),
+            settings: settings_to_engine(&self.settings),
             // The requested device from Settings (Automatic settles for the
             // measured-best provider; CPU forces CPU box mode).
             detector_device: match self.settings.device {
@@ -1504,7 +1493,7 @@ impl RealBridge {
         // Explicit user walks keep the span bounds only.
         let retrack_frames = walk::span_retrack_frames(&snapshot, seed_frame);
         let policy = crate::tracking::RecoveryPolicy::from_settings(
-            &engine_settings(&self.settings).recovery,
+            &settings_to_engine(&self.settings).recovery,
         );
         let presentation_times = self
             .session()?
@@ -2052,7 +2041,7 @@ impl RealBridge {
     }
 }
 
-impl RealBridge {
+impl EngineRuntime {
     /// The model delivery service (created lazily on first use; one per
     /// process, backed by the embedded signed catalog).
     fn delivery(&mut self) -> std::sync::Arc<crate::download::DeliveryService> {
@@ -2314,7 +2303,7 @@ mod tests {
             std::env::temp_dir().join(format!("blurcue-settings-blocker-{}", std::process::id()));
         std::fs::write(&blocker, b"this is a file, not a dir").unwrap();
         let _user_dir = UserDirGuard::new(blocker.clone());
-        let mut bridge = RealBridge::new();
+        let mut bridge = EngineRuntime::new();
         let before = bridge.settings();
         let mut edited = before.clone();
         edited.export.video_crf = 44;
@@ -2334,7 +2323,7 @@ mod tests {
             std::env::temp_dir().join(format!("blurcue-settings-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _user_dir = UserDirGuard::new(dir.clone());
-        let mut bridge = RealBridge::new();
+        let mut bridge = EngineRuntime::new();
         let mut saved = bridge.settings();
         saved.render.effect = self::types::EffectUi::Blackout;
         saved.export.video_crf = 28;
@@ -2346,7 +2335,7 @@ mod tests {
             .expect("persist must succeed in the hermetic dir");
         assert_eq!(bridge.settings(), saved, "in-memory mirror updated");
         // A NEW bridge (= an app restart) loads the persisted file.
-        let restarted = RealBridge::new();
+        let restarted = EngineRuntime::new();
         assert_eq!(
             restarted.settings(),
             saved,
@@ -2393,7 +2382,7 @@ mod in_app_flow {
         let project = work.join("my-video.blurcue");
 
         // --- File > Open Video... (create_project_for_video) ----------------
-        let mut bridge = RealBridge::new();
+        let mut bridge = EngineRuntime::new();
         let info = bridge
             .create_project_for_video(&fixture(), &project)
             .expect("open video creates a project");
@@ -2500,7 +2489,7 @@ mod in_app_flow {
 
         // --- Reopen: the persisted index survives; no rescan needed ---------
         drop(bridge);
-        let mut reopened = RealBridge::new();
+        let mut reopened = EngineRuntime::new();
         let info2 = reopened.open_project(&project).expect("reopen");
         assert_eq!(info2.document_id, document_id);
         // The index is already present: reopen never REBUILDS (no fresh
@@ -2526,7 +2515,7 @@ mod in_app_flow {
 
     /// Drain image replies until the one answering `tag` arrives (the worker
     /// runs concurrently; the UI-side loop does exactly this every frame).
-    fn wait_for_reply(bridge: &mut RealBridge, tag: u64) -> ImageReply {
+    fn wait_for_reply(bridge: &mut EngineRuntime, tag: u64) -> ImageReply {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(reply) = bridge.poll_image() {
@@ -2550,7 +2539,7 @@ mod in_app_flow {
     fn seek_beyond_the_growing_index_resolves_while_indexing() {
         let work = workdir("seek-index");
         let project = work.join("seek-video.blurcue");
-        let mut bridge = RealBridge::new();
+        let mut bridge = EngineRuntime::new();
         let _info = bridge
             .create_project_for_video(&fixture(), &project)
             .expect("open video");
@@ -2596,7 +2585,7 @@ mod in_app_flow {
     fn image_replies_coalesce_to_the_latest_request() {
         let work = workdir("coalesce");
         let project = work.join("coalesce-video.blurcue");
-        let mut bridge = RealBridge::new();
+        let mut bridge = EngineRuntime::new();
         let _info = bridge
             .create_project_for_video(&fixture(), &project)
             .expect("open video");

@@ -37,11 +37,11 @@ pub struct PreviewPixels {
 /// window; `frame()` seeks and composites on demand.
 pub struct PreviewSession {
     reader: SourceReader,
-    /// The live document, opened on demand ONLY to re-pin the snapshot when
-    /// the head revision moved. Held open transiently so a staged-analysis
-    /// publish (which renames the file) never races an open read handle.
+    /// Path to the live `.blurcue` document, opened transiently in read-only
+    /// WAL mode per composited frame so edits never trigger a full-DB backup
+    /// into RAM and no persistent handle blocks staged-analysis file swaps.
     project_path: PathBuf,
-    snapshot: Snapshot,
+    synced_head: RevisionId,
     preloaded_times_len: usize,
     compositor: Compositor,
     settings: Settings,
@@ -49,18 +49,20 @@ pub struct PreviewSession {
 
 impl PreviewSession {
     /// Open a preview session for a project at its current head revision.
-    /// The session re-resolves geometry per current revision via
-    /// [`Self::sync_to_revision`]; concurrent edits surface in the very next
-    /// request instead of in NEW sessions.
+    /// The session reads geometry transiently in read-only WAL mode per
+    /// composited frame so edits, undo, and redo surface immediately without
+    /// copying the database into memory.
     pub fn open(project_path: &Path, settings: Settings) -> Result<Self, EngineError> {
-        let snapshot = Self::pin_snapshot(project_path)?;
-        let source = snapshot.source().map_err(EngineError::from)?;
+        let snap = Snapshot::open_read_only(project_path)?;
+        let synced_head = snap.head_revision()?;
+        let source = snap.source().map_err(EngineError::from)?;
         let mut reader = SourceReader::open(&source.path)?;
-        let preloaded_times_len = Self::preload_index_if_available(&snapshot, &mut reader);
+        let preloaded_times_len = Self::preload_index_if_available(&snap, &mut reader);
+        drop(snap);
         Ok(Self {
             reader,
             project_path: project_path.to_path_buf(),
-            snapshot,
+            synced_head,
             preloaded_times_len,
             compositor: Compositor::new(),
             settings,
@@ -76,28 +78,16 @@ impl PreviewSession {
         0
     }
 
-    fn pin_snapshot(project_path: &Path) -> Result<Snapshot, EngineError> {
-        let doc = blurcue_project::ProjectDocument::open(project_path)?;
-        Ok(doc.snapshot()?)
-    }
-
-    pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
-    }
-
-    /// Re-pins the snapshot when the document head moved past the revision
-    /// it was pinned at (edit, undo, redo, staged-analysis publish). `head`
-    /// is the live head revision observed by the caller — a session has no
-    /// other way to learn that edits happened. A no-op when the snapshot is
-    /// already current. After a file-replacing publish the caller recreates
-    /// the session instead (the old snapshot belongs to the replaced file).
+    /// Records the latest observed document head revision and preloads the
+    /// presentation-time index once background indexing has persisted it.
+    /// O(1): never copies the database into memory.
     pub fn sync_to_revision(&mut self, head: RevisionId) -> Result<(), EngineError> {
-        if self.snapshot.head_revision()? != head {
-            self.snapshot = Self::pin_snapshot(&self.project_path)?;
-            if self.preloaded_times_len == 0 {
-                self.preloaded_times_len =
-                    Self::preload_index_if_available(&self.snapshot, &mut self.reader);
-            }
+        if self.synced_head != head {
+            self.synced_head = head;
+        }
+        if self.preloaded_times_len == 0 {
+            let snap = Snapshot::open_read_only(&self.project_path)?;
+            self.preloaded_times_len = Self::preload_index_if_available(&snap, &mut self.reader);
         }
         Ok(())
     }
@@ -141,9 +131,12 @@ impl PreviewSession {
         key: FrameKey,
         settings: &Settings,
     ) -> Result<PreviewPixels, EngineError> {
-        let display_size = snapshot_display_size(&self.snapshot)?;
-        let effect = effect_for_display_height(&settings.render, display_size.1);
-        let resolved = shapes_for_frame(&self.snapshot, key, effect, settings.detector.box_margin)?;
+        let resolved = {
+            let snap = Snapshot::open_read_only(&self.project_path)?;
+            let display_size = snapshot_display_size(&snap)?;
+            let effect = effect_for_display_height(&settings.render, display_size.1);
+            shapes_for_frame(&snap, key, effect, settings.detector.box_margin)?
+        };
         self.reader.seek_presentation(key.index)?;
         let frame = self
             .reader

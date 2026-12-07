@@ -86,14 +86,16 @@ mod tests {
     #[test]
     fn no_galley_is_painted_with_a_placeholder_fallback() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = vec![src.join("app.rs"), src.join("main.rs")];
-        files.extend(
-            std::fs::read_dir(src.join("ui"))
-                .expect("ui directory")
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "rs")),
-        );
+        let mut files = vec![src.join("main.rs")];
+        for dir in ["app", "ui"] {
+            files.extend(
+                std::fs::read_dir(src.join(dir))
+                    .expect("source directory")
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "rs")),
+            );
+        }
         let (mut galley_calls, mut offenders) = (0usize, Vec::new());
         for path in &files {
             let text = std::fs::read_to_string(path).expect("source file");

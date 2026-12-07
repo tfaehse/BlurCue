@@ -2,7 +2,7 @@
 //!
 //! The UI talks ONLY to this surface (plus [`blurcue_domain`] types), never to
 //! the lower-level engine crates directly. Implemented by
-//! [`crate::bridge_real::RealBridge`].
+//! [`super::EngineRuntime`].
 //!
 //! Async contract (G6/G7): image requests and jobs are fire-and-forget; the
 //! UI polls every frame and NEVER blocks. Image results carry the request tag
@@ -162,7 +162,7 @@ pub struct JobReceiptUi {
 
 /// Frozen-at-start detector schedule with observed call counts (re-exported
 /// directly from the engine — no duplicate UI mirror).
-pub use blurcue_engine::jobs::DetectorScheduleReceipt as DetectorScheduleReceiptUi;
+pub use crate::jobs::DetectorScheduleReceipt as DetectorScheduleReceiptUi;
 
 /// What one tracking job should walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,7 +250,7 @@ pub enum JobEventUi {
         base_revision: u64,
         track: TrackId,
         frame: FrameKey,
-        candidate: blurcue_engine::pipeline::mask::MaskCandidate,
+        candidate: crate::pipeline::mask::MaskCandidate,
     },
     /// Bridge-internal: a staged auto-annotate finished and awaits atomic
     /// publication into the OPEN document. Consumed by the real bridge's
@@ -322,7 +322,7 @@ pub struct SettingsUi {
 }
 
 // Engine settings types re-exported directly (no 1:1 UI mirror structs).
-pub use blurcue_engine::settings::{
+pub use crate::settings::{
     DetectorVariantChoice as DetectorVariantUi, EffectChoice as EffectUi,
     ExportSettings as ExportSettingsUi, RecoverySettings as RecoverySettingsUi,
     TrackerVariantChoice as TrackerVariantUi, TrackingSettings as TrackingSettingsUi,
@@ -366,7 +366,7 @@ fn default_min_full_frame_dim() -> u32 {
 
 /// Result of probing the safe GPU batch size for a detector model (re-exported
 /// directly from the engine — no duplicate UI mirror).
-pub use blurcue_engine::diagnostics::BatchProbeReport as BatchProbeUi;
+pub use crate::diagnostics::BatchProbeReport as BatchProbeUi;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DetectorSettingsUi {
@@ -431,10 +431,10 @@ pub struct RenderSettingsUi {
 }
 
 impl Default for SettingsUi {
-    /// Derived directly from `blurcue_engine::settings::Settings::default()`
+    /// Derived directly from `crate::settings::Settings::default()`
     /// so there is one canonical source of truth for shipped defaults.
     fn default() -> Self {
-        let eng = blurcue_engine::settings::Settings::default();
+        let eng = crate::settings::Settings::default();
         let (schedule_mode, tile_size_px, tile_overlap, min_full_frame_dim) =
             match eng.detector.view_schedule {
                 ViewScheduleUi::FullFrameOnly => (ScheduleModeUi::FullFrameOnly, 1080, 0.15, 1280),
@@ -449,7 +449,7 @@ impl Default for SettingsUi {
                     min_full_frame_dim,
                 ),
             };
-        let backfill = blurcue_engine::pipeline::backfill::BackfillOptions::default();
+        let backfill = crate::pipeline::backfill::BackfillOptions::default();
         Self {
             detector: DetectorSettingsUi {
                 high_score_threshold: eng.detector.high_score_threshold,
@@ -542,7 +542,7 @@ impl CapabilitiesUi {
 // Model delivery (re-exported directly from engine download service)
 // ---------------------------------------------------------------------------
 
-pub use blurcue_engine::download::{
+pub use crate::download::{
     DeliveryPhase as DeliveryPhaseUi, PackDeliveryStatus as PackDeliveryStatusUi,
 };
 
@@ -571,7 +571,7 @@ pub enum DeliveryEventUi {
 }
 
 /// Optional model pack capability (re-exported directly from the engine).
-pub use blurcue_engine::capabilities::PackCapability as PackCapabilityUi;
+pub use crate::capabilities::PackCapability as PackCapabilityUi;
 
 /// Why a bridge call failed. `StaleEdit` is surfaced distinctly: the UI must
 /// refresh state and show the conflict (G6).
@@ -592,8 +592,6 @@ pub enum BridgeError {
     Job(String),
     #[error("cancelled")]
     Cancelled,
-    #[error("not implemented yet: {0}")]
-    NotImplemented(String),
     #[error("i/o error: {0}")]
     Io(String),
 }

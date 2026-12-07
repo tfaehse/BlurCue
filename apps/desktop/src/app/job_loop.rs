@@ -15,14 +15,14 @@ impl BlurCueApp {
         } else {
             ImageKind::Raw
         };
-        Some((bridge::frame_key_at(self.playhead), kind))
+        Some((frame_key_at(self.playhead), kind))
     }
 
     /// The frame edits bind to: the pixels actually displayed. Never the
     /// playhead — it can run ahead while a seek decodes.
     pub(super) fn edit_frame(&self) -> blurcue_domain::FrameKey {
         self.displayed_frame
-            .unwrap_or_else(|| bridge::frame_key_at(self.playhead))
+            .unwrap_or_else(|| frame_key_at(self.playhead))
     }
 
     /// Apply a canvas edit; if the frame is still decoding, hold it until
@@ -72,7 +72,7 @@ impl BlurCueApp {
         while let Some(reply) = self.bridge.poll_image() {
             // Thumbnail replies bypass the display stale-protection: they
             // are matched by slot, not by the display image tag.
-            if let crate::bridge::ImageKind::Thumbnail { slot } = reply.kind {
+            if let blurcue_engine::runtime::ImageKind::Thumbnail { slot } = reply.kind {
                 if reply.error.is_none() && !reply.pixels.is_empty() {
                     self.timeline.thumbs.provide(
                         slot,
@@ -116,12 +116,12 @@ impl BlurCueApp {
         // was drawn against are displayed (and the playhead matches); a
         // navigation away from that frame drops it as stale.
         if let Some((cmd, describe)) = self.pending_canvas_edit.take() {
-            if !self.decoding && self.displayed_frame == Some(bridge::frame_key_at(self.playhead)) {
+            if !self.decoding && self.displayed_frame == Some(frame_key_at(self.playhead)) {
                 // commit_edit owns the post-commit follow-ups (snap, span
                 // retrack) — the deferred edit follows the same path as an
                 // immediate one.
                 self.commit_edit(cmd, describe);
-            } else if self.displayed_frame != Some(bridge::frame_key_at(self.playhead)) {
+            } else if self.displayed_frame != Some(frame_key_at(self.playhead)) {
                 self.toast(
                     "The edit was discarded because you moved to another frame",
                     ToastKind::Warn,
@@ -134,7 +134,11 @@ impl BlurCueApp {
         }
     }
 
-    pub(super) fn apply_texture(&mut self, ctx: &egui::Context, reply: &crate::bridge::ImageReply) {
+    pub(super) fn apply_texture(
+        &mut self,
+        ctx: &egui::Context,
+        reply: &blurcue_engine::runtime::ImageReply,
+    ) {
         let image = egui::ColorImage::from_rgb(
             [reply.width as usize, reply.height as usize],
             &reply.pixels,
@@ -1014,7 +1018,7 @@ impl BlurCueApp {
     /// Requirements derive from the actual job configuration, not a fixed
     /// list.
     pub(super) fn missing_packs_for(
-        caps: &crate::bridge::CapabilitiesUi,
+        caps: &blurcue_engine::runtime::CapabilitiesUi,
         need_detection: bool,
         need_tracking: bool,
         need_segmentation: bool,
@@ -1025,14 +1029,14 @@ impl BlurCueApp {
             need_tracking,
             need_segmentation,
             false,
-            crate::bridge::DetectorVariantUi::Auto,
+            blurcue_engine::runtime::DetectorVariantUi::Auto,
         )
     }
 
     /// `tracking_base_declined` suppresses the one-time UETrack-B request
     /// after the user chose to keep working with the installed fallback.
     pub(super) fn missing_packs_for_session(
-        caps: &crate::bridge::CapabilitiesUi,
+        caps: &blurcue_engine::runtime::CapabilitiesUi,
         need_detection: bool,
         need_tracking: bool,
         need_segmentation: bool,
@@ -1044,23 +1048,23 @@ impl BlurCueApp {
             need_tracking,
             need_segmentation,
             tracking_base_declined,
-            crate::bridge::DetectorVariantUi::Auto,
+            blurcue_engine::runtime::DetectorVariantUi::Auto,
         )
     }
 
     pub(super) fn missing_packs_for_session_with_detector(
-        caps: &crate::bridge::CapabilitiesUi,
+        caps: &blurcue_engine::runtime::CapabilitiesUi,
         need_detection: bool,
         need_tracking: bool,
         need_segmentation: bool,
         tracking_base_declined: bool,
-        detector_variant: crate::bridge::DetectorVariantUi,
+        detector_variant: blurcue_engine::runtime::DetectorVariantUi,
     ) -> Vec<crate::ui::model_delivery::RequestedPack> {
         let mut missing = Vec::new();
         let det_pack_id = detector_variant.catalog_pack_id();
         let detector_current = caps.detector_available
             && match detector_variant {
-                crate::bridge::DetectorVariantUi::Auto => {
+                blurcue_engine::runtime::DetectorVariantUi::Auto => {
                     crate::ui::model_delivery::detector_matches_any_catalog(&caps.model_sha256)
                 }
                 _ => crate::ui::model_delivery::detector_matches_catalog_pack(
@@ -1133,19 +1137,19 @@ impl BlurCueApp {
         let mut failed: Vec<(String, String, String)> = Vec::new();
         for event in self.bridge.poll_delivery_events() {
             match event {
-                crate::bridge::DeliveryEventUi::Started { pack_id } => {
+                blurcue_engine::runtime::DeliveryEventUi::Started { pack_id } => {
                     log::info!("delivery started: {pack_id}");
                 }
-                crate::bridge::DeliveryEventUi::Verifying { .. } => {}
-                crate::bridge::DeliveryEventUi::Installed {
+                blurcue_engine::runtime::DeliveryEventUi::Verifying { .. } => {}
+                blurcue_engine::runtime::DeliveryEventUi::Installed {
                     pack_id, revision, ..
                 } => installed.push((pack_id, revision)),
-                crate::bridge::DeliveryEventUi::Failed {
+                blurcue_engine::runtime::DeliveryEventUi::Failed {
                     pack_id,
                     stage,
                     message,
                 } => failed.push((pack_id, stage, message)),
-                crate::bridge::DeliveryEventUi::Cancelled { pack_id } => {
+                blurcue_engine::runtime::DeliveryEventUi::Cancelled { pack_id } => {
                     self.toast(
                         format!(
                             "{} download cancelled",
@@ -1352,7 +1356,7 @@ impl BlurCueApp {
             crate::ui::model_delivery::PendingIntent::TrackWalk { track, seed, .. }
             | crate::ui::model_delivery::PendingIntent::TrackBoth { track, seed, .. } => self
                 .bridge
-                .observations_at(crate::bridge::frame_key_at(seed.0))
+                .observations_at(blurcue_engine::runtime::frame_key_at(seed.0))
                 .ok()
                 .is_some_and(|rows| rows.iter().any(|o| o.track == *track)),
             crate::ui::model_delivery::PendingIntent::BoxSnap { .. } => true,
@@ -1406,7 +1410,7 @@ impl BlurCueApp {
         track: TrackId,
         seed: FrameIndex,
         rect: NormalizedRect,
-        request: crate::bridge::WalkRequestUi,
+        request: blurcue_engine::runtime::WalkRequestUi,
     ) {
         match self
             .bridge

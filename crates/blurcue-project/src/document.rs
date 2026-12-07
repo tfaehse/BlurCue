@@ -203,11 +203,11 @@ impl ProjectDocument {
                 format!("project file not found: {}", path.display()),
             )));
         }
-        let conn = open_conn(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let mut conn = open_conn(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
 
         // Version check first: strictly read-only statements until the schema
-        // version is known-good.
+        // version is known-good or upgradable.
         let row = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -229,12 +229,13 @@ impl ProjectDocument {
                 path.display()
             ))
         })?;
-        if found != SCHEMA_VERSION {
-            return Err(ProjectError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
+        crate::schema::migrate_if_needed(
+            &mut conn,
+            path,
+            found,
+            SCHEMA_VERSION,
+            crate::schema::MIGRATIONS,
+        )?;
 
         configure_conn(&conn)?;
         let source = store::source_row(&conn)?.id;

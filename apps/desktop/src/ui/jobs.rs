@@ -11,7 +11,7 @@
 use super::kit::{self, ButtonStyle, Icon};
 use super::models::format_elapsed;
 use super::tokens::{self, Palette};
-use crate::bridge::JobKindUi;
+use blurcue_engine::runtime::JobKindUi;
 
 /// The 5-second observability deadline: an unfinished job older than this
 /// MUST show a full progress row with stage, elapsed time and Cancel.

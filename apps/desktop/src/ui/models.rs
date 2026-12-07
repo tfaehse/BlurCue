@@ -8,7 +8,7 @@ use blurcue_domain::{
     MediaTime, Observation, ObservationOrigin, TrackId, TrackOrigin, TrackStatus,
 };
 
-use crate::bridge::ImageReply;
+use blurcue_engine::runtime::ImageReply;
 
 // ---------------------------------------------------------------------------
 // Timeline mapping: presentation index <-> pixel x
@@ -321,8 +321,8 @@ pub fn track_origin_label(origin: TrackOrigin) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::ImageKind;
     use blurcue_domain::{FrameKey, Rational, SourceId};
+    use blurcue_engine::runtime::ImageKind;
 
     fn tb(den: i32) -> Rational {
         Rational::new(1, den)

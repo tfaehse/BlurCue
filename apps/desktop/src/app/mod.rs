@@ -20,10 +20,6 @@ use blurcue_domain::{
     RevisionId, Suppression, Track, TrackId,
 };
 
-use crate::bridge::{
-    self, BridgeError, DirectExportUi, EditAck, ImageKind, JobEventUi, JobKindUi, JobOutcomeUi,
-    ProjectInfo, ReviewedExportUi, SettingsUi,
-};
 use crate::ui::canvas::{self, CanvasAction, CanvasData, CanvasState, MaskSilhouette, Tool};
 use crate::ui::dock::{DockAction, DockData, DockState};
 use crate::ui::empty::{self, EmptyAction};
@@ -43,7 +39,13 @@ use crate::ui::timeline::{self, TimelineAction, TimelineData, TimelineState, Tra
 use crate::ui::tokens::{self, Palette};
 use crate::ui::topbar::{self, SaveState, TopBarAction, TopBarData};
 use crate::ui::transport::{TransportAction, TransportData, show as show_transport};
+use blurcue_engine::runtime::{
+    BridgeError, DirectExportUi, EditAck, ImageKind, JobEventUi, JobKindUi, JobOutcomeUi,
+    ProjectInfo, ReviewedExportUi, SettingsUi, frame_key_at,
+};
 
+mod dialogs;
+mod input;
 mod job_loop;
 mod panels;
 mod tracking;
@@ -57,7 +59,7 @@ struct PlayheadObsCache {
 /// The egui application. Generic over the bridge so the mock and the real
 /// engine adapter are interchangeable.
 pub struct BlurCueApp {
-    bridge: crate::bridge_real::RealBridge,
+    bridge: blurcue_engine::runtime::EngineRuntime,
     /// Project to open on the first frame (CLI argument; None otherwise).
     pending_open: Option<std::path::PathBuf>,
     /// VIDEO to create a project from on the first frame (CLI/drop flow).
@@ -177,7 +179,8 @@ pub struct BlurCueApp {
     /// The ONE Settings page (draft + save/cancel; ⌘, from anywhere).
     settings_page: crate::ui::settings::SettingsPageState,
     /// In-flight background GPU batch-size probe receiver (Settings → Detection).
-    batch_probe_rx: Option<std::sync::mpsc::Receiver<Result<crate::bridge::BatchProbeUi, String>>>,
+    batch_probe_rx:
+        Option<std::sync::mpsc::Receiver<Result<blurcue_engine::runtime::BatchProbeUi, String>>>,
     /// The document-side focused widget last frame (a dialog opener's
     /// restore target; captured BEFORE the dialog takes focus).
     last_focus: Option<egui::Id>,
@@ -352,7 +355,7 @@ impl BlurCueApp {
     /// CLI argument: the same open path as the menu, including the
     /// fingerprint/relink check).
     pub fn with_startup_project(
-        bridge: crate::bridge_real::RealBridge,
+        bridge: blurcue_engine::runtime::EngineRuntime,
         project: Option<std::path::PathBuf>,
     ) -> Self {
         let model_settings = bridge.settings();
@@ -550,7 +553,7 @@ impl BlurCueApp {
         self.frame_count().min(u32::MAX as u64) as u32
     }
 
-    fn source_info(&self) -> Option<&crate::bridge::SourceInfo> {
+    fn source_info(&self) -> Option<&blurcue_engine::runtime::SourceInfo> {
         self.project.as_ref().map(|p| &p.source)
     }
 
@@ -826,7 +829,7 @@ impl BlurCueApp {
         if !hit {
             let obs = self
                 .bridge
-                .observations_at(bridge::frame_key_at(self.playhead))
+                .observations_at(frame_key_at(self.playhead))
                 .unwrap_or_default();
             self.cached_playhead_obs = Some(PlayheadObsCache {
                 playhead: self.playhead,
@@ -990,12 +993,13 @@ impl eframe::App for BlurCueApp {
         // Background presentation index: the timeline grows while the scan
         // runs; completion persists the index into the project.
         match self.bridge.poll_index() {
-            crate::bridge::IndexPoll::Idle => {}
-            crate::bridge::IndexPoll::Grew | crate::bridge::IndexPoll::Completed => {
+            blurcue_engine::runtime::IndexPoll::Idle => {}
+            blurcue_engine::runtime::IndexPoll::Grew
+            | blurcue_engine::runtime::IndexPoll::Completed => {
                 self.refresh();
                 self.requested_image = None; // frame count may have changed
             }
-            crate::bridge::IndexPoll::Repaired(explanation) => {
+            blurcue_engine::runtime::IndexPoll::Repaired(explanation) => {
                 // The stored timing disagreed with the source and was
                 // rebuilt (edits untouched) — never a silent rewrite.
                 self.refresh();
@@ -1005,7 +1009,7 @@ impl eframe::App for BlurCueApp {
                     ToastKind::Warn,
                 );
             }
-            crate::bridge::IndexPoll::Failed(e) => {
+            blurcue_engine::runtime::IndexPoll::Failed(e) => {
                 // Indexing errors are never silent: an unindexed project
                 // cannot play, so the failure must be actionable.
                 self.toast(format!("Frame indexing failed: {e}"), ToastKind::Error);

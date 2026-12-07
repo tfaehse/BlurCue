@@ -7,8 +7,6 @@
 //!   and the aggregate candidate gate (G9).
 
 mod app;
-mod bridge;
-mod bridge_real;
 mod selfcheck;
 mod ui;
 
@@ -85,7 +83,7 @@ fn main() {
                 ui::tokens::load_appearance().unwrap_or(ui::tokens::AppearancePreference::System);
             ui::tokens::install(&cc.egui_ctx, appearance);
             let mut app = app::BlurCueApp::with_startup_project(
-                bridge_real::RealBridge::new(),
+                blurcue_engine::runtime::EngineRuntime::new(),
                 startup_project.clone(),
             );
             if let Some(video) = startup_video.clone() {

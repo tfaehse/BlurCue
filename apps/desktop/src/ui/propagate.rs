@@ -14,7 +14,7 @@ use super::kit;
 use super::tokens::{self, Palette};
 use blurcue_domain::{EditCommand, FrameIndex, FrameSpan, TrackId};
 
-use crate::bridge::frame_key_at;
+use blurcue_engine::runtime::frame_key_at;
 
 // ---------------------------------------------------------------------------
 // Dialog state (owned by the app between frames)

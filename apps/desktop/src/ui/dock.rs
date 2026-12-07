@@ -22,7 +22,7 @@ use egui::{Pos2, Sense, Stroke, WidgetInfo, WidgetType};
 use super::kit::{self, ButtonStyle, Icon};
 use super::models::{capitalize, format_track_label, track_origin_label, track_status_label};
 use super::tokens::{self, Palette};
-use crate::bridge::CapabilitiesUi;
+use blurcue_engine::runtime::CapabilitiesUi;
 
 // ---------------------------------------------------------------------------
 // Intents

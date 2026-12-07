@@ -44,6 +44,8 @@ use crate::ui::tokens::{self, Palette};
 use crate::ui::topbar::{self, SaveState, TopBarAction, TopBarData};
 use crate::ui::transport::{TransportAction, TransportData, show as show_transport};
 
+mod dialogs;
+mod input;
 mod job_loop;
 mod panels;
 mod tracking;
@@ -57,7 +59,7 @@ struct PlayheadObsCache {
 /// The egui application. Generic over the bridge so the mock and the real
 /// engine adapter are interchangeable.
 pub struct BlurCueApp {
-    bridge: crate::bridge_real::RealBridge,
+    bridge: crate::bridge::EngineRuntime,
     /// Project to open on the first frame (CLI argument; None otherwise).
     pending_open: Option<std::path::PathBuf>,
     /// VIDEO to create a project from on the first frame (CLI/drop flow).
@@ -352,7 +354,7 @@ impl BlurCueApp {
     /// CLI argument: the same open path as the menu, including the
     /// fingerprint/relink check).
     pub fn with_startup_project(
-        bridge: crate::bridge_real::RealBridge,
+        bridge: crate::bridge::EngineRuntime,
         project: Option<std::path::PathBuf>,
     ) -> Self {
         let model_settings = bridge.settings();

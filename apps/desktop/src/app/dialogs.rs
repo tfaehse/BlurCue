@@ -1,0 +1,654 @@
+use super::*;
+
+impl BlurCueApp {
+    /// Propagate modal (plan 3, third action): direction/extent/mode with an
+    /// apply-on-confirm summary; the apply is ONE undoable edit command.
+    pub(super) fn draw_propagate_dialog(&mut self, ctx: &egui::Context) {
+        if !self.propagate.open {
+            return;
+        }
+        let Some(track) = self.selected else {
+            self.propagate.open = false;
+            return;
+        };
+        let Some(anchor) = self.propagate_anchor else {
+            self.propagate.open = false;
+            return;
+        };
+        let anchors = self.manual_anchor_frames(track);
+        let track_end = self
+            .tracks
+            .iter()
+            .find(|t| t.id == track)
+            .and_then(|t| t.end_frame())
+            .map(|f| f.0);
+        let caps = self.bridge.capabilities();
+        let class_name = self
+            .class_map
+            .name(
+                self.tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .map(|t| t.class)
+                    .unwrap_or(self.draw_class),
+            )
+            .unwrap_or("unknown")
+            .to_owned();
+        let inputs = PropagateInputs {
+            anchor,
+            manual_anchors: &anchors,
+            track_end,
+            frame_count: self.frame_count_u32(),
+            tracker_available: caps.tracking.available,
+            anchor_is_manual: anchors.contains(&anchor),
+        };
+        let cx = PropagateContext {
+            track,
+            track_label: format_track_label(&class_name, track),
+            inputs,
+        };
+        let mut state = std::mem::take(&mut self.propagate);
+        let action = propagate::show_dialog(ctx, &mut state, &cx);
+        self.propagate = state;
+        match action {
+            Some(PropagateAction::Apply(plan)) => {
+                // Close on success; on conflict the dialog stays so the user
+                // can retry after the refreshed state.
+                if self.commit_edit(plan.command, plan.describe).is_some() {
+                    self.propagate.open = false;
+                }
+            }
+            Some(PropagateAction::ApplyTracker {
+                track,
+                anchor,
+                forward,
+                max_frames,
+            }) => {
+                // Tracker propagation via the primary walk action (the dialog
+                // exposes it as one of the named actions; the buttons in the
+                // inspector are the primary entry).
+                let Some(rect) = self
+                    .bridge
+                    .observations_at(blurcue_domain::FrameKey::new(
+                        blurcue_domain::SourceId(1),
+                        blurcue_domain::FrameIndex(anchor),
+                    ))
+                    .ok()
+                    .and_then(|obs| obs.iter().find(|o| o.track == track).map(|o| o.rect))
+                else {
+                    self.propagate.open = false;
+                    return;
+                };
+                let request = if forward {
+                    crate::bridge::WalkRequestUi::Forward {
+                        max_frames,
+                        until_loss: false,
+                    }
+                } else {
+                    crate::bridge::WalkRequestUi::Backward {
+                        max_frames,
+                        until_loss: false,
+                    }
+                };
+                match self.bridge.start_track_walk(
+                    track,
+                    blurcue_domain::FrameIndex(anchor),
+                    rect,
+                    request,
+                    false,
+                ) {
+                    Ok(job) => {
+                        self.propagate.open = false;
+                        self.known_jobs.insert(job);
+                        self.jobs.push(JobRecord {
+                            id: job,
+                            kind: JobKindUi::Propagation,
+                            label: format!(
+                                "Track {} from Object #{}",
+                                if forward { "forward" } else { "backward" },
+                                track.0
+                            ),
+                            completed: 0,
+                            total: Some(max_frames as u64),
+                            stage: None,
+                            started: Instant::now(),
+                            finished: None,
+                            finished_at: None,
+                            project: None,
+                            output: None,
+                        });
+                        let job_project = self.project_label();
+                        if let Some(j) = self.jobs.last_mut() {
+                            j.project = job_project;
+                        }
+                        self.toast("Tracking started", ToastKind::Info);
+                    }
+                    Err(e) => {
+                        self.toast(format!("Tracking could not start: {e}"), ToastKind::Error)
+                    }
+                }
+            }
+            Some(PropagateAction::Close) => self.propagate.open = false,
+            None => {}
+        }
+    }
+
+    /// Refine-to-mask preview modal: the probed candidate's exact metrics;
+    /// Accept applies ONE undoable AcceptMask, Discard keeps the box.
+    pub(super) fn draw_snap_dialog(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.mask_preview.as_ref() else {
+            return;
+        };
+        let p = Palette::of(ctx);
+        let name = self
+            .tracks
+            .iter()
+            .find(|t| t.id == preview.track)
+            .map(|t| format_track_label(self.class_map.name(t.class).unwrap_or("object"), t.id))
+            .unwrap_or_else(|| format!("Object #{}", preview.track.0));
+        let frame = preview.frame.index.0;
+        let mut action: Option<bool> = None; // Some(true)=accept, Some(false)=discard
+        let mut open = true;
+        let accept_tip = format!(
+            "Apply the mask ({})",
+            kit::shortcut(ctx, egui::Modifiers::NONE, egui::Key::Enter)
+        );
+        egui::Window::new("Refine to mask")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(tokens::medium_at(
+                    format!("Mask candidate for {name}"),
+                    tokens::TEXT_TITLE,
+                ));
+                ui.label(tokens::meta(format!("Frame {frame}"), &p));
+                ui.add_space(tokens::SPACE_S);
+                ui.label(tokens::mono_muted(
+                    format!(
+                        "Box {:.3} × {:.3} · IoU {:.2} · covers {:.0}% of the box",
+                        preview.box_rect.w,
+                        preview.box_rect.h,
+                        preview.candidate.iou,
+                        preview.candidate.coverage * 100.0,
+                    ),
+                    &p,
+                ));
+                ui.add_space(tokens::SPACE_S);
+                ui.add(
+                    egui::Label::new(tokens::meta(
+                        "The mask follows the object's outline. Accept applies it; Discard keeps \
+                         the box. You can undo either way.",
+                        &p,
+                    ))
+                    .wrap(),
+                );
+                ui.add_space(tokens::SPACE_S);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = tokens::SPACE_S;
+                    if kit::button(ui, "Accept mask")
+                        .style(kit::ButtonStyle::Primary)
+                        .tooltip(&accept_tip)
+                        .ui(ui, &p)
+                        .clicked()
+                    {
+                        action = Some(true);
+                    }
+                    if kit::button(ui, "Discard").ui(ui, &p).clicked() {
+                        action = Some(false);
+                    }
+                });
+            });
+        match action {
+            Some(true) => self.accept_mask_preview(),
+            Some(false) => self.discard_mask_preview(),
+            None => {}
+        }
+        if !open && self.mask_preview.is_some() {
+            // Window closed via the title bar X: treat as discard.
+            self.discard_mask_preview();
+        }
+    }
+
+    /// The ONE Settings page: draft edit with explicit Save (validated,
+    /// committed to the bridge mirror) / Cancel / Escape. Opening snapshot
+    /// the live mirror; a running job keeps its frozen start-time values.
+    pub(super) fn draw_settings_page(&mut self, ctx: &egui::Context) {
+        let p = Palette::of(ctx);
+        let caps = self.bridge.capabilities();
+        if let Some(rx) = &self.batch_probe_rx {
+            match rx.try_recv() {
+                Ok(Ok(report)) => {
+                    if let Some(draft) = self.settings_page.draft.as_mut() {
+                        draft.detector.max_batch_size = report.recommended.clamp(1, 64);
+                    }
+                    self.settings_page.batch_probe_running = false;
+                    self.settings_page.batch_probe_note = Some(report.detail);
+                    self.batch_probe_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.settings_page.batch_probe_running = false;
+                    self.settings_page.batch_probe_note =
+                        Some(format!("Auto-detect failed: {err}"));
+                    self.batch_probe_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.settings_page.batch_probe_running = false;
+                    self.settings_page.batch_probe_note =
+                        Some("Auto-detect probe stopped unexpectedly".into());
+                    self.batch_probe_rx = None;
+                }
+            }
+        }
+        let mut page = std::mem::take(&mut self.settings_page);
+        let statuses = self.bridge.delivery_statuses();
+        // The same job the activity row shows, reflected here while Settings
+        // is open (the approved design keeps one job surface).
+        let job_note = self.jobs.iter().find(|j| j.finished.is_none()).map(|j| {
+            format!(
+                "{} · {} ({})",
+                j.kind.as_str(),
+                j.label,
+                j.kind.stage_label()
+            )
+        });
+        let action =
+            crate::ui::settings::show(ctx, &mut page, &p, &caps, &statuses, job_note.as_deref());
+        self.settings_page = page;
+        match action {
+            Some(crate::ui::settings::SettingsAction::Save(settings, appearance)) => {
+                match self.bridge.set_settings(settings.clone()) {
+                    Ok(()) => {
+                        self.model_settings = settings.clone();
+                        // Editor defaults take effect for THIS session too
+                        // (the tool-rail toggles stay live overrides).
+                        self.auto_snap = settings.editor.snap_new_boxes;
+                        // The appearance choice was previewing live; the
+                        // save makes it durable (Cancel/Escape would have
+                        // restored the original instead).
+                        if let Some(pref) = appearance {
+                            crate::ui::tokens::store_appearance(pref);
+                        }
+                        self.settings_page.open = false;
+                        self.settings_page.error = None;
+                        // Save closes the dialog: restore focus to the
+                        // opener exactly like Escape does.
+                        self.restore_focus_after_dialog(OwnedDialog::Settings, ctx);
+                        self.toast("Settings saved. New jobs use them", ToastKind::Info);
+                    }
+                    Err(e) => {
+                        // The draft stays open with every edit intact; the
+                        // previous settings remain authoritative everywhere.
+                        self.settings_page.open = true;
+                        self.toast(
+                            format!(
+                                "Settings were not saved: {e}. Your changes are still in the dialog"
+                            ),
+                            ToastKind::Error,
+                        );
+                    }
+                }
+            }
+            Some(crate::ui::settings::SettingsAction::Discard) => {
+                // The appearance draft previewed live: restore what the
+                // dialog OPENED with (same rules as every other draft).
+                if let Some(ap) = self.settings_page.appearance {
+                    crate::ui::tokens::set_appearance(ctx, ap.original);
+                }
+                self.settings_page.draft = None;
+                self.settings_page.open = false;
+                self.settings_page.error = None;
+                // Cancel closes the dialog: restore focus to the opener
+                // exactly like Escape does.
+                self.restore_focus_after_dialog(OwnedDialog::Settings, ctx);
+            }
+            Some(crate::ui::settings::SettingsAction::DownloadPack(id)) => {
+                if let Err(e) = self.bridge.request_pack_download(&[id.as_str()]) {
+                    self.toast(
+                        format!("The download could not start: {e}"),
+                        ToastKind::Error,
+                    );
+                }
+            }
+            Some(crate::ui::settings::SettingsAction::CancelPackDownload(id)) => {
+                self.bridge.cancel_pack_download(&id);
+            }
+            Some(crate::ui::settings::SettingsAction::ImportPackDir(id)) => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title(format!(
+                        "Choose the verified {} pack folder",
+                        crate::ui::models::pack_title(&id)
+                    ))
+                    .pick_folder()
+                {
+                    match self.bridge.import_pack_dir(&dir, &id) {
+                        Ok(_) => {
+                            self.refresh();
+                            self.toast(
+                                format!(
+                                    "{} verified and installed",
+                                    crate::ui::models::pack_title(&id)
+                                ),
+                                ToastKind::Info,
+                            );
+                        }
+                        Err(e) => self.toast(
+                            format!(
+                                "{} could not be imported: {e}",
+                                crate::ui::models::pack_title(&id)
+                            ),
+                            ToastKind::Error,
+                        ),
+                    }
+                }
+            }
+            Some(crate::ui::settings::SettingsAction::Diagnostics) => {
+                self.show_diagnostics = true;
+                self.push_dialog(OwnedDialog::Diagnostics, self.ctx_focus());
+            }
+            Some(crate::ui::settings::SettingsAction::ProbeBatchSize(variant, device)) => {
+                self.settings_page.batch_probe_running = true;
+                self.settings_page.batch_probe_note = Some("Probing safe GPU batch size…".into());
+                self.batch_probe_rx = Some(self.bridge.start_batch_size_probe(variant, device));
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn draw_diagnostics(&mut self, ctx: &egui::Context) {
+        if !self.show_diagnostics {
+            return;
+        }
+        let mut open = self.show_diagnostics;
+        let p = Palette::of(ctx);
+        let label = |text: &str| tokens::meta(text, &p);
+        let mono = |text: String| tokens::mono(text);
+        egui::Window::new("Diagnostics")
+            .open(&mut open)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                let caps = self.bridge.capabilities();
+                kit::section_label(ui, &p, "Build");
+                egui::Grid::new("diag-grid").num_columns(2).show(ui, |ui| {
+                    ui.label(label("App version"));
+                    ui.label(env!("CARGO_PKG_VERSION"));
+                    ui.end_row();
+                    ui.label(label("Revision"));
+                    ui.label(mono(
+                        option_env!("BLURCUE_REVISION")
+                            .unwrap_or("Unknown")
+                            .to_owned(),
+                    ));
+                    ui.end_row();
+                    ui.label(label("Platform"));
+                    ui.label(format!("{} {}", caps.platform_os, caps.platform_arch));
+                    ui.end_row();
+                    ui.label(label("Provider"));
+                    ui.label(mono(crate::ui::models::friendly_provider(
+                        &caps.actual_provider,
+                    )));
+                    ui.end_row();
+                    ui.label(label("Accelerated"));
+                    ui.label(if caps.accelerated { "Yes" } else { "No" });
+                    ui.end_row();
+                    ui.label(label("Detector SHA-256"));
+                    ui.monospace(&caps.model_sha256);
+                    ui.end_row();
+                    ui.label(label("Tracking pack"));
+                    ui.label(if caps.tracking.available {
+                        format!(
+                            "{} ({})",
+                            caps.tracking.pack_revision.clone().unwrap_or_default(),
+                            caps.tracking
+                                .pack_sha256
+                                .as_deref()
+                                .map(short_sha)
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        format!(
+                            "absent — {}",
+                            caps.tracking
+                                .unavailable_reason
+                                .as_deref()
+                                .unwrap_or("unknown")
+                        )
+                    });
+                    ui.end_row();
+                    ui.label(label("Mask pack"));
+                    ui.label(if caps.segmentation.available {
+                        format!(
+                            "{} ({})",
+                            caps.segmentation.pack_revision.clone().unwrap_or_default(),
+                            caps.segmentation
+                                .pack_sha256
+                                .as_deref()
+                                .map(short_sha)
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        format!(
+                            "absent — {}",
+                            caps.segmentation
+                                .unavailable_reason
+                                .as_deref()
+                                .unwrap_or("unknown")
+                        )
+                    });
+                    ui.end_row();
+                    if let Some(p) = &self.project {
+                        ui.label(label("Document"));
+                        ui.label(format!("{} ({})", p.document_id, p.path.display()));
+                        ui.end_row();
+                        ui.label(label("Source"));
+                        ui.label(p.source.path.display().to_string());
+                        ui.end_row();
+                        ui.label(label("Head revision"));
+                        ui.label(format!(
+                            "{}",
+                            self.bridge.head_revision().map(|r| r.0).unwrap_or(0)
+                        ));
+                        ui.end_row();
+                        ui.label(label("Frames"));
+                        ui.label(format!("{}", p.frame_count));
+                        ui.end_row();
+                        ui.label(label("Objects"));
+                        ui.label(format!("{}", self.tracks.len()));
+                        ui.end_row();
+                    }
+                });
+
+                kit::section_label(ui, &p, "Editor latency (this session)");
+                egui::Grid::new("latency-grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        let fmt = |v: Option<f64>| match v {
+                            Some(x) => format!("{x:.1} ms"),
+                            None => "—".into(),
+                        };
+                        ui.label(label("Drag frame, input to paint (p50 / p95)"));
+                        ui.label(format!(
+                            "{} / {} ({} samples while dragging)",
+                            fmt(LatencyLog::p50(&self.latency.drag_frame_ms)),
+                            fmt(LatencyLog::p95(&self.latency.drag_frame_ms)),
+                            self.latency.drag_frame_ms.len()
+                        ));
+                        ui.end_row();
+                        ui.label(label("Box snap (inference / total)"));
+                        let snap_inf: Vec<f64> =
+                            self.latency.snap.iter().map(|s| s.0 as f64).collect();
+                        let snap_tot: Vec<f64> =
+                            self.latency.snap.iter().map(|s| s.1 as f64).collect();
+                        ui.label(format!(
+                            "{} / {} (cold first, then warm; {} snaps)",
+                            fmt(LatencyLog::p95(&snap_inf)),
+                            fmt(LatencyLog::p95(&snap_tot)),
+                            self.latency.snap.len()
+                        ));
+                        ui.end_row();
+                        ui.label(label("Track walk (inference / total), p95"));
+                        let walk_inf: Vec<f64> =
+                            self.latency.walk.iter().map(|s| s.0 as f64).collect();
+                        let walk_tot: Vec<f64> =
+                            self.latency.walk.iter().map(|s| s.1 as f64).collect();
+                        ui.label(format!(
+                            "{} / {} ({} walks)",
+                            fmt(LatencyLog::p95(&walk_inf)),
+                            fmt(LatencyLog::p95(&walk_tot)),
+                            self.latency.walk.len()
+                        ));
+                        ui.end_row();
+                        ui.label(label("Edit to updated span (p50 / p95)"));
+                        let spans: Vec<f64> = self
+                            .latency
+                            .edit_to_span
+                            .iter()
+                            .map(|s| *s as f64)
+                            .collect();
+                        ui.label(format!(
+                            "{} / {} ({} retracks measured)",
+                            fmt(LatencyLog::p50(&spans)),
+                            fmt(LatencyLog::p95(&spans)),
+                            self.latency.edit_to_span.len()
+                        ));
+                        ui.end_row();
+                    });
+
+                kit::section_label(ui, &p, "Effective settings");
+                let s = self.bridge.settings();
+                ui.add(egui::Label::new(tokens::mono_muted(
+                    format!(
+                        "Effect {} · blur {} px · pixelate {} px · CRF {}",
+                        s.render.effect.as_str(),
+                        s.render.blur_radius_px,
+                        s.render.pixelate_block_px,
+                        s.export.video_crf
+                    ),
+                    &p,
+                )));
+                ui.add(egui::Label::new(tokens::mono_muted(
+                    format!(
+                        "Classes {} · high {:.2} · low {:.2} · margin {:.2}",
+                        s.detector.selected_classes.join(","),
+                        s.detector.high_score_threshold,
+                        s.detector.low_score_threshold,
+                        s.detector.box_margin
+                    ),
+                    &p,
+                )));
+
+                kit::section_label(ui, &p, "Job history");
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("job-history")
+                            .num_columns(5)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for job in
+                                    self.job_history.iter().rev().chain(self.jobs.iter().rev())
+                                {
+                                    ui.label(mono(format!("#{}", job.id)));
+                                    ui.label(mono(job.kind.as_str().to_owned()));
+                                    ui.label(job.label.clone());
+                                    ui.label(mono(format!(
+                                        "{} / {}",
+                                        job.completed,
+                                        job.total
+                                            .map(|t| t.to_string())
+                                            .unwrap_or_else(|| "?".into())
+                                    )));
+                                    ui.label(match &job.finished {
+                                        Some(JobOutcomeUi::Completed(r)) => {
+                                            crate::ui::export::count(
+                                                r.frames_written,
+                                                "frame written",
+                                                "frames written",
+                                            )
+                                        }
+                                        Some(JobOutcomeUi::Cancelled) => "Cancelled".into(),
+                                        Some(JobOutcomeUi::Failed(e)) => format!("Failed: {e}"),
+                                        None => format!(
+                                            "Running {:.0} s",
+                                            job.started.elapsed().as_secs_f64()
+                                        ),
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+        self.show_diagnostics = open;
+    }
+
+    pub(super) fn draw_export_dialog(&mut self, ctx: &egui::Context) {
+        let p = Palette::of(ctx);
+        let source_video = self
+            .source_info()
+            .map(|s| s.path.clone())
+            .unwrap_or_default();
+        let geometry_summary = crate::ui::export::geometry_summary(
+            self.geometry_obs_count,
+            self.geometry_mask_count,
+            self.suppressions.len(),
+        );
+        // Each exclusion names its object (with the class, for the class dot).
+        let exclusions: Vec<crate::ui::export::ExclusionLine> = self
+            .suppressions
+            .iter()
+            .map(|s| {
+                let track = self.tracks.iter().find(|t| t.id == s.track);
+                let class_name = track
+                    .map(|t| self.class_map.name(t.class).unwrap_or("object"))
+                    .unwrap_or("object")
+                    .to_owned();
+                let label = track
+                    .map(|t| format_track_label(&class_name, t.id))
+                    .unwrap_or_else(|| format!("Object #{}", s.track.0));
+                crate::ui::export::ExclusionLine {
+                    class_name,
+                    label,
+                    from: s.from.0,
+                    to: s.to.0,
+                }
+            })
+            .collect();
+        let cx = ExportContext {
+            project: self.project.as_ref(),
+            source_video,
+            settings: &self.model_settings,
+            stale: &self.stale,
+            retrack_in_flight: !self.updating_spans.is_empty(),
+            geometry_summary: &geometry_summary,
+            exclusions: &exclusions,
+        };
+        let mut dialog = std::mem::take(&mut self.export_dialog);
+        let action = crate::ui::export::show(ctx, &mut dialog, &p, &cx);
+        self.export_dialog = dialog;
+        match action {
+            Some(ExportDialogAction::Start(request)) => self.start_export(*request),
+            Some(ExportDialogAction::CancelJob(id)) => {
+                self.bridge.cancel_job(id);
+                self.toast("Cancelling…", ToastKind::Warn);
+            }
+            Some(ExportDialogAction::RevealFile(path)) => {
+                reveal_in_file_manager(&path);
+            }
+            Some(ExportDialogAction::JumpToFirstStale) => {
+                // Select the first stale span's track and jump to its start;
+                // the fix itself is the dock's Track action (or undo).
+                if let Some(first) = self.stale.iter().min_by_key(|s| s.from) {
+                    self.selected = Some(first.track);
+                    self.dock.sync_defaults(first.from.0);
+                    self.set_playhead(first.from.0);
+                    self.reveal_selected_lane();
+                }
+            }
+            None => {}
+        }
+    }
+}

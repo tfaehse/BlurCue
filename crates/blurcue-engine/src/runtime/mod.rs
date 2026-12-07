@@ -8,7 +8,7 @@
 //!   the reply on `img_tx`. Replies carry tag, frame key, document id and
 //!   document revision so stale results can be discarded end to end.
 //! - INDEX WORKER — one cancellable forward decode
-//!   (`blurcue_engine::media_index`) recording real integer PTS + time base
+//!   (`crate::media_index`) recording real integer PTS + time base
 //!   per presented frame, reporting partial times into a shared buffer as
 //!   the index grows (play/step/seek work during the scan), a REAL job for
 //!   progress reporting, and a typed error on failure (never an empty-vector
@@ -21,14 +21,20 @@
 //!   created; failure/cancellation keeps the prior generation.
 //!
 //! What is REAL here today:
-//! - document lifecycle through `blurcue_engine::editor::EditorSession`
+//! - document lifecycle through `crate::editor::EditorSession`
 //!   (open, save-as, queries, edits with expected-base revisions, undo/redo);
-//! - export jobs through `blurcue_engine::pipeline` (`run_direct_export`,
+//! - export jobs through `crate::pipeline` (`run_direct_export`,
 //!   `run_reviewed_export`) with `CancelFlag` cancellation and live progress
 //!   driven off the shared `PipelineTrace`;
 //! - the frame-index pass (`Indexing` job), the image worker and staged
 //!   analysis described above;
 //! - capability/settings mirrors.
+
+pub mod types;
+pub use types::*;
+
+/// Alias for the desktop/adapter engine runtime handle.
+pub type EngineRuntime = RealBridge;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,22 +42,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use crate::EngineError;
+use crate::editor::EditorSession;
+use crate::pipeline::analyze as staged_pipeline;
+use crate::pipeline::direct::{DirectExportOptions, run_direct_export};
+use crate::pipeline::render::{RenderOptions, run_reviewed_export};
+use crate::pipeline::{CancelFlag, PipelineTrace};
+use crate::settings::{RenderSettings, Settings};
 use blurcue_domain::{
     ClassMap, EditCommand, FrameIndex, FrameKey, MediaTime, NormalizedRect, Observation,
     RevisionId, SourceId, Suppression, Track, TrackId,
-};
-use blurcue_engine::EngineError;
-use blurcue_engine::editor::EditorSession;
-use blurcue_engine::pipeline::analyze as staged_pipeline;
-use blurcue_engine::pipeline::direct::{DirectExportOptions, run_direct_export};
-use blurcue_engine::pipeline::render::{RenderOptions, run_reviewed_export};
-use blurcue_engine::pipeline::{CancelFlag, PipelineTrace};
-use blurcue_engine::settings::{RenderSettings, Settings};
-
-use crate::bridge::{
-    BridgeError, BridgeResult, CapabilitiesUi, DeliveryEventUi, DirectExportUi, EditAck, ImageKind,
-    ImageReply, IndexPoll, JobEventUi, JobKindUi, JobOutcomeUi, JobReceiptUi, PackDeliveryStatusUi,
-    ProjectInfo, ReviewedExportUi, SINGLE_SOURCE, SettingsUi, SourceInfo, WalkRequestUi,
 };
 
 /// One pending image request as posted to the worker. The worker resolves it
@@ -78,7 +78,7 @@ struct ImageWorker {
 impl ImageWorker {
     fn start(
         project_path: PathBuf,
-        preview: blurcue_engine::preview::PreviewSession,
+        preview: crate::preview::PreviewSession,
         settings: Settings,
         img_tx: mpsc::Sender<ImageReply>,
     ) -> Self {
@@ -170,7 +170,7 @@ fn make_image_reply(
 }
 
 fn canvas_worker_loop(
-    mut preview: blurcue_engine::preview::PreviewSession,
+    mut preview: crate::preview::PreviewSession,
     req_rx: mpsc::Receiver<ImageRequest>,
     img_tx: mpsc::Sender<ImageReply>,
 ) {
@@ -195,9 +195,9 @@ fn canvas_worker_loop(
             continue;
         }
         let kind = if req.kind == ImageKind::Raw {
-            blurcue_engine::capabilities::PreviewKind::Raw
+            crate::capabilities::PreviewKind::Raw
         } else {
-            blurcue_engine::capabilities::PreviewKind::Preview
+            crate::capabilities::PreviewKind::Preview
         };
         let reply = match preview.frame_with(req.key, kind, &req.settings) {
             Ok(px) => make_image_reply(&req, px.pixels, px.width, px.height, None),
@@ -217,13 +217,13 @@ fn thumb_worker_loop(
 ) {
     // Open the dedicated thumbnail reader lazily on the first request so
     // projects that never show thumbnails pay zero extra decoder cost.
-    let mut preview: Option<blurcue_engine::preview::PreviewSession> = None;
+    let mut preview: Option<crate::preview::PreviewSession> = None;
     while let Ok(req) = thumb_rx.recv() {
         let ImageKind::Thumbnail { slot } = req.kind else {
             continue;
         };
         if preview.is_none() {
-            match blurcue_engine::preview::PreviewSession::open(&project_path, settings.clone()) {
+            match crate::preview::PreviewSession::open(&project_path, settings.clone()) {
                 Ok(p) => preview = Some(p),
                 Err(e) => {
                     if img_tx
@@ -245,8 +245,8 @@ fn thumb_worker_loop(
         let p = preview.as_mut().expect("opened above");
         let _ = p.sync_to_revision(req.head);
         let reply = match p.frame_with(
-            crate::bridge::frame_key_at(slot),
-            blurcue_engine::capabilities::PreviewKind::Raw,
+            self::types::frame_key_at(slot),
+            crate::capabilities::PreviewKind::Raw,
             &req.settings,
         ) {
             Ok(px) => {
@@ -279,7 +279,7 @@ pub struct RealBridge {
     /// Warm model workers (tracking + mask sessions opened once, reused
     /// across snaps/walks/refines; embeddings cached per frame). Reset on
     /// project switch and pack import.
-    workers: blurcue_engine::workers::Workers,
+    workers: crate::workers::Workers,
     /// Image worker for the open document (None: no image path; the UI
     /// shows an explicit unavailable state).
     img_worker: Option<ImageWorker>,
@@ -316,7 +316,7 @@ pub struct RealBridge {
     settings: SettingsUi,
     /// Model delivery service (download / import / atomic activation) over
     /// the embedded signed catalog. Created lazily on first use.
-    delivery: Option<std::sync::Arc<blurcue_engine::download::DeliveryService>>,
+    delivery: Option<std::sync::Arc<crate::download::DeliveryService>>,
 }
 
 /// Live atomic progress source sampled directly on `poll_job_event` (no
@@ -397,7 +397,7 @@ struct RealJob {
 /// live under). Written atomically (temp file + rename) so a crash between
 /// writes can never leave a truncated file behind.
 fn settings_file_path() -> std::path::PathBuf {
-    blurcue_engine::resources::user_data_dir().join("settings.json")
+    crate::resources::user_data_dir().join("settings.json")
 }
 
 fn load_saved_settings() -> SettingsUi {
@@ -432,14 +432,14 @@ impl RealBridge {
         // Warm the capability cache off-thread: the first report verifies the
         // installed packs (hundreds of MB) and must not stall the first frame.
         std::thread::spawn(|| {
-            let _ = blurcue_engine::capabilities::report("auto");
+            let _ = crate::capabilities::report("auto");
         });
         // Saved app defaults survive restarts (persisted on every Save).
         let settings = load_saved_settings();
         Self {
             session: None,
             info: None,
-            workers: blurcue_engine::workers::Workers::spawn(blurcue_engine::DeviceChoice::Auto),
+            workers: crate::workers::Workers::spawn(crate::DeviceChoice::Auto),
             img_worker: None,
             img_tx,
             img_rx,
@@ -486,7 +486,7 @@ impl RealBridge {
             return;
         };
         let settings = engine_settings(&self.settings);
-        match blurcue_engine::preview::PreviewSession::open(&path, settings.clone()) {
+        match crate::preview::PreviewSession::open(&path, settings.clone()) {
             Ok(preview) => {
                 self.img_worker = Some(ImageWorker::start(
                     path,
@@ -509,7 +509,7 @@ impl RealBridge {
     /// is loudly reported ([`IndexPoll::Repaired`]), never silent.
     fn finish_index_check(
         &mut self,
-        check: Result<blurcue_engine::media_index::IndexCheck, String>,
+        check: Result<crate::media_index::IndexCheck, String>,
         job: Option<u64>,
     ) -> IndexPoll {
         // The validation job always terminates (it produced the check).
@@ -560,13 +560,10 @@ impl RealBridge {
                 .as_ref()
                 .map(|i| i.source.path.clone())
                 .ok_or("no source")?;
-            let cancel = blurcue_engine::pipeline::CancelFlag::new();
-            let fresh = blurcue_engine::media_index::build_presentation_times(
-                &video,
-                &mut |_, _| {},
-                &cancel,
-            )
-            .map_err(|e| e.to_string())?;
+            let cancel = crate::pipeline::CancelFlag::new();
+            let fresh =
+                crate::media_index::build_presentation_times(&video, &mut |_, _| {}, &cancel)
+                    .map_err(|e| e.to_string())?;
             self.session_mut()
                 .and_then(|s| {
                     s.rebuild_presentation_times(SINGLE_SOURCE, &fresh)
@@ -638,11 +635,8 @@ impl RealBridge {
                     shared_len = v.len();
                 }
             };
-            let result = blurcue_engine::media_index::build_presentation_times(
-                &video,
-                &mut progress,
-                &cancel,
-            );
+            let result =
+                crate::media_index::build_presentation_times(&video, &mut progress, &cancel);
             // Validation route: compare the fresh scan with the stored rows
             // and ship the check to the poller (which rebuilds when needed).
             if validating {
@@ -654,7 +648,7 @@ impl RealBridge {
                             break;
                         }
                     }
-                    blurcue_engine::media_index::IndexCheck {
+                    crate::media_index::IndexCheck {
                         source_frames: fresh.len(),
                         stored_frames: stored.len(),
                         first_divergent,
@@ -690,7 +684,7 @@ impl RealBridge {
 /// index check against the stored rows (validation pass).
 enum StoredIndexResult {
     Fresh(Result<Vec<MediaTime>, EngineError>),
-    Check(Result<blurcue_engine::media_index::IndexCheck, String>),
+    Check(Result<crate::media_index::IndexCheck, String>),
 }
 
 impl Default for RealBridge {
@@ -725,8 +719,8 @@ fn snap_request(
     info: &ProjectInfo,
     frame: FrameKey,
     rect: NormalizedRect,
-) -> blurcue_engine::pipeline::mask::MaskRefineRequest {
-    blurcue_engine::pipeline::mask::MaskRefineRequest {
+) -> crate::pipeline::mask::MaskRefineRequest {
+    crate::pipeline::mask::MaskRefineRequest {
         source: info.source.path.clone(),
         fingerprint: info.source.fingerprint.clone(),
         frame: FrameIndex(frame.index.0),
@@ -734,7 +728,7 @@ fn snap_request(
         orientation: info.source.orientation,
         source_width: info.source.display_width,
         source_height: info.source.display_height,
-        device: blurcue_engine::DeviceChoice::Auto,
+        device: crate::DeviceChoice::Auto,
     }
 }
 
@@ -773,15 +767,15 @@ fn live_frame_count(bridge: &RealBridge, source_path: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn receipt_to_ui(receipt: blurcue_engine::jobs::JobReceipt) -> JobReceiptUi {
+fn receipt_to_ui(receipt: crate::jobs::JobReceipt) -> JobReceiptUi {
     JobReceiptUi {
         kind: match receipt.kind {
-            blurcue_engine::jobs::JobKind::DirectExport => JobKindUi::DirectExport,
-            blurcue_engine::jobs::JobKind::Analyze => JobKindUi::Analyze,
-            blurcue_engine::jobs::JobKind::Render => JobKindUi::Render,
-            blurcue_engine::jobs::JobKind::Propagation => JobKindUi::Propagation,
-            blurcue_engine::jobs::JobKind::LiveMask => JobKindUi::MaskRefine,
-            blurcue_engine::jobs::JobKind::MaskBatch => JobKindUi::MaskBatch,
+            crate::jobs::JobKind::DirectExport => JobKindUi::DirectExport,
+            crate::jobs::JobKind::Analyze => JobKindUi::Analyze,
+            crate::jobs::JobKind::Render => JobKindUi::Render,
+            crate::jobs::JobKind::Propagation => JobKindUi::Propagation,
+            crate::jobs::JobKind::LiveMask => JobKindUi::MaskRefine,
+            crate::jobs::JobKind::MaskBatch => JobKindUi::MaskBatch,
         },
         outputs: receipt.outputs,
         output_sha256: receipt.output_sha256,
@@ -798,7 +792,7 @@ fn receipt_to_ui(receipt: blurcue_engine::jobs::JobReceipt) -> JobReceiptUi {
 /// this conversion at submission.
 fn settings_to_engine(s: &SettingsUi) -> Settings {
     Settings {
-        detector: blurcue_engine::settings::DetectorSettings {
+        detector: crate::settings::DetectorSettings {
             high_score_threshold: s.detector.high_score_threshold,
             low_score_threshold: s.detector.low_score_threshold,
             selected_classes: s.detector.selected_classes.clone(),
@@ -812,7 +806,7 @@ fn settings_to_engine(s: &SettingsUi) -> Settings {
         },
         tracking: s.tracking.clone(),
         recovery: s.recovery.clone(),
-        masks: blurcue_engine::settings::MaskSettings {
+        masks: crate::settings::MaskSettings {
             enabled: s.masks_enabled,
         },
         render: RenderSettings {
@@ -894,7 +888,7 @@ fn source_info_from_session(session: &EditorSession) -> BridgeResult<SourceInfo>
 }
 
 impl RealBridge {
-    pub(crate) fn open_project(&mut self, path: &Path) -> BridgeResult<ProjectInfo> {
+    pub fn open_project(&mut self, path: &Path) -> BridgeResult<ProjectInfo> {
         let session = EditorSession::open(path).map_err(map_engine_err)?;
         let head = session.head_revision().map_err(map_engine_err)?;
         let document_id = session.document_id().map_err(map_engine_err)?;
@@ -913,7 +907,7 @@ impl RealBridge {
         Ok(info)
     }
 
-    pub(crate) fn create_project_for_video(
+    pub fn create_project_for_video(
         &mut self,
         video: &Path,
         project_path: &Path,
@@ -940,7 +934,7 @@ impl RealBridge {
         Ok(info)
     }
 
-    pub(crate) fn save_as(&mut self, dest: &Path) -> BridgeResult<ProjectInfo> {
+    pub fn save_as(&mut self, dest: &Path) -> BridgeResult<ProjectInfo> {
         self.session()?.save_as(dest).map_err(map_engine_err)?;
         let mut info = self.info.clone().ok_or(BridgeError::NoProject)?;
         info.path = dest.to_path_buf();
@@ -950,41 +944,41 @@ impl RealBridge {
         Ok(info)
     }
 
-    pub(crate) fn project(&self) -> Option<&ProjectInfo> {
+    pub fn project(&self) -> Option<&ProjectInfo> {
         self.info.as_ref()
     }
 
-    pub(crate) fn head_revision(&self) -> BridgeResult<RevisionId> {
+    pub fn head_revision(&self) -> BridgeResult<RevisionId> {
         self.session()?.head_revision().map_err(map_engine_err)
     }
 
-    pub(crate) fn tracks(&self) -> BridgeResult<Vec<Track>> {
+    pub fn tracks(&self) -> BridgeResult<Vec<Track>> {
         self.session()?.tracks().map_err(map_engine_err)
     }
 
-    pub(crate) fn observations_at(&self, key: FrameKey) -> BridgeResult<Vec<Observation>> {
+    pub fn observations_at(&self, key: FrameKey) -> BridgeResult<Vec<Observation>> {
         self.session()?.observations_at(key).map_err(map_engine_err)
     }
 
-    pub(crate) fn observations_for_track(&self, track: TrackId) -> BridgeResult<Vec<Observation>> {
+    pub fn observations_for_track(&self, track: TrackId) -> BridgeResult<Vec<Observation>> {
         self.session()?
             .observations_for_track(track)
             .map_err(map_engine_err)
     }
 
-    pub(crate) fn stale_spans(&self) -> BridgeResult<Vec<blurcue_domain::StaleSpan>> {
+    pub fn stale_spans(&self) -> BridgeResult<Vec<blurcue_domain::StaleSpan>> {
         self.session()?.stale_spans().map_err(map_engine_err)
     }
 
-    pub(crate) fn suppressions(&self) -> BridgeResult<Vec<Suppression>> {
+    pub fn suppressions(&self) -> BridgeResult<Vec<Suppression>> {
         self.session()?.suppressions().map_err(map_engine_err)
     }
 
-    pub(crate) fn presentation_times(&self) -> BridgeResult<Vec<MediaTime>> {
+    pub fn presentation_times(&self) -> BridgeResult<Vec<MediaTime>> {
         self.times_or_fallback()
     }
 
-    pub(crate) fn frame_count(&self) -> BridgeResult<u64> {
+    pub fn frame_count(&self) -> BridgeResult<u64> {
         let session = self.session()?;
         let doc_count = session.frame_count(SINGLE_SOURCE).map_err(map_engine_err)?;
         if doc_count > 0 {
@@ -993,22 +987,22 @@ impl RealBridge {
         Ok(self.times_shared.lock().expect("times lock").len() as u64)
     }
 
-    pub(crate) fn class_map(&self) -> BridgeResult<ClassMap> {
+    pub fn class_map(&self) -> BridgeResult<ClassMap> {
         self.session()?.class_map().map_err(map_engine_err)
     }
 
-    pub(crate) fn mask(
+    pub fn mask(
         &self,
         id: blurcue_domain::track::MaskId,
     ) -> BridgeResult<Option<blurcue_domain::RoiMask>> {
         self.session()?.mask(id).map_err(map_engine_err)
     }
 
-    pub(crate) fn probe_fingerprint(&self, path: &Path) -> BridgeResult<String> {
-        blurcue_engine::resources::probe_file_fingerprint(path).map_err(BridgeError::Job)
+    pub fn probe_fingerprint(&self, path: &Path) -> BridgeResult<String> {
+        crate::resources::probe_file_fingerprint(path).map_err(BridgeError::Job)
     }
 
-    pub(crate) fn relink_source(
+    pub fn relink_source(
         &mut self,
         path: &Path,
         fingerprint: Option<&str>,
@@ -1029,15 +1023,12 @@ impl RealBridge {
 
     // ---- model delivery -------------------------------------------------------
 
-    pub(crate) fn request_pack_download(&mut self, pack_ids: &[&str]) -> BridgeResult<()> {
+    pub fn request_pack_download(&mut self, pack_ids: &[&str]) -> BridgeResult<()> {
         let service = self.delivery();
         for (_id, result) in service.request_all(pack_ids) {
             if let Err(e) = result {
                 // An in-flight duplicate is success for the requesting UI.
-                if !matches!(
-                    e,
-                    blurcue_engine::download::DeliveryError::AlreadyInFlight(_)
-                ) {
+                if !matches!(e, crate::download::DeliveryError::AlreadyInFlight(_)) {
                     return Err(BridgeError::Job(e.to_string()));
                 }
             }
@@ -1045,26 +1036,26 @@ impl RealBridge {
         Ok(())
     }
 
-    pub(crate) fn cancel_pack_download(&mut self, pack_id: &str) {
+    pub fn cancel_pack_download(&mut self, pack_id: &str) {
         self.delivery().cancel(pack_id);
     }
 
-    pub(crate) fn poll_delivery_events(&mut self) -> Vec<DeliveryEventUi> {
+    pub fn poll_delivery_events(&mut self) -> Vec<DeliveryEventUi> {
         self.delivery()
             .poll_events()
             .into_iter()
             .filter_map(|event| match event {
-                blurcue_engine::download::DeliveryEvent::Started { pack_id } => {
+                crate::download::DeliveryEvent::Started { pack_id } => {
                     Some(DeliveryEventUi::Started { pack_id })
                 }
-                blurcue_engine::download::DeliveryEvent::FileProgress { .. }
-                | blurcue_engine::download::DeliveryEvent::PackProgress { .. } => {
+                crate::download::DeliveryEvent::FileProgress { .. }
+                | crate::download::DeliveryEvent::PackProgress { .. } => {
                     None // progress is read via delivery_statuses(), not events
                 }
-                blurcue_engine::download::DeliveryEvent::Verifying { pack_id } => {
+                crate::download::DeliveryEvent::Verifying { pack_id } => {
                     Some(DeliveryEventUi::Verifying { pack_id })
                 }
-                blurcue_engine::download::DeliveryEvent::Installed {
+                crate::download::DeliveryEvent::Installed {
                     pack_id,
                     revision,
                     location,
@@ -1077,7 +1068,7 @@ impl RealBridge {
                         bytes,
                     })
                 }
-                blurcue_engine::download::DeliveryEvent::Failed {
+                crate::download::DeliveryEvent::Failed {
                     pack_id,
                     stage,
                     message,
@@ -1086,32 +1077,28 @@ impl RealBridge {
                     stage: stage.to_owned(),
                     message,
                 }),
-                blurcue_engine::download::DeliveryEvent::Cancelled { pack_id } => {
+                crate::download::DeliveryEvent::Cancelled { pack_id } => {
                     Some(DeliveryEventUi::Cancelled { pack_id })
                 }
             })
             .collect()
     }
 
-    pub(crate) fn delivery_statuses(&mut self) -> Vec<PackDeliveryStatusUi> {
+    pub fn delivery_statuses(&mut self) -> Vec<PackDeliveryStatusUi> {
         self.delivery().snapshot()
     }
 
-    pub(crate) fn import_pack_dir(
-        &mut self,
-        dir: &Path,
-        pack_id: &str,
-    ) -> BridgeResult<CapabilitiesUi> {
-        let catalog = blurcue_engine::catalog::ModelCatalog::embedded();
+    pub fn import_pack_dir(&mut self, dir: &Path, pack_id: &str) -> BridgeResult<CapabilitiesUi> {
+        let catalog = crate::catalog::ModelCatalog::embedded();
         let pack = catalog
             .pack(pack_id)
             .ok_or_else(|| BridgeError::Job(format!("catalog has no pack {pack_id:?}")))?;
-        blurcue_engine::download::import_pack_dir(dir, pack).map_err(BridgeError::Job)?;
+        crate::download::import_pack_dir(dir, pack).map_err(BridgeError::Job)?;
         self.workers.reset();
         Ok(self.capabilities())
     }
 
-    pub(crate) fn apply_edit(
+    pub fn apply_edit(
         &mut self,
         cmd: EditCommand,
         expected_base: RevisionId,
@@ -1128,7 +1115,7 @@ impl RealBridge {
         Ok(ack)
     }
 
-    pub(crate) fn undo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
+    pub fn undo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
         let outcome = self.session_mut()?.undo(expected_base)?;
         if let Some(info) = self.info.as_mut() {
             info.head_revision = outcome.revision;
@@ -1136,7 +1123,7 @@ impl RealBridge {
         Ok(outcome.revision)
     }
 
-    pub(crate) fn redo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
+    pub fn redo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
         let outcome = self.session_mut()?.redo(expected_base)?;
         if let Some(info) = self.info.as_mut() {
             info.head_revision = outcome.revision;
@@ -1146,11 +1133,11 @@ impl RealBridge {
 
     // ---- async images --------------------------------------------------------
 
-    pub(crate) fn images_available(&self) -> bool {
+    pub fn images_available(&self) -> bool {
         self.img_worker.is_some()
     }
 
-    pub(crate) fn request_image(&mut self, key: FrameKey, kind: ImageKind, tag: u64) {
+    pub fn request_image(&mut self, key: FrameKey, kind: ImageKind, tag: u64) {
         let Some(worker) = self.img_worker.as_ref() else {
             return;
         };
@@ -1181,13 +1168,13 @@ impl RealBridge {
         }
     }
 
-    pub(crate) fn poll_image(&mut self) -> Option<ImageReply> {
+    pub fn poll_image(&mut self) -> Option<ImageReply> {
         self.img_rx.try_recv().ok()
     }
 
     // ---- jobs -----------------------------------------------------------------
 
-    pub(crate) fn start_direct_export(&mut self, opts: DirectExportUi) -> BridgeResult<u64> {
+    pub fn start_direct_export(&mut self, opts: DirectExportUi) -> BridgeResult<u64> {
         let engine_opts = DirectExportOptions {
             source: opts.source_video.clone(),
             output_video: opts.output_video.clone(),
@@ -1201,13 +1188,13 @@ impl RealBridge {
             // maps straight through (auto picks the best available
             // accelerator; cpu forces CPU box mode).
             detector_device: match opts.device {
-                crate::bridge::DeviceChoiceUi::Auto => blurcue_engine::DeviceChoice::Auto,
-                crate::bridge::DeviceChoiceUi::Cpu => blurcue_engine::DeviceChoice::Cpu,
+                self::types::DeviceChoiceUi::Auto => crate::DeviceChoice::Auto,
+                self::types::DeviceChoiceUi::Cpu => crate::DeviceChoice::Cpu,
             },
             caps: Default::default(),
             // The Complete mode's backward pass honors the SAME saved
             // reverse-pass policy Auto-annotate does (frozen at job start).
-            backfill: blurcue_engine::pipeline::backfill::BackfillOptions {
+            backfill: crate::pipeline::backfill::BackfillOptions {
                 enabled: opts.settings.backfill.enabled,
                 max_frames_per_track: opts.settings.backfill.max_frames_per_track,
                 min_seed_side_px: opts.settings.backfill.min_seed_side_px as f32,
@@ -1227,7 +1214,7 @@ impl RealBridge {
             .filter(|i| i.source.path == opts.source_video)
             .map(|i| live_frame_count(self, &i.source.path))
             .unwrap_or(0);
-        let trace = Arc::new(blurcue_engine::pipeline::PipelineTrace::default());
+        let trace = Arc::new(crate::pipeline::PipelineTrace::default());
         self.set_job_progress(
             id,
             ProgressSource::DecodeTrace {
@@ -1246,7 +1233,7 @@ impl RealBridge {
         Ok(id)
     }
 
-    pub(crate) fn start_reviewed_export(&mut self, opts: ReviewedExportUi) -> BridgeResult<u64> {
+    pub fn start_reviewed_export(&mut self, opts: ReviewedExportUi) -> BridgeResult<u64> {
         let engine_opts = RenderOptions {
             project_path: opts.project_path.clone(),
             output_video: opts.output_video.clone(),
@@ -1276,7 +1263,7 @@ impl RealBridge {
         Ok(id)
     }
 
-    pub(crate) fn start_mask_batch(&mut self) -> BridgeResult<u64> {
+    pub fn start_mask_batch(&mut self) -> BridgeResult<u64> {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let id = self.allocate_job();
         let cancel = self.jobs[&id].cancel.clone();
@@ -1295,13 +1282,13 @@ impl RealBridge {
         std::thread::spawn(move || {
             let frames_done_cb = Arc::clone(&frames_done);
             let frames_total_cb = Arc::clone(&frames_total);
-            let progress = move |p: blurcue_engine::pipeline::mask_batch::BatchMaskProgress| {
+            let progress = move |p: crate::pipeline::mask_batch::BatchMaskProgress| {
                 frames_total_cb.store(p.frames_total, Ordering::SeqCst);
                 frames_done_cb.store(p.frames_done, Ordering::SeqCst);
             };
-            let outcome = match blurcue_engine::pipeline::mask_batch::run_batch_mask_refinement(
+            let outcome = match crate::pipeline::mask_batch::run_batch_mask_refinement(
                 &project_path,
-                blurcue_engine::DeviceChoice::Auto,
+                crate::DeviceChoice::Auto,
                 cancel,
                 Some(&progress),
             ) {
@@ -1327,7 +1314,7 @@ impl RealBridge {
         Ok(id)
     }
 
-    pub(crate) fn start_analysis(&mut self) -> BridgeResult<u64> {
+    pub fn start_analysis(&mut self) -> BridgeResult<u64> {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         // Freeze the base revision NOW: the staged result is pinned to it and
         // an edit after submission makes the result stale.
@@ -1339,14 +1326,14 @@ impl RealBridge {
             // The requested device from Settings (Automatic settles for the
             // measured-best provider; CPU forces CPU box mode).
             detector_device: match self.settings.device {
-                crate::bridge::DeviceChoiceUi::Auto => blurcue_engine::DeviceChoice::Auto,
-                crate::bridge::DeviceChoiceUi::Cpu => blurcue_engine::DeviceChoice::Cpu,
+                self::types::DeviceChoiceUi::Auto => crate::DeviceChoice::Auto,
+                self::types::DeviceChoiceUi::Cpu => crate::DeviceChoice::Cpu,
             },
             caps: Default::default(),
             // The saved offline-reverse policy (on by default: forward pass +
             // backward backfill in one job). Manual editing and per-job
             // opt-outs stay.
-            backfill: blurcue_engine::pipeline::backfill::BackfillOptions {
+            backfill: crate::pipeline::backfill::BackfillOptions {
                 enabled: self.settings.backfill.enabled,
                 max_frames_per_track: self.settings.backfill.max_frames_per_track,
                 min_seed_side_px: self.settings.backfill.min_seed_side_px as f32,
@@ -1357,7 +1344,7 @@ impl RealBridge {
             .insert(id, AnalysisJobState { base, staged: None });
         let cancel = self.jobs[&id].cancel.clone();
         let tx = self.jobs[&id].tx.clone();
-        let trace = Arc::new(blurcue_engine::pipeline::PipelineTrace::default());
+        let trace = Arc::new(crate::pipeline::PipelineTrace::default());
         // Total from the project (or the frame-index pass) when known; the
         // poller sends Progress for every frame the trace records until the
         // runner signals completion. Once the forward pass is over, the bar
@@ -1425,7 +1412,7 @@ impl RealBridge {
     /// base revision) and the UI commits them as one revision-checked patch.
     /// A `SpanRetrack` request runs both directions on the worker and merges
     /// the boxes into a single patch.
-    pub(crate) fn start_track_walk(
+    pub fn start_track_walk(
         &mut self,
         track: TrackId,
         seed_frame: FrameIndex,
@@ -1433,7 +1420,7 @@ impl RealBridge {
         request: WalkRequestUi,
         automatic: bool,
     ) -> BridgeResult<u64> {
-        use blurcue_engine::pipeline::retrack as walk;
+        use crate::pipeline::retrack as walk;
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let base = self.session()?.head_revision().map_err(map_engine_err)?;
         let document_id = info.document_id.clone();
@@ -1455,7 +1442,7 @@ impl RealBridge {
             {
                 if let Some(&class) = class_by_track.get(&o.track) {
                     others.entry(o.frame.index.0).or_insert_with(Vec::new).push(
-                        blurcue_engine::pipeline::retrack::OtherTrackBox {
+                        crate::pipeline::retrack::OtherTrackBox {
                             track: o.track,
                             class,
                             rect: o.rect,
@@ -1516,7 +1503,7 @@ impl RealBridge {
         // is capped by the tracked extent (existing rows) within the span.
         // Explicit user walks keep the span bounds only.
         let retrack_frames = walk::span_retrack_frames(&snapshot, seed_frame);
-        let policy = blurcue_engine::tracking::RecoveryPolicy::from_settings(
+        let policy = crate::tracking::RecoveryPolicy::from_settings(
             &engine_settings(&self.settings).recovery,
         );
         let presentation_times = self
@@ -1537,7 +1524,7 @@ impl RealBridge {
             },
             snapshot: snapshot.clone(),
             policy: policy.clone(),
-            device: blurcue_engine::DeviceChoice::Auto,
+            device: crate::DeviceChoice::Auto,
             // Manual walks have no size floor (the user asked for the span).
             min_accept_side_px: None,
             presentation_times: presentation_times.clone(),
@@ -1547,7 +1534,7 @@ impl RealBridge {
         let cancel = self.jobs[&id].cancel.clone();
         let tx = self.jobs[&id].tx.clone();
         let workers = self.workers.clone();
-        let max_span = blurcue_engine::tracking::recovery::PROPAGATION_MAX_SPAN;
+        let max_span = crate::tracking::recovery::PROPAGATION_MAX_SPAN;
         // The updating range the UI marks on the timeline while pending.
         let span_marked = match request {
             WalkRequestUi::SpanRetrack => (
@@ -1705,7 +1692,7 @@ impl RealBridge {
     /// pack required). Delivers `SnapReady` with the mask's tight bounds as
     /// a BOX; an empty/failed snap delivers `tight: None` (the drawn box is
     /// kept) and the Terminal event explains why.
-    pub(crate) fn start_box_snap(
+    pub fn start_box_snap(
         &mut self,
         track: TrackId,
         frame: FrameKey,
@@ -1788,7 +1775,7 @@ impl RealBridge {
     /// Explicit refine-to-mask probe on the warm mask worker: delivers
     /// `MaskReady` with the exact candidate (tight-packed by the engine);
     /// nothing is applied until the user accepts in the preview dialog.
-    pub(crate) fn start_mask_refine(
+    pub fn start_mask_refine(
         &mut self,
         track: TrackId,
         frame: FrameKey,
@@ -1871,7 +1858,7 @@ impl RealBridge {
         Ok(id)
     }
 
-    pub(crate) fn poll_job_event(&mut self, job: u64) -> Option<JobEventUi> {
+    pub fn poll_job_event(&mut self, job: u64) -> Option<JobEventUi> {
         let entry = self.jobs.get_mut(&job)?;
         if entry.finished {
             return None;
@@ -1925,7 +1912,7 @@ impl RealBridge {
         }
     }
 
-    pub(crate) fn cancel_job(&mut self, job: u64) {
+    pub fn cancel_job(&mut self, job: u64) {
         if let Some(entry) = self.jobs.get_mut(&job) {
             if !entry.finished {
                 entry.cancel.cancel();
@@ -1933,7 +1920,7 @@ impl RealBridge {
         }
     }
 
-    pub(crate) fn bridge_started_jobs(&self) -> Vec<(u64, JobKindUi, String)> {
+    pub fn bridge_started_jobs(&self) -> Vec<(u64, JobKindUi, String)> {
         // The frame-index pass — build OR stored-index validation (plan 5:
         // indexing is observable like any job).
         match self.times_job {
@@ -1944,11 +1931,8 @@ impl RealBridge {
         }
     }
 
-    pub(crate) fn capabilities(&self) -> CapabilitiesUi {
-        let c = blurcue_engine::capabilities::report_with_detector(
-            "auto",
-            self.settings.detector.variant,
-        );
+    pub fn capabilities(&self) -> CapabilitiesUi {
+        let c = crate::capabilities::report_with_detector("auto", self.settings.detector.variant);
         CapabilitiesUi {
             requested_provider: c.detector.requested,
             actual_provider: c.detector.actual_provider,
@@ -1962,7 +1946,7 @@ impl RealBridge {
         }
     }
 
-    pub(crate) fn poll_index(&mut self) -> IndexPoll {
+    pub fn poll_index(&mut self) -> IndexPoll {
         self.start_indexing_if_needed();
         // Final result from the index worker: persist the completed index
         // into the open document (reopen never rescans) and report — or,
@@ -2021,33 +2005,33 @@ impl RealBridge {
         IndexPoll::Idle
     }
 
-    pub(crate) fn take_document_reloaded(&mut self) -> bool {
+    pub fn take_document_reloaded(&mut self) -> bool {
         std::mem::replace(&mut self.document_reloaded, false)
     }
 
-    pub(crate) fn settings(&self) -> SettingsUi {
+    pub fn settings(&self) -> SettingsUi {
         self.settings.clone()
     }
 
-    pub(crate) fn start_batch_size_probe(
+    pub fn start_batch_size_probe(
         &self,
-        variant: crate::bridge::DetectorVariantUi,
-        device: crate::bridge::DeviceChoiceUi,
-    ) -> std::sync::mpsc::Receiver<Result<crate::bridge::BatchProbeUi, String>> {
+        variant: self::types::DetectorVariantUi,
+        device: self::types::DeviceChoiceUi,
+    ) -> std::sync::mpsc::Receiver<Result<self::types::BatchProbeUi, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
         let eng_device = match device {
-            crate::bridge::DeviceChoiceUi::Auto => blurcue_engine::DeviceChoice::Auto,
-            crate::bridge::DeviceChoiceUi::Cpu => blurcue_engine::DeviceChoice::Cpu,
+            self::types::DeviceChoiceUi::Auto => crate::DeviceChoice::Auto,
+            self::types::DeviceChoiceUi::Cpu => crate::DeviceChoice::Cpu,
         };
         std::thread::spawn(move || {
-            let res = blurcue_engine::diagnostics::probe_detector_batch_size(variant, eng_device)
+            let res = crate::diagnostics::probe_detector_batch_size(variant, eng_device)
                 .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
         rx
     }
 
-    pub(crate) fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()> {
+    pub fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()> {
         // Persist atomically BEFORE the in-memory swap. A failed write keeps
         // the previous saved AND live settings (the caller keeps the draft
         // open and shows the error) — a half-applied settings change is
@@ -2060,7 +2044,7 @@ impl RealBridge {
         Ok(())
     }
 
-    pub(crate) fn analysis_generation(&self) -> BridgeResult<u64> {
+    pub fn analysis_generation(&self) -> BridgeResult<u64> {
         match self.session() {
             Ok(session) => Ok(u64::from(session.generation()?)),
             Err(_) => Ok(0), // no project: analysis never ran
@@ -2071,9 +2055,9 @@ impl RealBridge {
 impl RealBridge {
     /// The model delivery service (created lazily on first use; one per
     /// process, backed by the embedded signed catalog).
-    fn delivery(&mut self) -> std::sync::Arc<blurcue_engine::download::DeliveryService> {
+    fn delivery(&mut self) -> std::sync::Arc<crate::download::DeliveryService> {
         self.delivery
-            .get_or_insert_with(blurcue_engine::download::DeliveryService::app_default)
+            .get_or_insert_with(crate::download::DeliveryService::app_default)
             .clone()
     }
 
@@ -2134,7 +2118,7 @@ fn engine_total_frames(project_path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blurcue_engine::settings::{EffectChoice, TrackerVariantChoice};
+    use crate::settings::{EffectChoice, TrackerVariantChoice};
 
     /// The user-data-dir override is PROCESS-GLOBAL: every test that uses
     /// it — the persistence tests here, and the in-app flow test, whose
@@ -2149,42 +2133,42 @@ mod tests {
 
     impl UserDirGuard {
         fn new(dir: PathBuf) -> Self {
-            let previous = blurcue_engine::resources::user_data_dir();
-            blurcue_engine::resources::set_user_data_dir_for_tests(dir);
+            let previous = crate::resources::user_data_dir();
+            crate::resources::set_user_data_dir_for_tests(dir);
             Self(previous)
         }
     }
 
     impl Drop for UserDirGuard {
         fn drop(&mut self) {
-            blurcue_engine::resources::set_user_data_dir_for_tests(self.0.clone());
+            crate::resources::set_user_data_dir_for_tests(self.0.clone());
         }
     }
 
     #[test]
     fn mode_changes_and_reselection_never_touch_stored_values() {
-        let mut s = crate::bridge::SettingsUi::default().detector;
+        let mut s = self::types::SettingsUi::default().detector;
         s.tile_size_px = 768;
         s.tile_overlap = 0.27;
         s.min_full_frame_dim = 1536;
         // Selecting Full frame only keeps the values.
-        s.schedule_mode = crate::bridge::ScheduleModeUi::FullFrameOnly;
+        s.schedule_mode = self::types::ScheduleModeUi::FullFrameOnly;
         assert_eq!(
             s.view_schedule(),
-            crate::bridge::ViewScheduleUi::FullFrameOnly
+            self::types::ViewScheduleUi::FullFrameOnly
         );
         assert_eq!(s.tile_size_px, 768);
         // Reselecting Automatic keeps the values (the reviewed regression:
         // it used to rebuild 640/0.15/1280).
-        s.schedule_mode = crate::bridge::ScheduleModeUi::Auto;
+        s.schedule_mode = self::types::ScheduleModeUi::Auto;
         assert_eq!(s.tile_size_px, 768);
         assert_eq!(s.tile_overlap, 0.27);
         assert_eq!(s.min_full_frame_dim, 1536);
         // Selecting the SAME mode again changes nothing.
-        s.schedule_mode = crate::bridge::ScheduleModeUi::Auto;
+        s.schedule_mode = self::types::ScheduleModeUi::Auto;
         assert_eq!(
             s.view_schedule(),
-            crate::bridge::ViewScheduleUi::Auto {
+            self::types::ViewScheduleUi::Auto {
                 tile_size_px: 768,
                 tile_overlap: 0.27,
                 min_full_frame_dim: 1536,
@@ -2219,20 +2203,20 @@ mod tests {
         assert_eq!(reloaded.detector.min_full_frame_dim, 1536);
         assert_eq!(
             reloaded.detector.schedule_mode,
-            crate::bridge::ScheduleModeUi::Auto
+            self::types::ScheduleModeUi::Auto
         );
         // Full frame only + dormant values survive the same round trip.
-        s.detector.schedule_mode = crate::bridge::ScheduleModeUi::FullFrameOnly;
+        s.detector.schedule_mode = self::types::ScheduleModeUi::FullFrameOnly;
         persist_settings(&s).expect("persist full");
         let reloaded = load_saved_settings();
         assert_eq!(
             reloaded.detector.schedule_mode,
-            crate::bridge::ScheduleModeUi::FullFrameOnly
+            self::types::ScheduleModeUi::FullFrameOnly
         );
         assert_eq!(reloaded.detector.tile_size_px, 768, "dormant values kept");
         assert_eq!(
             reloaded.detector.view_schedule(),
-            crate::bridge::ViewScheduleUi::FullFrameOnly
+            self::types::ViewScheduleUi::FullFrameOnly
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2281,7 +2265,7 @@ mod tests {
     #[test]
     fn settings_mirror_carries_variant_and_overlay_choice() {
         let mut ui = SettingsUi::default();
-        ui.recovery.variant = crate::bridge::TrackerVariantUi::Small;
+        ui.recovery.variant = self::types::TrackerVariantUi::Small;
         ui.editor.show_review_overlays = false;
         let engine = settings_to_engine(&ui);
         assert!(matches!(
@@ -2301,7 +2285,7 @@ mod tests {
         let job_a = settings_to_engine(&before);
         // The operator saves different settings…
         let mut after = before.clone();
-        after.render.effect = crate::bridge::EffectUi::Pixelate;
+        after.render.effect = self::types::EffectUi::Pixelate;
         after.render.pixelate_block_px = 32;
         after.export.video_crf = 30;
         // …and job B converts the NEW mirror, while job A's frozen copy is
@@ -2352,7 +2336,7 @@ mod tests {
         let _user_dir = UserDirGuard::new(dir.clone());
         let mut bridge = RealBridge::new();
         let mut saved = bridge.settings();
-        saved.render.effect = crate::bridge::EffectUi::Blackout;
+        saved.render.effect = self::types::EffectUi::Blackout;
         saved.export.video_crf = 28;
         saved.tracking.max_age_frames = 55;
         saved.backfill.enabled = false;

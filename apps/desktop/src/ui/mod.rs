@@ -87,7 +87,7 @@ mod tests {
     fn no_galley_is_painted_with_a_placeholder_fallback() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = vec![src.join("main.rs")];
-        for dir in ["app", "ui"] {
+        for dir in ["app", "ui", "ui/settings"] {
             files.extend(
                 std::fs::read_dir(src.join(dir))
                     .expect("source directory")

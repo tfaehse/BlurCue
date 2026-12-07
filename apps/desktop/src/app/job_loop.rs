@@ -558,6 +558,7 @@ impl BlurCueApp {
                 }
                 if self.export_dialog.running_job == Some(id) {
                     self.export_dialog.running_job = None;
+                    self.export_dialog.started_at = None;
                     match &outcome {
                         JobOutcomeUi::Completed(receipt) => {
                             // The Activity strip's Reveal file uses the real
@@ -754,6 +755,7 @@ impl BlurCueApp {
         // consumed (a receipt outlives its dialog and still says what it
         // exported).
         self.export_dialog.running_job = self.jobs.last().map(|j| j.id);
+        self.export_dialog.started_at = Some(std::time::Instant::now());
         self.export_dialog.receipt = None;
         self.export_dialog.error = None;
         self.export_dialog.progress_completed = 0;
@@ -904,6 +906,7 @@ impl BlurCueApp {
     pub(super) fn open_project_at(&mut self, path: &std::path::Path) {
         match self.bridge.open_project(path) {
             Ok(info) => {
+                self.record_recent_project(path);
                 self.reset_view_state();
                 self.project = Some(info);
                 self.refresh();

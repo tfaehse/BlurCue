@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use super::kit::{self, ButtonStyle, Icon};
 use super::tokens::{self, Palette};
-use crate::bridge::{DeviceChoiceUi, EffectUi, JobReceiptUi, ProjectInfo, SettingsUi};
+use blurcue_engine::runtime::{DeviceChoiceUi, EffectUi, JobReceiptUi, ProjectInfo, SettingsUi};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportMode {
@@ -704,7 +704,7 @@ fn default_project_path(output_video: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::SourceInfo;
+    use blurcue_engine::runtime::SourceInfo;
     use std::path::Path;
 
     fn source(path: &str) -> SourceInfo {

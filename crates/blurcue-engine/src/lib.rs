@@ -14,6 +14,7 @@ pub mod media_index;
 pub mod pipeline;
 pub mod preview;
 pub mod resources;
+pub mod runtime;
 pub mod settings;
 pub mod tracking;
 pub mod workers;

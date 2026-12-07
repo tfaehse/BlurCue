@@ -168,12 +168,12 @@ impl BlurCueApp {
             span.max(1)
         };
         let request = if forward {
-            crate::bridge::WalkRequestUi::Forward {
+            blurcue_engine::runtime::WalkRequestUi::Forward {
                 max_frames,
                 until_loss,
             }
         } else {
-            crate::bridge::WalkRequestUi::Backward {
+            blurcue_engine::runtime::WalkRequestUi::Backward {
                 max_frames,
                 until_loss,
             }
@@ -351,12 +351,12 @@ impl BlurCueApp {
         };
         let mut start_leg = |forward: bool, max_frames: u32| {
             let request = if forward {
-                crate::bridge::WalkRequestUi::Forward {
+                blurcue_engine::runtime::WalkRequestUi::Forward {
                     max_frames,
                     until_loss,
                 }
             } else {
-                crate::bridge::WalkRequestUi::Backward {
+                blurcue_engine::runtime::WalkRequestUi::Backward {
                     max_frames,
                     until_loss,
                 }
@@ -506,7 +506,7 @@ impl BlurCueApp {
             track,
             seed,
             rect,
-            crate::bridge::WalkRequestUi::SpanRetrack,
+            blurcue_engine::runtime::WalkRequestUi::SpanRetrack,
             true,
         ) {
             Ok(job) => {
@@ -788,7 +788,7 @@ impl BlurCueApp {
                 self.commit_edit(
                     EditCommand::RevertMaskToBox {
                         track,
-                        frame: bridge::frame_key_at(self.playhead),
+                        frame: frame_key_at(self.playhead),
                     },
                     "revert to box",
                 );

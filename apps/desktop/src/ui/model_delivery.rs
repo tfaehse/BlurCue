@@ -21,8 +21,8 @@
 use super::kit::{self, Icon};
 use super::tokens::{self, Palette};
 
-use crate::bridge::{DeliveryPhaseUi, PackDeliveryStatusUi};
 use blurcue_domain::{FrameIndex, FrameKey, NormalizedRect, TrackId};
+use blurcue_engine::runtime::{DeliveryPhaseUi, PackDeliveryStatusUi};
 
 // ---------------------------------------------------------------------------
 // Pending intent (deferred action)
@@ -40,7 +40,7 @@ pub enum PendingIntent {
         track: TrackId,
         seed: FrameIndex,
         rect: NormalizedRect,
-        request: crate::bridge::WalkRequestUi,
+        request: blurcue_engine::runtime::WalkRequestUi,
     },
     /// "Track both directions" awaiting pack installation: ONE operation —
     /// both walks start from the same box and frame after the install.

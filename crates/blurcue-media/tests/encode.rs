@@ -22,6 +22,7 @@ fn video_config(
         width,
         height,
         time_base,
+        nominal_fps: None,
         crf: 20,
         preset: "veryfast".to_string(),
         audio,

@@ -186,15 +186,21 @@ pub fn run_reviewed_export(
         ))
     })?;
 
+    let strip_audio = opts.settings.export.strip_audio;
+    let nominal_fps = video
+        .nominal_fps
+        .filter(|r| r.num > 0 && r.den > 0)
+        .map(|r| r.num as f32 / r.den as f32);
     let mut writer = blurcue_media::OutputWriter::create(
         &opts.output_video,
         blurcue_media::EncoderConfig {
             width: video.display_width,
             height: video.display_height,
             time_base: video.time_base,
+            nominal_fps,
             crf: opts.settings.export.video_crf,
             preset: opts.settings.export.video_preset.clone(),
-            audio: if reader.probe().audio_streams.is_empty() {
+            audio: if strip_audio || reader.probe().audio_streams.is_empty() {
                 blurcue_media::AudioMuxPlan::None
             } else {
                 let mut plans = Vec::new();
@@ -219,10 +225,12 @@ pub fn run_reviewed_export(
             break Err(EngineError::Cancelled);
         }
         for pkt in reader.take_audio_packets() {
-            writer
-                .write_audio_packet(&pkt, pkt.pts)
-                .map_err(EngineError::from)?;
-            audio_written += 1;
+            if !strip_audio {
+                writer
+                    .write_audio_packet(&pkt, pkt.pts)
+                    .map_err(EngineError::from)?;
+                audio_written += 1;
+            }
         }
         match reader.next_video() {
             Ok(Some(frame)) => {
@@ -249,7 +257,19 @@ pub fn run_reviewed_export(
                 }
                 frames_written += 1;
             }
-            Ok(None) => break Ok(()),
+            Ok(None) => {
+                // Drain any trailing audio packets buffered while demuxing to
+                // video EOF so the tail of the audio track is never truncated.
+                if !strip_audio {
+                    for pkt in reader.take_audio_packets() {
+                        writer
+                            .write_audio_packet(&pkt, pkt.pts)
+                            .map_err(EngineError::from)?;
+                        audio_written += 1;
+                    }
+                }
+                break Ok(());
+            }
             Err(e) => break Err(EngineError::Media(e)),
         }
     };

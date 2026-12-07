@@ -224,9 +224,28 @@ impl OutputWriter {
             finalized: false,
         };
 
-        // SAFETY: fmt + pb valid; no options dict.
+        // Enable +faststart for ISO BMFF / QuickTime containers so the moov
+        // atom is relocated to the start of the file for instant web/mobile
+        // playback and streaming.
+        let wants_faststart = setup
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "mp4" | "m4v" | "mov" | "3gp" | "3g2" | "mj2"
+                )
+            });
+        // SAFETY: fmt + pb valid; opts is null or a valid AVDictionary freed
+        // immediately after avformat_write_header.
         unsafe {
-            let rc = ffi::avformat_write_header(fmt, std::ptr::null_mut());
+            let mut opts: *mut ffi::AVDictionary = std::ptr::null_mut();
+            if wants_faststart {
+                ffi::av_dict_set(&mut opts, c"movflags".as_ptr(), c"+faststart".as_ptr(), 0);
+            }
+            let rc = ffi::avformat_write_header(fmt, &mut opts);
+            ffi::av_dict_free(&mut opts);
             if rc < 0 {
                 return Err(ffi::ff_err(rc));
             }

@@ -32,6 +32,20 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Opens a lightweight read-only WAL connection directly against `path`
+    /// without copying the database into memory. Ideal for short-lived point
+    /// reads (such as compositing one preview frame); drop promptly so file
+    /// swaps on Windows are never blocked. For long-running exports that must
+    /// pin one revision across concurrent edits, use [`ProjectDocument::snapshot`].
+    pub fn open_read_only(path: &Path) -> ProjectResult<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(5_000))?;
+        Ok(Self { conn })
+    }
+
     /// Head revision at the moment the snapshot was pinned.
     pub fn head_revision(&self) -> ProjectResult<RevisionId> {
         store::head_revision(&self.conn)

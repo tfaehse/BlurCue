@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use blurcue_domain::NormalizedRect;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -116,7 +116,7 @@ impl DetectorSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DetectorVariantChoice {
     /// Prefer RF-DETR Large 704; fall back to an installed Medium 576 or Nano 384.
     #[default]
@@ -158,7 +158,7 @@ impl DetectorVariantChoice {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ViewSchedule {
     FullFrameOnly,
     Auto {
@@ -185,7 +185,7 @@ impl From<ViewSchedule> for blurcue_inference::detector::ViewSchedule {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackingSettings {
     pub high_gate_distance: f32,
     pub low_gate_distance: f32,
@@ -193,7 +193,7 @@ pub struct TrackingSettings {
     pub min_hits: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackerVariantChoice {
     /// Prefer UETrack-B; fall back to an installed UETrack-S explicitly.
     #[default]
@@ -223,7 +223,7 @@ impl TrackerVariantChoice {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecoverySettings {
     pub enabled: bool,
     /// Bounded gap: recovery attempts stop after this many missed frames.
@@ -258,14 +258,25 @@ pub struct RenderSettings {
     pub review_overlays_default: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EffectChoice {
+    #[default]
     Blur,
     Pixelate,
     Blackout,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl EffectChoice {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EffectChoice::Blur => "Blur",
+            EffectChoice::Pixelate => "Pixelate",
+            EffectChoice::Blackout => "Blackout",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportSettings {
     pub also_save_project: bool,
     pub video_crf: u32,

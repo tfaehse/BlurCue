@@ -187,6 +187,23 @@ pub struct PackDeliveryStatus {
     pub error: Option<String>,
 }
 
+impl PackDeliveryStatus {
+    pub fn in_flight(&self) -> bool {
+        matches!(
+            self.phase,
+            DeliveryPhase::Downloading | DeliveryPhase::Verifying | DeliveryPhase::Activating
+        )
+    }
+
+    /// Progress fraction 0.0..=1.0 for in-flight phases.
+    pub fn progress(&self) -> Option<f32> {
+        if self.total_bytes == 0 || !self.in_flight() {
+            return None;
+        }
+        Some((self.done_bytes as f32 / self.total_bytes as f32).clamp(0.0, 1.0))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PackState {
     phase: DeliveryPhase,

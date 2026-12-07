@@ -1,10 +1,10 @@
-//! The ONNX-backed [`FrameDetector`]: pinned RF-DETR Nano session management,
-//! I/O contract validation and batch-one per-view execution.
+//! The ONNX-backed [`FrameDetector`]: verified RF-DETR session management,
+//! I/O contract validation, and per-view or dynamic-batch GPU execution.
 //!
-//! Batch size is fixed at 1 everywhere: the session input shape `[1, 3, 384,
-//! 384]` is validated before activation, and every scheduled view (full frame
-//! or tile) is its own run. Outputs must be exactly `dets` + `labels` (bbox
-//! only); any graph with a mask interface is rejected before activation.
+//! CPU and CoreML sessions run at batch size 1 per scheduled view; CUDA and
+//! TensorRT sessions with a dynamic batch axis may batch multiple views/frames
+//! up to `DetectorConfig::max_batch_size`. Outputs must be `dets` + `labels`
+//! (bbox only); any graph with a mask interface is rejected before activation.
 
 use std::path::Path;
 

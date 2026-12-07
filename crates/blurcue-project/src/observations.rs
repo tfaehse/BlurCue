@@ -857,6 +857,27 @@ pub(crate) fn observations_for_track(
     Ok(rows.into_iter().map(ObsRow::into_domain).collect())
 }
 
+/// All non-suppressed observations belonging to tracks other than `exclude`,
+/// fetched in one SQL pass (avoids N+1 per-track queries when planning a walk).
+pub(crate) fn observations_except_track(
+    conn: &Connection,
+    exclude: TrackId,
+) -> ProjectResult<Vec<Observation>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {OBS_COLS} FROM observations
+         WHERE track_id != ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM suppressions s
+               WHERE s.track_id = observations.track_id
+                 AND observations.frame_index BETWEEN s.from_frame AND s.to_frame)
+         ORDER BY frame_index, track_id"
+    ))?;
+    let rows = stmt
+        .query_map(params![exclude.0 as i64], read_obs_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().map(ObsRow::into_domain).collect())
+}
+
 /// True when the track has a user anchor (manual origin) strictly after
 /// `frame_index`. Used by SessionEnded handling: a later manual anchor keeps
 /// the track active.

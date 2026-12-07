@@ -244,6 +244,12 @@ pub(crate) fn run_project_analysis(
     staged.finish_generation()?;
     drop(staged);
 
+    // Link fragmented interior tracklets BEFORE backward backfill so backfill
+    // only walks genuine unlinked beginnings and never blocks merges.
+    if !cancel.is_cancelled() {
+        crate::pipeline::offline_refine::run_tracklet_linking(project_path, cancel.clone())?;
+    }
+
     if backfill.enabled && !cancel.is_cancelled() {
         let report = crate::pipeline::backfill::run_backward_backfill(
             project_path,
@@ -271,7 +277,7 @@ pub(crate) fn run_project_analysis(
     }
 
     if !cancel.is_cancelled() {
-        crate::pipeline::offline_refine::run_offline_refine(project_path, cancel)?;
+        crate::pipeline::offline_refine::run_bridge_and_smooth(project_path, cancel.clone())?;
     }
 
     Ok((generation, stats.frames_written))

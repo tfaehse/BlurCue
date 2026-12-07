@@ -192,6 +192,7 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
             frame.pixels.width() * 3,
         );
         let frame_key = FrameKey::new(source_id, FrameIndex(next_frame));
+        let mut frame_edits: Vec<EditCommand> = Vec::new();
         for row in rows.remove(&next_frame).expect("row for scheduled frame") {
             let request = MaskRefineRequest {
                 source: binding.path.clone(),
@@ -223,16 +224,17 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
                 receipt.boxes_kept_box += 1;
                 continue;
             };
+            frame_edits.push(EditCommand::AcceptMask {
+                track: row.track,
+                frame: frame_key,
+                mask,
+            });
+        }
+        if !frame_edits.is_empty() {
+            let count = frame_edits.len() as u64;
             let head = editor.head_revision()?;
-            editor.apply_edit(
-                EditCommand::AcceptMask {
-                    track: row.track,
-                    frame: frame_key,
-                    mask,
-                },
-                head,
-            )?;
-            receipt.boxes_masked += 1;
+            editor.apply_edits_batch(frame_edits, head)?;
+            receipt.boxes_masked += count;
         }
         receipt.frames_processed += 1;
         if let Some(p) = progress {

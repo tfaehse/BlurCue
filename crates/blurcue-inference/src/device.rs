@@ -396,14 +396,57 @@ fn apply_device_provider(
                 let mut detail = String::from("auto: ");
                 #[allow(unused_mut)]
                 let mut accelerated = false;
+                #[allow(unused_mut)]
+                let mut actual_provider = "CPUExecutionProvider".to_string();
                 #[cfg(feature = "cuda")]
                 if cuda_runtime_probe().0 {
-                    registered.push(
-                        ep::CUDA::default()
-                            .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
-                            .build(),
-                    );
-                    detail.push_str("CUDA preferred; ");
+                    let mut cuda_builder = ep::CUDA::default()
+                        .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+                        .with_tf32(true)
+                        .with_conv_max_workspace(true)
+                        .with_fuse_conv_bias(true)
+                        .with_prefer_nhwc(true);
+                    if let Ok(mib) = std::env::var("BLURCUE_CUDA_MEM_LIMIT_MIB")
+                        && let Ok(mib) = mib.trim().parse::<usize>()
+                        && mib > 0
+                    {
+                        cuda_builder = cuda_builder.with_memory_limit(mib * 1024 * 1024);
+                    }
+                    if std::env::var("BLURCUE_CUDA_GRAPH")
+                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false)
+                    {
+                        cuda_builder = cuda_builder.with_cuda_graph(true);
+                    }
+                    let cuda = cuda_builder.build();
+                    #[cfg(feature = "tensorrt")]
+                    if ep::TensorRT::is_available().unwrap_or(false) {
+                        let cache_dir = tensorrt_cache_dir();
+                        let _ = std::fs::create_dir_all(&cache_dir);
+                        let cache_str = cache_dir.to_string_lossy().into_owned();
+                        let trt = ep::TensorRT::default()
+                            .with_fp16(true)
+                            .with_layer_norm_fp32_fallback(true)
+                            .with_engine_cache(true)
+                            .with_engine_cache_path(&cache_str)
+                            .with_timing_cache(true)
+                            .with_timing_cache_path(&cache_str)
+                            .build();
+                        registered.push(trt);
+                        registered.push(cuda);
+                        actual_provider = "TensorrtExecutionProvider".to_string();
+                        detail.push_str("TensorRT + CUDA preferred; ");
+                    } else {
+                        registered.push(cuda);
+                        actual_provider = "CUDAExecutionProvider".to_string();
+                        detail.push_str("CUDA preferred (TF32, NHWC); ");
+                    }
+                    #[cfg(not(feature = "tensorrt"))]
+                    {
+                        registered.push(cuda);
+                        actual_provider = "CUDAExecutionProvider".to_string();
+                        detail.push_str("CUDA preferred (TF32, NHWC); ");
+                    }
                     accelerated = true;
                 }
                 // MEASURED AUTO DEFAULT (Apple silicon): generic sessions
@@ -427,6 +470,7 @@ fn apply_device_provider(
                 #[cfg(all(feature = "coreml", not(target_os = "macos")))]
                 if !accelerated && ep::CoreML::is_available().unwrap_or(false) {
                     registered.push(ep::CoreML::default().build());
+                    actual_provider = "CoreMLExecutionProvider".to_string();
                     detail.push_str("CoreML preferred; ");
                     accelerated = true;
                 }
@@ -451,11 +495,7 @@ fn apply_device_provider(
                     builder,
                     DeviceReport {
                         requested: choice,
-                        actual_provider: if accelerated {
-                            "accelerated (CUDA/CoreML ExecutionProvider)".into()
-                        } else {
-                            "CPUExecutionProvider".into()
-                        },
+                        actual_provider,
                         accelerated,
                         detail,
                     },

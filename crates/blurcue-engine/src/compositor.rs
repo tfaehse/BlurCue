@@ -133,11 +133,12 @@ fn shape_snapshot_bounds(
             Some((sx0, sy0, sx1, sy1))
         }
         RedactEffect::Blur { radius_px } => {
-            let r = radius_px.max(1);
-            let sx0 = rx0.saturating_sub(r);
-            let sy0 = ry0.saturating_sub(r);
-            let sx1 = rx1.saturating_add(r).min(width);
-            let sy1 = ry1.saturating_add(r).min(height);
+            let r_pass = blur_pass_radius(radius_px.max(1));
+            let pad = r_pass.saturating_mul(2);
+            let sx0 = rx0.saturating_sub(pad);
+            let sy0 = ry0.saturating_sub(pad);
+            let sx1 = rx1.saturating_add(pad).min(width);
+            let sy1 = ry1.saturating_add(pad).min(height);
             Some((sx0, sy0, sx1, sy1))
         }
     }
@@ -324,7 +325,135 @@ fn block_average(snap: &RoiSnapshot, bx0: u32, by0: u32, block: u32) -> [u8; 3] 
     [(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8]
 }
 
-/// True two-pass separable sliding-window box blur in O(1) per pixel.
+/// Per-pass radius for a two-pass box blur that matches the standard deviation
+/// of a single box blur of `radius_px` while eliminating boxy square artifacts.
+#[inline]
+fn blur_pass_radius(radius_px: u32) -> u32 {
+    ((radius_px.max(1) as f32) * std::f32::consts::FRAC_1_SQRT_2)
+        .round()
+        .max(1.0) as u32
+}
+
+/// One separable sliding-window box blur pass (H + V) over an RGB8 buffer of
+/// size `w × h` in O(1) per pixel, row-major for L1 cache locality.
+fn box_blur_once(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut horiz = vec![0f32; w * h * 3];
+    for y in 0..h {
+        let row_base = y * w * 3;
+        let w_right = r.min(w - 1);
+        let mut hsum = [0u32; 3];
+        let mut cnt = (w_right + 1) as f32;
+        for x in 0..=w_right {
+            let off = row_base + x * 3;
+            hsum[0] += src[off] as u32;
+            hsum[1] += src[off + 1] as u32;
+            hsum[2] += src[off + 2] as u32;
+        }
+        horiz[row_base] = hsum[0] as f32 / cnt;
+        horiz[row_base + 1] = hsum[1] as f32 / cnt;
+        horiz[row_base + 2] = hsum[2] as f32 / cnt;
+
+        for x in 1..w {
+            if x > r {
+                let off = row_base + (x - 1 - r) * 3;
+                hsum[0] -= src[off] as u32;
+                hsum[1] -= src[off + 1] as u32;
+                hsum[2] -= src[off + 2] as u32;
+                cnt -= 1.0;
+            }
+            if x + r < w {
+                let off = row_base + (x + r) * 3;
+                hsum[0] += src[off] as u32;
+                hsum[1] += src[off + 1] as u32;
+                hsum[2] += src[off + 2] as u32;
+                cnt += 1.0;
+            }
+            let out_off = row_base + x * 3;
+            horiz[out_off] = hsum[0] as f32 / cnt;
+            horiz[out_off + 1] = hsum[1] as f32 / cnt;
+            horiz[out_off + 2] = hsum[2] as f32 / cnt;
+        }
+    }
+
+    let mut dst = vec![0u8; w * h * 3];
+    let w_bot0 = r.min(h - 1);
+    let mut vsum = vec![[0f64; 3]; w];
+    for y in 0..=w_bot0 {
+        let row_off = y * w * 3;
+        for (acc, px) in vsum
+            .iter_mut()
+            .zip(horiz[row_off..row_off + w * 3].chunks_exact(3))
+        {
+            acc[0] += px[0] as f64;
+            acc[1] += px[1] as f64;
+            acc[2] += px[2] as f64;
+        }
+    }
+    let mut cnt = (w_bot0 + 1) as f64;
+    let inv_cnt0 = 1.0 / cnt;
+    for (x, acc) in vsum.iter().enumerate() {
+        let out_off = x * 3;
+        dst[out_off] = (acc[0] * inv_cnt0).round().clamp(0.0, 255.0) as u8;
+        dst[out_off + 1] = (acc[1] * inv_cnt0).round().clamp(0.0, 255.0) as u8;
+        dst[out_off + 2] = (acc[2] * inv_cnt0).round().clamp(0.0, 255.0) as u8;
+    }
+    for y in 1..h {
+        if y > r {
+            let row_off = (y - 1 - r) * w * 3;
+            for (acc, px) in vsum
+                .iter_mut()
+                .zip(horiz[row_off..row_off + w * 3].chunks_exact(3))
+            {
+                acc[0] -= px[0] as f64;
+                acc[1] -= px[1] as f64;
+                acc[2] -= px[2] as f64;
+            }
+            cnt -= 1.0;
+        }
+        if y + r < h {
+            let row_off = (y + r) * w * 3;
+            for (acc, px) in vsum
+                .iter_mut()
+                .zip(horiz[row_off..row_off + w * 3].chunks_exact(3))
+            {
+                acc[0] += px[0] as f64;
+                acc[1] += px[1] as f64;
+                acc[2] += px[2] as f64;
+            }
+            cnt += 1.0;
+        }
+        let inv_cnt = 1.0 / cnt;
+        let dst_row = y * w * 3;
+        for (x, acc) in vsum.iter().enumerate() {
+            let out_off = dst_row + x * 3;
+            dst[out_off] = (acc[0] * inv_cnt).round().clamp(0.0, 255.0) as u8;
+            dst[out_off + 1] = (acc[1] * inv_cnt).round().clamp(0.0, 255.0) as u8;
+            dst[out_off + 2] = (acc[2] * inv_cnt).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    dst
+}
+
+#[inline]
+fn blend_rgb(orig: [u8; 3], blurred: [u8; 3], alpha: f32) -> [u8; 3] {
+    let inv = 1.0 - alpha;
+    [
+        (orig[0] as f32 * inv + blurred[0] as f32 * alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (orig[1] as f32 * inv + blurred[1] as f32 * alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (orig[2] as f32 * inv + blurred[2] as f32 * alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Two-pass separable Gaussian-approximating blur with soft edge feathering.
 fn apply_separable_blur(
     frame: &mut FrameBuf,
     snap: &RoiSnapshot,
@@ -337,130 +466,57 @@ fn apply_separable_blur(
     let ry0 = rect.y.max(0) as u32;
     let rx1 = rect.right() as u32;
     let ry1 = rect.bottom() as u32;
-    let rw = (rx1 - rx0) as usize;
-    let sx0 = snap.x0;
-    let sx1 = snap.x0 + snap.w;
-    let sy0 = snap.y0;
-    let sy1 = snap.y0 + snap.h;
-    let row_count = (sy1 - sy0) as usize;
+    let r_pass = blur_pass_radius(r) as usize;
+    let sw = snap.w as usize;
+    let sh = snap.h as usize;
 
-    // Pass 1: horizontal sliding running sum over sy0..sy1 -> horiz[row_count * rw * 3].
-    let mut horiz = vec![0f32; row_count * rw * 3];
-    for fy in sy0..sy1 {
-        let local_y = (fy - sy0) as usize;
-        let w_left = rx0.saturating_sub(r).max(sx0);
-        let w_right = rx0.saturating_add(r).min(sx1 - 1);
-        let mut hsum = [0u32; 3];
-        let mut cnt = (w_right - w_left + 1) as f32;
-        for xx in w_left..=w_right {
-            let px = snap.read(xx, fy);
-            hsum[0] += px[0] as u32;
-            hsum[1] += px[1] as u32;
-            hsum[2] += px[2] as u32;
-        }
-        let row_base = local_y * rw * 3;
-        horiz[row_base] = hsum[0] as f32 / cnt;
-        horiz[row_base + 1] = hsum[1] as f32 / cnt;
-        horiz[row_base + 2] = hsum[2] as f32 / cnt;
+    // Two consecutive separable box blurs yield a smooth tent/Gaussian-like
+    // kernel without square high-contrast ringing.
+    let pass1 = box_blur_once(&snap.data, sw, sh, r_pass);
+    let blurred = box_blur_once(&pass1, sw, sh, r_pass);
 
-        for fx in (rx0 + 1)..rx1 {
-            let old_left = fx as i32 - 1 - r as i32;
-            if old_left >= sx0 as i32 {
-                let px = snap.read(old_left as u32, fy);
-                hsum[0] -= px[0] as u32;
-                hsum[1] -= px[1] as u32;
-                hsum[2] -= px[2] as u32;
-                cnt -= 1.0;
-            }
-            let new_right = fx + r;
-            if new_right < sx1 {
-                let px = snap.read(new_right, fy);
-                hsum[0] += px[0] as u32;
-                hsum[1] += px[1] as u32;
-                hsum[2] += px[2] as u32;
-                cnt += 1.0;
-            }
-            let out_off = row_base + (fx - rx0) as usize * 3;
-            horiz[out_off] = hsum[0] as f32 / cnt;
-            horiz[out_off + 1] = hsum[1] as f32 / cnt;
-            horiz[out_off + 2] = hsum[2] as f32 / cnt;
-        }
-    }
+    let rect_feather = (r / 4)
+        .clamp(2, 8)
+        .min(rx1.saturating_sub(rx0) / 4)
+        .min(ry1.saturating_sub(ry0) / 4);
 
-    // Pass 2: row-major vertical sliding running sum over horiz -> frame.
-    // Iterating rows outer and columns inner keeps both `horiz` reads and
-    // `frame` writes sequential in L1 cache and shares `inv_cnt` across the row.
-    let w_top0 = ry0.saturating_sub(r).max(sy0);
-    let w_bot0 = ry0.saturating_add(r).min(sy1 - 1);
-    let mut vsum = vec![[0f64; 3]; rw];
-    for yy in w_top0..=w_bot0 {
-        let row_off = (yy - sy0) as usize * rw * 3;
-        for (acc, px) in vsum
-            .iter_mut()
-            .zip(horiz[row_off..row_off + rw * 3].chunks_exact(3))
-        {
-            acc[0] += px[0] as f64;
-            acc[1] += px[1] as f64;
-            acc[2] += px[2] as f64;
-        }
-    }
-    let mut cnt = (w_bot0 - w_top0 + 1) as f64;
-    let inv_cnt0 = 1.0 / cnt;
-    for (dx, acc) in vsum.iter().enumerate() {
-        let fx = rx0 + dx as u32;
-        if shape_contains(mask, fx, ry0) && claim_pixel(&mut coverage, fx, ry0) {
-            frame.write(
-                fx,
-                ry0,
-                [
-                    (acc[0] * inv_cnt0).round().clamp(0.0, 255.0) as u8,
-                    (acc[1] * inv_cnt0).round().clamp(0.0, 255.0) as u8,
-                    (acc[2] * inv_cnt0).round().clamp(0.0, 255.0) as u8,
-                ],
-            );
-        }
-    }
-    for fy in (ry0 + 1)..ry1 {
-        let old_top = fy as i32 - 1 - r as i32;
-        if old_top >= sy0 as i32 {
-            let row_off = (old_top as u32 - sy0) as usize * rw * 3;
-            for (acc, px) in vsum
-                .iter_mut()
-                .zip(horiz[row_off..row_off + rw * 3].chunks_exact(3))
-            {
-                acc[0] -= px[0] as f64;
-                acc[1] -= px[1] as f64;
-                acc[2] -= px[2] as f64;
+    for fy in ry0..ry1 {
+        let local_y = (fy - snap.y0) as usize;
+        for fx in rx0..rx1 {
+            if !shape_contains(mask, fx, fy) || !claim_pixel(&mut coverage, fx, fy) {
+                continue;
             }
-            cnt -= 1.0;
-        }
-        let new_bot = fy + r;
-        if new_bot < sy1 {
-            let row_off = (new_bot - sy0) as usize * rw * 3;
-            for (acc, px) in vsum
-                .iter_mut()
-                .zip(horiz[row_off..row_off + rw * 3].chunks_exact(3))
-            {
-                acc[0] += px[0] as f64;
-                acc[1] += px[1] as f64;
-                acc[2] += px[2] as f64;
-            }
-            cnt += 1.0;
-        }
-        let inv_cnt = 1.0 / cnt;
-        for (dx, acc) in vsum.iter().enumerate() {
-            let fx = rx0 + dx as u32;
-            if shape_contains(mask, fx, fy) && claim_pixel(&mut coverage, fx, fy) {
-                frame.write(
-                    fx,
-                    fy,
-                    [
-                        (acc[0] * inv_cnt).round().clamp(0.0, 255.0) as u8,
-                        (acc[1] * inv_cnt).round().clamp(0.0, 255.0) as u8,
-                        (acc[2] * inv_cnt).round().clamp(0.0, 255.0) as u8,
-                    ],
-                );
-            }
+            let local_x = (fx - snap.x0) as usize;
+            let off = (local_y * sw + local_x) * 3;
+            let b = [blurred[off], blurred[off + 1], blurred[off + 2]];
+
+            let out = if mask.is_none() {
+                if rect_feather > 0 {
+                    let dist = (fx - rx0).min(rx1 - 1 - fx).min(fy - ry0).min(ry1 - 1 - fy);
+                    if dist < rect_feather {
+                        let alpha = (dist + 1) as f32 / (rect_feather + 1) as f32;
+                        blend_rgb(snap.read(fx, fy), b, alpha)
+                    } else {
+                        b
+                    }
+                } else {
+                    b
+                }
+            } else {
+                // Soft 1-px anti-aliasing along mask boundary pixels.
+                let is_edge = fx == 0
+                    || fy == 0
+                    || !shape_contains(mask, fx - 1, fy)
+                    || !shape_contains(mask, fx + 1, fy)
+                    || !shape_contains(mask, fx, fy - 1)
+                    || !shape_contains(mask, fx, fy + 1);
+                if is_edge {
+                    blend_rgb(snap.read(fx, fy), b, 0.65)
+                } else {
+                    b
+                }
+            };
+            frame.write(fx, fy, out);
         }
     }
 }

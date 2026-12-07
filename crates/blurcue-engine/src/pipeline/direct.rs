@@ -309,13 +309,7 @@ impl FrameAnalyzer for DirectAnalyzer {
 
     fn preferred_batch_size(&self) -> usize {
         let max_batch = self.settings.detector.max_batch_size.max(1) as usize;
-        if !self.settings.detector.roi_zoom_refine
-            && matches!(
-                self.settings.detector.view_schedule,
-                crate::settings::ViewSchedule::FullFrameOnly
-            )
-            && self.detector.can_batch_frames(max_batch)
-        {
+        if !self.settings.detector.roi_zoom_refine && self.detector.can_batch_frames(max_batch) {
             max_batch
         } else {
             1
@@ -663,7 +657,11 @@ fn run_direct_export_complete(
             crate::jobs::JobReceipt {
                 kind: crate::jobs::JobKind::DirectExport,
                 outputs: vec![opts.output_video.clone()],
-                output_sha256: vec![sha256_of(&opts.output_video)?],
+                output_sha256: if render_receipt.output_sha256.is_empty() {
+                    vec![sha256_of(&opts.output_video)?]
+                } else {
+                    render_receipt.output_sha256
+                },
                 frames_written: render_receipt.frames_written,
                 audio_packets_written: render_receipt.audio_packets_written,
                 revision: None,

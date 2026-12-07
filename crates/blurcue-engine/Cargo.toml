@@ -15,6 +15,7 @@ default = []
 # macOS Apple silicon. Neither is on by default: base builds stay
 # accelerator-free and CPU-startup remains fully functional.
 cuda = ["blurcue-inference/cuda"]
+tensorrt = ["blurcue-inference/tensorrt"]
 coreml = ["blurcue-inference/coreml"]
 
 [dependencies]

@@ -95,3 +95,5 @@ review_overlays_default = true
 also_save_project = false
 video_crf = 20
 video_preset = "veryfast"
+# Strip all source audio streams on export for audio privacy.
+strip_audio = false

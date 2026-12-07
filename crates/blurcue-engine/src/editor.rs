@@ -177,6 +177,16 @@ impl EditorSession {
             .map_err(to_engine_error)
     }
 
+    pub fn apply_edits_batch(
+        &mut self,
+        cmds: Vec<EditCommand>,
+        expected_base: RevisionId,
+    ) -> Result<ProjectEditOutcome, EngineError> {
+        self.doc
+            .apply_edits_batch(cmds, expected_base)
+            .map_err(to_engine_error)
+    }
+
     pub fn undo(&mut self, expected_base: RevisionId) -> Result<ProjectEditOutcome, EngineError> {
         self.doc.undo(expected_base).map_err(to_engine_error)
     }

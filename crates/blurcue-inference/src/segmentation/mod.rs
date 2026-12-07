@@ -320,9 +320,9 @@ impl EfficientSam {
             box_prompt_points(box_px, prepadded_w, prepadded_h, view.width, view.height);
         let coords_t = Tensor::from_array(([1usize, 2usize, 2usize], coords.to_vec()))?;
         let labels_t = Tensor::from_array(([1usize, 2usize], labels.to_vec()))?;
-        let emb_t = Tensor::from_array((
+        let emb_t = ort::value::TensorRef::from_array_view((
             [1usize, 256, EMBED_GRID as usize, EMBED_GRID as usize],
-            embedding.data.clone(),
+            embedding.data.as_slice(),
         ))?;
         let outputs = self.decoder.run(ort::inputs![
             "image_embeddings" => emb_t,

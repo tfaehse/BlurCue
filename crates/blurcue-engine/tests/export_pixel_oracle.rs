@@ -55,6 +55,7 @@ fn encode_clip(dest: &Path) {
             width: W,
             height: H,
             time_base: Rational::new(1, 30),
+            nominal_fps: Some(30.0),
             crf: 18,
             preset: "veryfast".to_string(),
             audio: AudioMuxPlan::None,

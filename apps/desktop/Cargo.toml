@@ -18,6 +18,7 @@ path = "src/main.rs"
 # targets macOS Apple silicon. Absence of runtime libraries keeps base startup
 # usable in CPU box mode.
 cuda = ["blurcue-engine/cuda"]
+tensorrt = ["blurcue-engine/tensorrt"]
 coreml = ["blurcue-engine/coreml"]
 
 [dependencies]

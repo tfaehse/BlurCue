@@ -281,6 +281,10 @@ pub struct ExportSettings {
     pub also_save_project: bool,
     pub video_crf: u32,
     pub video_preset: String,
+    /// When `true`, drop all source audio streams on export (useful for
+    /// privacy-sensitive footage where spoken audio must not be retained).
+    #[serde(default)]
+    pub strip_audio: bool,
 }
 
 impl Default for Settings {
@@ -330,6 +334,7 @@ impl Default for Settings {
                 also_save_project: false,
                 video_crf: 20,
                 video_preset: "veryfast".into(),
+                strip_audio: false,
             },
         }
     }
@@ -490,6 +495,7 @@ struct ExportFile {
     also_save_project: bool,
     video_crf: u32,
     video_preset: String,
+    strip_audio: bool,
 }
 
 impl Default for ExportFile {
@@ -499,6 +505,7 @@ impl Default for ExportFile {
             also_save_project: e.also_save_project,
             video_crf: e.video_crf,
             video_preset: e.video_preset,
+            strip_audio: e.strip_audio,
         }
     }
 }
@@ -594,6 +601,7 @@ impl Settings {
                 also_save_project: e.also_save_project,
                 video_crf: e.video_crf,
                 video_preset: e.video_preset,
+                strip_audio: e.strip_audio,
             };
         }
         Ok(s)

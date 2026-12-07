@@ -21,6 +21,10 @@ pub struct EncoderConfig {
     /// Encoder time base; output PTS passed to
     /// [`crate::OutputWriter::write_video`] are expressed in this time base.
     pub time_base: Rational,
+    /// Optional nominal frame rate (fps) used only to scale hardware-encoder
+    /// target bitrate so 60/120 fps clips are not bitrate-starved. Never used
+    /// for timestamps.
+    pub nominal_fps: Option<f32>,
     pub crf: u32,
     pub preset: String,
     pub audio: AudioMuxPlan,
@@ -113,11 +117,19 @@ fn open_h264_context(
         c.pix_fmt = ffi::AV_PIX_FMT_YUV420P;
         c.time_base = ffi::AVRational::new(config.time_base.num, config.time_base.den);
         // Target bitrate for bitrate-driven encoders (VideoToolbox, NVENC,
-        // QSV, libopenh264). At CRF 20 on 1080p (~2.07M px), ~8 Mbps gives
-        // crisp visual quality; scale with pixel area and 2^((20 - crf)/6).
+        // QSV, VAAPI, libopenh264). At CRF 20 on 1080p30 (~2.07M px), ~8 Mbps
+        // gives crisp visual quality; scale with pixel area, 2^((20 - crf)/6),
+        // and effective frame rate relative to 30 fps so 60/120 fps clips are
+        // not starved.
         let pixels = (config.width as f64) * (config.height as f64);
         let crf_factor = 2.0_f64.powf((20.0 - (config.crf.min(51) as f64)) / 6.0);
-        let target_bps = (pixels * 4.0 * crf_factor).clamp(500_000.0, 80_000_000.0) as i64;
+        let fps_factor = config
+            .nominal_fps
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| (f as f64 / 30.0).clamp(0.5, 4.0))
+            .unwrap_or(1.0);
+        let target_bps =
+            (pixels * 4.0 * crf_factor * fps_factor).clamp(500_000.0, 120_000_000.0) as i64;
         c.bit_rate = target_bps;
         if global_header {
             c.flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -205,7 +217,7 @@ impl VideoEncoder {
         } else if cfg!(target_os = "windows") {
             &[c"h264_nvenc", c"h264_amf", c"h264_qsv", c"h264_mf"]
         } else {
-            &[c"h264_nvenc", c"h264_qsv"]
+            &[c"h264_nvenc", c"h264_qsv", c"h264_vaapi"]
         };
 
         let mut ctx: *mut ffi::AVCodecContext = std::ptr::null_mut();

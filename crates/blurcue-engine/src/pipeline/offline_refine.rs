@@ -206,18 +206,26 @@ fn plan_tracklet_links(summaries: &[TrackletSummary]) -> Vec<(TrackId, TrackId)>
     links
 }
 
-/// Run offline tracklet linking + interior gap bridging on `project_path`.
+/// Run offline tracklet linking + interior gap bridging + smoothing on
+/// `project_path`.
 pub fn run_offline_refine(
     project_path: &Path,
     cancel: &CancelFlag,
 ) -> Result<OfflineRefineReport, EngineError> {
+    let merged_pairs = run_tracklet_linking(project_path, cancel.clone())?;
+    let mut report = run_bridge_and_smooth(project_path, cancel.clone())?;
+    report.merged_pairs = merged_pairs;
+    Ok(report)
+}
+
+/// Pass 1 of offline refinement: merge fragmented machine tracklets across
+/// short occlusions. Run this BEFORE backward backfill so backfill does not
+/// burn UETrack walks on interior tracklet fragments or block merges.
+pub fn run_tracklet_linking(project_path: &Path, cancel: CancelFlag) -> Result<usize, EngineError> {
     if cancel.is_cancelled() {
-        return Ok(OfflineRefineReport::default());
+        return Ok(0);
     }
     let mut doc = ProjectDocument::open(project_path)?;
-    let mut report = OfflineRefineReport::default();
-
-    // --- 1. Offline tracklet linking ----------------------------------------
     let tracks = doc.tracks()?;
     let mut summaries = Vec::new();
     for track in &tracks {
@@ -230,9 +238,10 @@ pub fn run_offline_refine(
     let links = plan_tracklet_links(&summaries);
     // Resolve chains A -> B -> C so B merges into A, then C merges into A.
     let mut canonical: HashMap<TrackId, TrackId> = HashMap::new();
+    let mut merged_pairs = 0usize;
     for (a, b) in links {
         if cancel.is_cancelled() {
-            return Ok(report);
+            return Ok(merged_pairs);
         }
         let mut target = a;
         while let Some(&parent) = canonical.get(&target) {
@@ -249,7 +258,7 @@ pub fn run_offline_refine(
         match doc.apply_edit(EditCommand::MergeTracks { target, source }, head) {
             Ok(_) => {
                 canonical.insert(source, target);
-                report.merged_pairs += 1;
+                merged_pairs += 1;
             }
             Err(e) => {
                 log::debug!(
@@ -260,6 +269,20 @@ pub fn run_offline_refine(
             }
         }
     }
+    Ok(merged_pairs)
+}
+
+/// Pass 2 of offline refinement: interior gap bridging + zero-phase RTS Kalman
+/// smoothing over machine-origin spans (including backfilled prefixes).
+pub fn run_bridge_and_smooth(
+    project_path: &Path,
+    cancel: CancelFlag,
+) -> Result<OfflineRefineReport, EngineError> {
+    if cancel.is_cancelled() {
+        return Ok(OfflineRefineReport::default());
+    }
+    let mut doc = ProjectDocument::open(project_path)?;
+    let mut report = OfflineRefineReport::default();
 
     // --- 2. Interior gap bridging -------------------------------------------
     let suppressions = doc.suppressions()?;

@@ -56,6 +56,9 @@ pub enum DockAction {
         from: u32,
         to: u32,
     },
+    /// 1-click privacy override: keep this entire track unblurred across the
+    /// whole clip (commits a single full-clip suppression, undoable).
+    ExcludeWholeTrack(TrackId),
     SplitAt(u32),
     /// Merge another track (`source`) into the currently selected track.
     MergeFrom(TrackId),
@@ -84,6 +87,10 @@ pub enum TrackFilter {
     #[default]
     AtPlayhead,
     All,
+    /// Tracks with stale coverage that blocks reviewed export.
+    Stale,
+    /// Manually created tracks.
+    Manual,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -221,6 +228,10 @@ pub struct DockData<'a> {
     /// Observation of the SELECTED track on the current frame.
     pub observation_here: Option<&'a Observation>,
     pub suppressions: &'a [Suppression],
+    /// Stale-coverage spans (used for the Stale triage filter chip).
+    pub stale: &'a [blurcue_domain::StaleSpan],
+    /// Indexed frame timestamps for formatting human-readable `m:ss` spans.
+    pub times: &'a [blurcue_domain::MediaTime],
     /// SAM capability (mask request disabled with a reason when absent).
     pub caps: &'a CapabilitiesUi,
     /// Mask refinement as a whole can be switched off in Settings
@@ -554,7 +565,9 @@ fn tracks_tab(
 ) -> Option<DockAction> {
     let mut action: Option<DockAction> = None;
 
-    ui.horizontal(|ui| {
+    let stale_tracks: std::collections::HashSet<TrackId> =
+        data.stale.iter().map(|s| s.track).collect();
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
         if kit::chip(
             ui,
@@ -568,6 +581,19 @@ fn tracks_tab(
         }
         if kit::chip(ui, p, "All", state.filter == TrackFilter::All).clicked() {
             state.filter = TrackFilter::All;
+        }
+        if kit::chip(ui, p, "Manual", state.filter == TrackFilter::Manual).clicked() {
+            state.filter = TrackFilter::Manual;
+        }
+        if !stale_tracks.is_empty() || state.filter == TrackFilter::Stale {
+            let stale_label = if stale_tracks.is_empty() {
+                "Stale".to_string()
+            } else {
+                format!("Stale ({})", stale_tracks.len())
+            };
+            if kit::chip(ui, p, &stale_label, state.filter == TrackFilter::Stale).clicked() {
+                state.filter = TrackFilter::Stale;
+            }
         }
     });
     search_field(ui, p, &mut state.search);
@@ -590,15 +616,22 @@ fn tracks_tab(
                 .get(&t.id)
                 .map(|(lo, hi)| data.playhead >= *lo && data.playhead <= *hi)
                 .unwrap_or(false),
+            TrackFilter::Stale => stale_tracks.contains(&t.id),
+            TrackFilter::Manual => t.is_manual(),
         })
         .filter(|t| {
             if search_q.is_empty() {
                 return true;
             }
             let class = data.class_map.name(t.class).unwrap_or("unknown");
-            format_track_label(class, t.id)
+            let matches_id = format_track_label(class, t.id)
                 .to_ascii_lowercase()
-                .contains(&search_q)
+                .contains(&search_q);
+            let matches_custom = t
+                .label
+                .as_deref()
+                .is_some_and(|l| l.to_ascii_lowercase().contains(&search_q));
+            matches_id || matches_custom
         })
         .collect();
 
@@ -725,9 +758,16 @@ fn track_row(
     };
     let name_w = galley.size().x;
     kit::paint_text(&painter, text_left, rect.center().y, galley, ink);
-    // The frame span as quiet mono figures, when there is room.
+    // The span as quiet mono figures (m:ss timecode when indexed, else frames).
     if let Some((from, to)) = span {
-        let text = format!("{from}–{to}");
+        let text = match (data.times.get(from as usize), data.times.get(to as usize)) {
+            (Some(t0), Some(t1)) => format!(
+                "{}–{}",
+                super::models::format_elapsed(t0.seconds_f64()),
+                super::models::format_elapsed(t1.seconds_f64())
+            ),
+            _ => format!("{from}–{to}"),
+        };
         let span_galley = painter.layout_no_wrap(
             text,
             egui::FontId::monospace(tokens::TEXT_META),
@@ -739,7 +779,9 @@ fn track_row(
         }
     }
 
-    if resp.clicked() {
+    if resp.double_clicked() {
+        action = Some(DockAction::JumpToTrack(track.id));
+    } else if resp.clicked() {
         action = Some(DockAction::Select(track.id));
     }
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::SelectableLabel, selected, label.clone()));
@@ -931,8 +973,7 @@ fn details_section(
                 });
         });
     });
-    // The frame exclusion and its shortcut (a keycap) on their own row: the
-    // three together did not fit the dock.
+    // Frame exclusion (with keycap) and 1-click whole-track "Keep unblurred".
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = tokens::SPACE_S;
         let exclude = kit::button(ui, "Exclude frame")
@@ -943,6 +984,13 @@ fn details_section(
             action = Some(DockAction::SuppressSpan { from: at, to: at });
         }
         kit::keycap(ui, p, "O");
+        let keep = kit::button(ui, "Keep unblurred")
+            .small()
+            .tooltip("Exclude this object across the entire clip (undoable)")
+            .ui(ui, p);
+        if keep.clicked() {
+            action = Some(DockAction::ExcludeWholeTrack(track.id));
+        }
     });
 
     // Less frequent annotation actions live behind ONE disclosure (the

@@ -18,6 +18,11 @@ impl BlurCueApp {
         }
         let top = self.dialog_stack.last().map(|(d, _)| *d);
         if let Some(dialog) = top {
+            if self.peek_active {
+                self.peek_active = false;
+                self.preview_redaction = !self.preview_redaction;
+                self.requested_image = None;
+            }
             // THE dialog owns input: Escape closes exactly the top entry —
             // even when one of its fields holds keyboard focus — and every
             // other key is swallowed so nothing edits the document.
@@ -32,7 +37,20 @@ impl BlurCueApp {
         // A focused text/numeric field owns the keyboard entirely (typing,
         // arrows, Enter); no global shortcut may act.
         if ctx.wants_keyboard_input() {
+            if self.peek_active {
+                self.peek_active = false;
+                self.preview_redaction = !self.preview_redaction;
+                self.requested_image = None;
+            }
             return;
+        }
+
+        // Hold-to-Peek (`\`): temporarily flip raw/redacted preview while held.
+        let backslash_down = ctx.input(|i| i.key_down(Key::Backslash) && !i.modifiers.command);
+        if backslash_down != self.peek_active {
+            self.peek_active = backslash_down;
+            self.preview_redaction = !self.preview_redaction;
+            self.requested_image = None;
         }
 
         // Read all inputs in one immutable pass, then mutate.
@@ -40,6 +58,8 @@ impl BlurCueApp {
             space,
             right,
             left,
+            up,
+            down,
             comma,
             period,
             delete,
@@ -54,6 +74,8 @@ impl BlurCueApp {
             o,
             r,
             h,
+            n,
+            question,
             tab,
             home,
             end,
@@ -64,11 +86,14 @@ impl BlurCueApp {
             escape,
             cmd,
             shift,
+            alt,
         ) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Space),
                 i.key_pressed(Key::ArrowRight),
                 i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::Comma),
                 i.key_pressed(Key::Period),
                 i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
@@ -83,6 +108,9 @@ impl BlurCueApp {
                 i.key_pressed(Key::O),
                 i.key_pressed(Key::R),
                 i.key_pressed(Key::H),
+                i.key_pressed(Key::N),
+                i.key_pressed(Key::Questionmark)
+                    || (i.key_pressed(Key::Slash) && i.modifiers.shift),
                 i.key_pressed(Key::Tab),
                 i.key_pressed(Key::Home),
                 i.key_pressed(Key::End),
@@ -95,16 +123,61 @@ impl BlurCueApp {
                 // shortcut convention (egui's `ctrl` is the physical Ctrl).
                 i.modifiers.command,
                 i.modifiers.shift,
+                i.modifiers.alt,
             )
         });
         if space {
             self.toggle_play();
         }
-        if right || period {
-            self.step(if shift && right { 10 } else { 1 });
+        // Precision nudging: Alt+Arrows moves the selected box by 1 px
+        // (Shift+Alt+Arrows by 5 px) on the displayed frame.
+        if alt && !cmd && (left || right || up || down) {
+            if let Some(track) = self.selected {
+                let frame = self.edit_frame();
+                if let Some(obs) = self
+                    .observations_here()
+                    .iter()
+                    .find(|o| o.track == track)
+                    .cloned()
+                {
+                    let (dw, dh) = self
+                        .source_info()
+                        .map(|s| {
+                            (
+                                s.display_width.max(1) as f32,
+                                s.display_height.max(1) as f32,
+                            )
+                        })
+                        .unwrap_or((1920.0, 1080.0));
+                    let px_step = if shift { 5.0 } else { 1.0 };
+                    let dx = ((right as i32 - left as i32) as f32) * px_step / dw;
+                    let dy = ((down as i32 - up as i32) as f32) * px_step / dh;
+                    let nx = (obs.rect.x + dx).clamp(0.0, (1.0 - obs.rect.w).max(0.0));
+                    let ny = (obs.rect.y + dy).clamp(0.0, (1.0 - obs.rect.h).max(0.0));
+                    if let Ok(rect) = NormalizedRect::new(nx, ny, obs.rect.w, obs.rect.h) {
+                        self.commit_edit(
+                            EditCommand::SetObservationRect { track, frame, rect },
+                            "Box nudged",
+                        );
+                    }
+                }
+            }
+        } else {
+            if right || period {
+                self.step(if shift && right { 10 } else { 1 });
+            }
+            if left || (comma && !cmd) {
+                self.step(if shift && left { -10 } else { -1 });
+            }
         }
-        if left || (comma && !cmd) {
-            self.step(if shift && left { -10 } else { -1 });
+        // N / Shift+N: jump to next/previous stale span (or object entrance).
+        if n && !cmd {
+            self.jump_issue(!shift);
+        }
+        // ?: open the keyboard shortcuts cheatsheet.
+        if question && !cmd {
+            self.show_shortcuts = true;
+            self.push_dialog(OwnedDialog::Shortcuts, self.ctx_focus());
         }
         if home && !cmd {
             self.set_playhead(0);
@@ -271,6 +344,7 @@ impl BlurCueApp {
             OwnedDialog::MaskPreview => self.mask_preview.is_some(),
             OwnedDialog::Relink => self.relink.is_some(),
             OwnedDialog::Diagnostics => self.show_diagnostics,
+            OwnedDialog::Shortcuts => self.show_shortcuts,
         });
     }
 
@@ -326,6 +400,7 @@ impl BlurCueApp {
             OwnedDialog::MaskPreview => self.discard_mask_preview(),
             OwnedDialog::Relink => self.relink = None,
             OwnedDialog::Diagnostics => self.show_diagnostics = false,
+            OwnedDialog::Shortcuts => self.show_shortcuts = false,
         }
         // Restore focus to the recorded opener (a vanished widget simply
         // does not take focus; the canvas is the fallback).
@@ -431,6 +506,30 @@ impl BlurCueApp {
                         if item(ui, "Open project…", String::new()) {
                             self.open_project_dialog();
                         }
+                        if !self.recent_projects.is_empty() {
+                            let recents = self.recent_projects.clone();
+                            ui.menu_button("Open recent", |ui| {
+                                for path in &recents {
+                                    let name = path
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| path.display().to_string());
+                                    if ui
+                                        .button(name)
+                                        .on_hover_text(path.display().to_string())
+                                        .clicked()
+                                    {
+                                        self.open_project_at(path);
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Clear recent").clicked() {
+                                    self.clear_recent_projects();
+                                    ui.close();
+                                }
+                            });
+                        }
                         ui.separator();
                         if item(ui, "Save", String::new()) {
                             // The project document writes transactionally on
@@ -463,6 +562,103 @@ impl BlurCueApp {
                         if item(ui, "Diagnostics…", String::new()) {
                             self.show_diagnostics = true;
                             self.push_dialog(OwnedDialog::Diagnostics, self.ctx_focus());
+                        }
+                    });
+                    ui.menu_button("Edit", |ui| {
+                        let has_doc = self.project.is_some();
+                        let has_sel = self.selected.is_some();
+                        if ui
+                            .add_enabled(
+                                has_doc,
+                                egui::Button::new("Undo").shortcut_text(key(cmd, egui::Key::Z)),
+                            )
+                            .clicked()
+                        {
+                            self.undo();
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                has_doc,
+                                egui::Button::new("Redo")
+                                    .shortcut_text(key(cmd | egui::Modifiers::SHIFT, egui::Key::Z)),
+                            )
+                            .clicked()
+                        {
+                            self.redo();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                has_sel,
+                                egui::Button::new("Exclude object on current frame")
+                                    .shortcut_text(key(egui::Modifiers::NONE, egui::Key::O)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(track) = self.selected {
+                                let at = self.edit_frame().index;
+                                let span = FrameSpan::new(at, at);
+                                self.commit_edit(
+                                    EditCommand::SuppressSpan { track, span },
+                                    "Frame excluded",
+                                );
+                            }
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                has_sel,
+                                egui::Button::new("Keep object unblurred (whole clip)"),
+                            )
+                            .clicked()
+                        {
+                            if let Some(track) = self.selected {
+                                self.apply_dock_action(DockAction::ExcludeWholeTrack(track));
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                has_sel,
+                                egui::Button::new("Delete box on current frame")
+                                    .shortcut_text(key(egui::Modifiers::NONE, egui::Key::Delete)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(track) = self.selected {
+                                let frame = self.edit_frame();
+                                self.commit_edit(
+                                    EditCommand::DeleteObservation { track, frame },
+                                    "Box removed",
+                                );
+                            }
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                has_sel,
+                                egui::Button::new("Delete entire object")
+                                    .shortcut_text(key(egui::Modifiers::SHIFT, egui::Key::Delete)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(track) = self.selected {
+                                self.commit_edit(
+                                    EditCommand::DeleteTrack { track },
+                                    "Object deleted",
+                                );
+                                self.selected = None;
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        if item(ui, "Keyboard shortcuts…", "?".into()) {
+                            self.show_shortcuts = true;
+                            self.push_dialog(OwnedDialog::Shortcuts, self.ctx_focus());
+                            ui.close();
                         }
                     });
                     ui.menu_button("View", |ui| {
@@ -534,6 +730,7 @@ impl BlurCueApp {
         self.export_dialog.blur_radius_px = settings.render.blur_radius_px;
         self.export_dialog.pixelate_block_px = settings.render.pixelate_block_px;
         self.export_dialog.crf = settings.export.video_crf;
+        self.export_dialog.strip_audio = settings.export.strip_audio;
         // The saved requested device is the export dialog's default (the
         // dialog keeps its own per-export override).
         self.export_dialog.device = settings.device;
@@ -554,6 +751,7 @@ impl BlurCueApp {
             .unwrap_or_else(|| std::path::PathBuf::from(format!("{stem}.blurcue")));
         match self.bridge.create_project_for_video(video, &project_path) {
             Ok(info) => {
+                self.record_recent_project(&project_path);
                 self.reset_view_state();
                 self.refresh();
                 self.toast(

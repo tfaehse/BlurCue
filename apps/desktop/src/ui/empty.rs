@@ -24,6 +24,8 @@ pub enum EmptyAction {
     SelectDetectorVariant(DetectorVariantUi),
     /// Download all missing core model packs (selected detector + UETrack-B + SAM-L0).
     DownloadCoreModels(Vec<String>),
+    /// Open a recently used `.blurcue` project from the welcome screen.
+    OpenRecent(std::path::PathBuf),
     /// Open Settings directly to Models & device.
     OpenModelSettings,
 }
@@ -117,6 +119,7 @@ pub fn show(
     caps: &CapabilitiesUi,
     detector_variant: DetectorVariantUi,
     delivery_statuses: &[PackDeliveryStatusUi],
+    recent: &[std::path::PathBuf],
 ) -> Option<EmptyAction> {
     let mut action = dropped;
     let available = ui.available_rect_before_wrap();
@@ -131,7 +134,7 @@ pub fn show(
         // on changes; that frame asks to be laid out again, so the pass is
         // never shown: not in the picture, and not to assistive technology,
         // which would otherwise find every control in the column twice.
-        let signature = TextHeight::signature(ui.ctx(), available, &models);
+        let signature = TextHeight::signature(ui.ctx(), available, &models, recent.len());
         let text_h = match ui
             .ctx()
             .data(|d| d.get_temp::<TextHeight>(text_height_id()))
@@ -147,7 +150,7 @@ pub fn show(
                         .sizing_pass()
                         .invisible()
                         .max_rect(column),
-                    |ui| text_block(ui, p, &models, TEXT_W, egui::Align::LEFT, &mut None),
+                    |ui| text_block(ui, p, &models, recent, TEXT_W, egui::Align::LEFT, &mut None),
                 );
                 let height = measured.response.rect.height();
                 ui.ctx().data_mut(|d| {
@@ -177,6 +180,7 @@ pub fn show(
             &mut column,
             p,
             &models,
+            recent,
             TEXT_W,
             egui::Align::LEFT,
             &mut action,
@@ -209,6 +213,7 @@ pub fn show(
                 ui,
                 p,
                 &models,
+                recent,
                 STACKED_TEXT_W,
                 egui::Align::Center,
                 &mut action,
@@ -249,7 +254,7 @@ fn text_height_id() -> egui::Id {
 /// height.
 #[derive(Clone, Copy, PartialEq)]
 struct TextHeight {
-    for_inputs: (u32, bool, usize, u32),
+    for_inputs: (u32, bool, usize, usize, u32),
     height: f32,
 }
 
@@ -258,11 +263,13 @@ impl TextHeight {
         ctx: &egui::Context,
         available: Rect,
         models: &ModelStatus,
-    ) -> (u32, bool, usize, u32) {
+        recent_len: usize,
+    ) -> (u32, bool, usize, usize, u32) {
         (
             available.width().to_bits(),
             models.missing.is_empty(),
             models.in_flight.len(),
+            recent_len.min(5),
             ctx.pixels_per_point().to_bits(),
         )
     }
@@ -297,6 +304,7 @@ fn text_block(
     ui: &mut egui::Ui,
     p: &Palette,
     models: &ModelStatus,
+    recent: &[std::path::PathBuf],
     width: f32,
     align: egui::Align,
     action: &mut Option<EmptyAction>,
@@ -342,6 +350,31 @@ fn text_block(
         "Or drop a video or a BlurCue project anywhere",
         p,
     ));
+
+    if !recent.is_empty() {
+        ui.add_space(tokens::SPACE_L);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width.min(360.0), 0.0),
+            Layout::top_down(align),
+            |ui| {
+                kit::section_label(ui, p, "Recent projects");
+                for path in recent.iter().take(5) {
+                    let name = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    let resp = kit::button(ui, name)
+                        .small()
+                        .style(ButtonStyle::Quiet)
+                        .tooltip(path.display().to_string())
+                        .ui(ui, p);
+                    if resp.clicked() {
+                        *action = Some(EmptyAction::OpenRecent(path.clone()));
+                    }
+                }
+            },
+        );
+    }
 
     ui.add_space(tokens::SPACE_XL);
 
@@ -540,6 +573,7 @@ mod tests {
                         None,
                         &caps,
                         DetectorVariantUi::Auto,
+                        &[],
                         &[],
                     );
                 });

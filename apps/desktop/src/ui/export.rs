@@ -56,9 +56,11 @@ pub struct ExportDialogState {
     pub blur_radius_px: u32,
     pub pixelate_block_px: u32,
     pub crf: u32,
+    pub strip_audio: bool,
     pub device: DeviceChoiceUi,
     // Job runtime state.
     pub running_job: Option<u64>,
+    pub started_at: Option<std::time::Instant>,
     pub progress_completed: u64,
     pub progress_total: Option<u64>,
     pub receipt: Option<JobReceiptUi>,
@@ -90,8 +92,10 @@ impl Default for ExportDialogState {
             blur_radius_px: 24,
             pixelate_block_px: 24,
             crf: 20,
+            strip_audio: false,
             device: DeviceChoiceUi::Auto,
             running_job: None,
+            started_at: None,
             progress_completed: 0,
             progress_total: None,
             receipt: None,
@@ -108,6 +112,7 @@ impl ExportDialogState {
     pub fn close(&mut self) {
         self.open = false;
         self.running_job = None;
+        self.started_at = None;
         self.receipt = None;
         self.error = None;
         self.progress_completed = 0;
@@ -492,6 +497,15 @@ pub fn show(
                         EffectUi::Blackout => {}
                     }
                     number_row(ui, "Video quality (CRF)", &mut state.crf, 0..=51);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(
+                            !job_running,
+                            egui::Checkbox::new(&mut state.strip_audio, "Mute / strip audio"),
+                        )
+                        .on_hover_text(
+                            "Omit all source audio streams from the exported file for audio privacy",
+                        );
+                    });
 
                     // --- device (direct mode only) ---------------------------------------------
                     if mode == ExportMode::Direct {
@@ -604,9 +618,21 @@ pub fn show(
                 match state.progress_total {
                     Some(total) if total > 0 => {
                         let frac = state.progress_completed as f32 / total as f32;
+                        let eta_suffix = state
+                            .started_at
+                            .and_then(|t| {
+                                super::jobs::format_eta(
+                                    state.progress_completed,
+                                    Some(total),
+                                    t.elapsed().as_secs_f64(),
+                                    "frames",
+                                )
+                            })
+                            .map(|eta| format!(" · {eta}"))
+                            .unwrap_or_default();
                         ui.add(
                             egui::ProgressBar::new(frac.clamp(0.0, 1.0)).text(format!(
-                                "{total} / {} frames",
+                                "{} / {total} frames{eta_suffix}",
                                 state.progress_completed
                             )),
                         );
@@ -665,6 +691,7 @@ fn build_request(
     settings.render.blur_radius_px = state.blur_radius_px;
     settings.render.pixelate_block_px = state.pixelate_block_px;
     settings.export.video_crf = state.crf;
+    settings.export.strip_audio = state.strip_audio;
     ExportRequest {
         mode,
         output_video: PathBuf::from(state.output_video.trim()),

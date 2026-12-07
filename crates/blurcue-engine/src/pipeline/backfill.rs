@@ -379,8 +379,16 @@ fn build_track_plan(
         return None; // beginning already covered
     }
 
+    // Only copy other-track boxes within the candidate's backward window
+    // (0..=seed_frame, or capped by max_frames_per_track) instead of cloning
+    // the entire video's boxes for every track.
+    let min_frame = if options.max_frames_per_track > 0 {
+        seed_frame.saturating_sub(options.max_frames_per_track)
+    } else {
+        0
+    };
     let mut others: BTreeMap<u32, Vec<OtherTrackBox>> = BTreeMap::new();
-    for (&frame, boxes) in all_boxes {
+    for (&frame, boxes) in all_boxes.range(min_frame..=seed_frame) {
         let filtered: Vec<OtherTrackBox> = boxes
             .iter()
             .filter(|b| b.track != track.id)

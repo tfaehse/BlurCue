@@ -358,6 +358,7 @@ pub fn run_offline_refine(
                         blurcue_domain::ObservationOrigin::Detection
                             | blurcue_domain::ObservationOrigin::Recovery
                             | blurcue_domain::ObservationOrigin::Interpolated
+                            | blurcue_domain::ObservationOrigin::Propagation
                     )
             };
             if !is_smoothable(&obs[span_start]) {

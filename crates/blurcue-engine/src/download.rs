@@ -243,8 +243,9 @@ pub struct DeliveryService {
     /// Injectable disk-space probe (tests substitute a fake).
     free_probe: Mutex<FreeProbe>,
     /// Injectable fetch entry point (tests substitute a local server);
-    /// production uses ureq over https.
-    fetcher: Mutex<Fetcher>,
+    /// production uses ureq over https. Wrapped in `Arc` so worker threads
+    /// clone the handle and drop the mutex before blocking network I/O.
+    fetcher: Mutex<Arc<Fetcher>>,
 }
 
 impl DeliveryService {
@@ -265,7 +266,7 @@ impl DeliveryService {
             events: Mutex::new(Vec::new()),
             cancel_flags: Mutex::new(HashMap::new()),
             free_probe: Mutex::new(Box::new(free_bytes)),
-            fetcher: Mutex::new(Box::new(fetch_to_file)),
+            fetcher: Mutex::new(Arc::new(Box::new(fetch_to_file))),
         }
     }
 
@@ -279,7 +280,7 @@ impl DeliveryService {
     /// fixture server; `#[doc(hidden)]`).
     #[doc(hidden)]
     pub fn set_fetcher(&self, fetcher: Fetcher) {
-        *self.fetcher.lock().expect("lock") = fetcher;
+        *self.fetcher.lock().expect("lock") = Arc::new(fetcher);
     }
 
     pub fn catalog(&self) -> &ModelCatalog {
@@ -349,12 +350,16 @@ impl DeliveryService {
             pack_id: pack_id.to_owned(),
         };
         let pack = pack.clone();
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name(format!("delivery-{pack_id}"))
             .spawn(move || {
                 service_state.run(&pack, cancel);
             })
-            .map_err(|e| DeliveryError::Incompatible(format!("worker spawn: {e}")))?;
+        {
+            self.cancel_flags.lock().expect("lock").remove(pack_id);
+            self.state.lock().expect("lock").remove(pack_id);
+            return Err(DeliveryError::Incompatible(format!("worker spawn: {e}")));
+        }
         Ok(())
     }
 
@@ -466,6 +471,7 @@ impl StateHandle {
         if let Err(e) = std::fs::create_dir_all(&staging_root) {
             self.fail(
                 pack,
+                &staging_root,
                 "stage",
                 format!(
                     "cannot create staging directory {}: {e}",
@@ -486,7 +492,7 @@ impl StateHandle {
             let rel = match installed_rel_path(pack, &file.path) {
                 Ok(rel) => rel,
                 Err(e) => {
-                    self.fail(pack, "path", e, &cancel);
+                    self.fail(pack, &staging_root, "path", e, &cancel);
                     return;
                 }
             };
@@ -495,6 +501,7 @@ impl StateHandle {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     self.fail(
                         pack,
+                        &staging_root,
                         "stage",
                         format!("cannot create {}: {e}", parent.display()),
                         &cancel,
@@ -509,22 +516,22 @@ impl StateHandle {
             loop {
                 attempt += 1;
                 let url = file.url.clone();
-                let fetcher = self.state.fetcher.lock().expect("lock");
-                let mut chunk_events: Vec<DeliveryEvent> = Vec::new();
+                // Clone Arc and drop the mutex BEFORE blocking network I/O so
+                // concurrent pack downloads never serialize or deadlock.
+                let fetcher = self.state.fetcher.lock().expect("lock").clone();
+                let mut last_reported = 0u64;
                 let mut report_chunk = |cumulative: u64| {
-                    chunk_events.push(DeliveryEvent::FileProgress {
-                        pack_id: self.pack_id.clone(),
-                        file: rel.clone(),
-                        done: done_total + cumulative,
-                        total: pack.total_bytes,
-                    });
+                    if cumulative.saturating_sub(last_reported) >= 256 * 1024 || cumulative == 0 {
+                        last_reported = cumulative;
+                        self.state.set_progress(
+                            pack_id,
+                            done_total + cumulative,
+                            Some(rel.clone()),
+                        );
+                    }
                 };
                 let report_chunk = &mut report_chunk as &mut dyn FnMut(u64);
                 let result = fetcher(&url, &dst, &cancel, report_chunk);
-                drop(fetcher);
-                for event in chunk_events {
-                    self.state.push_event(event);
-                }
                 match result {
                     Ok(bytes) => {
                         received = bytes;
@@ -538,6 +545,7 @@ impl StateHandle {
                         if attempt >= FILE_ATTEMPTS {
                             self.fail(
                                 pack,
+                                &staging_root,
                                 "download",
                                 format!("{} failed after {attempt} attempts: {e}", file.path),
                                 &cancel,
@@ -559,6 +567,7 @@ impl StateHandle {
                 Err(e) => {
                     self.fail(
                         pack,
+                        &staging_root,
                         "verify",
                         format!("{}: cannot hash received file: {e}", file.path),
                         &cancel,
@@ -570,6 +579,7 @@ impl StateHandle {
                 let _ = std::fs::remove_file(&dst);
                 self.fail(
                     pack,
+                    &staging_root,
                     "verify",
                     format!(
                         "{}: received bytes do not match the signed digest \
@@ -584,6 +594,7 @@ impl StateHandle {
                 let _ = std::fs::remove_file(&dst);
                 self.fail(
                     pack,
+                    &staging_root,
                     "verify",
                     format!(
                         "{}: received {received} bytes, the catalog declares {}",
@@ -619,7 +630,7 @@ impl StateHandle {
                 .map_err(|e| e.to_string()),
         };
         if let Err(e) = verify_result {
-            self.fail(pack, "verify", e, &cancel);
+            self.fail(pack, &staging_root, "verify", e, &cancel);
             return;
         }
 
@@ -644,25 +655,28 @@ impl StateHandle {
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&staging_root);
-                self.fail(pack, "activate", e, &cancel);
+                self.fail(pack, &staging_root, "activate", e, &cancel);
             }
         }
     }
 
-    fn fail(&self, pack: &CatalogPack, stage: &'static str, message: String, cancel: &AtomicBool) {
+    fn fail(
+        &self,
+        pack: &CatalogPack,
+        staging_root: &Path,
+        stage: &'static str,
+        message: String,
+        cancel: &AtomicBool,
+    ) {
         // A cancel request that raced a failure still surfaces as Cancelled.
         if cancel.load(Ordering::SeqCst) {
-            self.cancelled(pack, Path::new(""));
+            self.cancelled(pack, staging_root);
             return;
         }
-        // Remove staging debris for this pack (its id prefixes the dir name).
-        let staging_dir = resources::user_data_dir().join("staging/delivery");
-        if let Ok(entries) = std::fs::read_dir(&staging_dir) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with(&pack.id) {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
+        // Remove ONLY this attempt's staging directory (never scan by pack.id
+        // prefix, which would collide `"detection"` with `"detection-medium"`).
+        if !staging_root.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(staging_root);
         }
         self.state.set_outcome(
             &self.pack_id,
@@ -785,6 +799,7 @@ fn fetch_to_file(
 ) -> Result<u64, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(CONNECT_TIMEOUT)
         .redirects(4)
         .build();
     let response = agent.get(url).call().map_err(|e| match e {

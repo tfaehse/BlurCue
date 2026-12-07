@@ -428,6 +428,10 @@ impl ByteTracker {
         // faint/distant faces & plates without admitting 1-frame noise).
         for cand in &mut self.low_candidates {
             cand.motion.predict();
+            if camera_shift.0 != 0.0 || camera_shift.1 != 0.0 {
+                cand.motion
+                    .apply_camera_shift(camera_shift.0, camera_shift.1);
+            }
         }
         let mut cand_matched = vec![false; self.low_candidates.len()];
         let mut new_candidates = Vec::new();
@@ -639,19 +643,25 @@ impl ByteTracker {
     }
 
     /// Engine-initiated retirement (failed recovery, user action). The ID is
-    /// removed; no automatic relinking ever happens afterwards.
-    pub fn end_track(&mut self, session_track: u64, frame: FrameIndex, reason: EndReason) -> bool {
+    /// removed; no automatic relinking ever happens afterwards. Returns the
+    /// [`TrackEnd`] event so the caller can persist `SessionEnded`.
+    pub fn end_track(
+        &mut self,
+        session_track: u64,
+        frame: FrameIndex,
+        reason: EndReason,
+    ) -> Option<TrackEnd> {
         if let Some(pos) = self.tracks.iter().position(|t| t.id == session_track) {
             let t = &self.tracks[pos];
-            let _end = TrackEnd {
+            let end = TrackEnd {
                 session_track,
                 last_frame: t.last_frame.max(frame),
                 reason,
             };
             self.tracks.remove(pos);
-            return true;
+            return Some(end);
         }
-        false
+        None
     }
 
     /// Remove a track created THIS frame whose spawn was suppressed by

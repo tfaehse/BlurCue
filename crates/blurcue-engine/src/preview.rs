@@ -12,6 +12,7 @@
 //! always re-resolves geometry at the current revision and can never
 //! disagree with what an export of that revision renders.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use blurcue_domain::{FrameKey, RevisionId};
@@ -33,6 +34,10 @@ pub struct PreviewPixels {
     pub stride: u32,
 }
 
+/// Bounded LRU raw-frame cache capacity so same-frame edits, slider tweaks,
+/// undo/redo, and Raw/Preview toggles never re-seek or re-decode a GOP.
+const RAW_FRAME_CACHE_CAP: usize = 4;
+
 /// A preview session over one project document. Construct once per editor
 /// window; `frame()` seeks and composites on demand.
 pub struct PreviewSession {
@@ -45,6 +50,7 @@ pub struct PreviewSession {
     preloaded_times_len: usize,
     compositor: Compositor,
     settings: Settings,
+    raw_cache: VecDeque<(FrameKey, PreviewPixels)>,
 }
 
 impl PreviewSession {
@@ -66,6 +72,7 @@ impl PreviewSession {
             preloaded_times_len,
             compositor: Compositor::new(),
             settings,
+            raw_cache: VecDeque::with_capacity(RAW_FRAME_CACHE_CAP),
         })
     }
 
@@ -112,18 +119,34 @@ impl PreviewSession {
         self.frame_inner(key, &self.settings.clone())
     }
 
-    fn raw(&mut self, key: FrameKey) -> Result<PreviewPixels, EngineError> {
+    fn decode_raw_cached(&mut self, key: FrameKey) -> Result<PreviewPixels, EngineError> {
+        if let Some(pos) = self.raw_cache.iter().position(|(k, _)| *k == key) {
+            let entry = self.raw_cache.remove(pos).expect("valid index");
+            let out = entry.1.clone();
+            self.raw_cache.push_back(entry);
+            return Ok(out);
+        }
         self.reader.seek_presentation(key.index)?;
         let f = self
             .reader
             .next_video()?
             .ok_or_else(|| EngineError::Job(format!("frame {} beyond EOF", key.index.0)))?;
-        Ok(PreviewPixels {
-            pixels: f.pixels.as_slice().to_vec(),
-            width: f.pixels.width(),
-            height: f.pixels.height(),
-            stride: f.pixels.stride(),
-        })
+        let (width, height, stride) = (f.pixels.width(), f.pixels.height(), f.pixels.stride());
+        let px = PreviewPixels {
+            pixels: f.pixels.into_vec(),
+            width,
+            height,
+            stride,
+        };
+        if self.raw_cache.len() >= RAW_FRAME_CACHE_CAP {
+            self.raw_cache.pop_front();
+        }
+        self.raw_cache.push_back((key, px.clone()));
+        Ok(px)
+    }
+
+    fn raw(&mut self, key: FrameKey) -> Result<PreviewPixels, EngineError> {
+        self.decode_raw_cached(key)
     }
 
     fn frame_inner(
@@ -137,12 +160,10 @@ impl PreviewSession {
             let effect = effect_for_display_height(&settings.render, display_size.1);
             shapes_for_frame(&snap, key, effect, settings.detector.box_margin)?
         };
-        self.reader.seek_presentation(key.index)?;
-        let frame = self
-            .reader
-            .next_video()?
-            .ok_or_else(|| EngineError::Job(format!("frame {} beyond EOF", key.index.0)))?;
-        let mut pixels = frame.pixels.as_slice().to_vec();
+        let mut raw = self.decode_raw_cached(key)?;
+        if resolved.shapes.is_empty() {
+            return Ok(raw);
+        }
         let resolved_shapes: Vec<crate::compositor::ResolvedShape> = resolved
             .shapes
             .iter()
@@ -177,18 +198,9 @@ impl PreviewSession {
             })
             .collect();
         {
-            let mut buf = crate::compositor::FrameBuf::new(
-                &mut pixels,
-                frame.pixels.width(),
-                frame.pixels.height(),
-            );
+            let mut buf = crate::compositor::FrameBuf::new(&mut raw.pixels, raw.width, raw.height);
             self.compositor.apply(&mut buf, &resolved_shapes);
         }
-        Ok(PreviewPixels {
-            pixels,
-            width: frame.pixels.width(),
-            height: frame.pixels.height(),
-            stride: frame.pixels.stride(),
-        })
+        Ok(raw)
     }
 }

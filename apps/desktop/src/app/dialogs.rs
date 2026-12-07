@@ -22,7 +22,7 @@ impl BlurCueApp {
             .find(|t| t.id == track)
             .and_then(|t| t.end_frame())
             .map(|f| f.0);
-        let caps = self.bridge.capabilities();
+        let caps = self.cached_caps.clone();
         let class_name = self
             .class_map
             .name(
@@ -214,8 +214,11 @@ impl BlurCueApp {
     /// committed to the bridge mirror) / Cancel / Escape. Opening snapshot
     /// the live mirror; a running job keeps its frozen start-time values.
     pub(super) fn draw_settings_page(&mut self, ctx: &egui::Context) {
+        if !self.settings_page.open && self.batch_probe_rx.is_none() {
+            return;
+        }
         let p = Palette::of(ctx);
-        let caps = self.bridge.capabilities();
+        let caps = self.cached_caps.clone();
         if let Some(rx) = &self.batch_probe_rx {
             match rx.try_recv() {
                 Ok(Ok(report)) => {
@@ -263,6 +266,7 @@ impl BlurCueApp {
                 match self.bridge.set_settings(settings.clone()) {
                     Ok(()) => {
                         self.model_settings = settings.clone();
+                        self.refresh_capabilities();
                         // Editor defaults take effect for THIS session too
                         // (the tool-rail toggles stay live overrides).
                         self.auto_snap = settings.editor.snap_new_boxes;
@@ -325,7 +329,8 @@ impl BlurCueApp {
                     .pick_folder()
                 {
                     match self.bridge.import_pack_dir(&dir, &id) {
-                        Ok(_) => {
+                        Ok(caps) => {
+                            self.cached_caps = caps;
                             self.refresh();
                             self.toast(
                                 format!(
@@ -371,7 +376,7 @@ impl BlurCueApp {
             .open(&mut open)
             .default_width(560.0)
             .show(ctx, |ui| {
-                let caps = self.bridge.capabilities();
+                let caps = self.cached_caps.clone();
                 kit::section_label(ui, &p, "Build");
                 egui::Grid::new("diag-grid").num_columns(2).show(ui, |ui| {
                     ui.label(label("App version"));
@@ -586,6 +591,9 @@ impl BlurCueApp {
     }
 
     pub(super) fn draw_export_dialog(&mut self, ctx: &egui::Context) {
+        if !self.export_dialog.open {
+            return;
+        }
         let p = Palette::of(ctx);
         let source_video = self
             .source_info()

@@ -76,44 +76,6 @@ impl Demuxer {
         unsafe { (**(*self.ctx).streams.add(index)).time_base }
     }
 
-    /// Next container packet, copied into `pkt_out` fields. Returns `true`
-    /// when a packet was read, `false` at EOF.
-    ///
-    /// The packet is returned as `(stream_index, pts, dts, duration, flags,
-    /// data)`; the caller owns the copied bytes. `pts`/`dts` are
-    /// [`ffi::AV_NOPTS_VALUE`] when absent.
-    pub(crate) fn read_packet(
-        &mut self,
-        scratch: *mut ffi::AVPacket,
-    ) -> MediaResult<Option<DemuxedPacket>> {
-        // SAFETY: ctx and scratch are valid, exclusively owned by us.
-        let rc = unsafe { ffi::av_read_frame(self.ctx, scratch) };
-        if rc == ffi::AVERROR_EOF {
-            return Ok(None);
-        }
-        if rc < 0 {
-            return Err(ffi::ff_err(rc));
-        }
-        // SAFETY: after a successful av_read_frame, scratch->data points at
-        // scratch-owned bytes of length scratch->size.
-        let pkt = unsafe { &*scratch };
-        let data = if pkt.size > 0 && !pkt.data.is_null() {
-            // SAFETY: libav owns the buffer until av_packet_unref; we copy it
-            // out immediately so ownership never leaves libav.
-            unsafe { std::slice::from_raw_parts(pkt.data, pkt.size as usize) }.to_vec()
-        } else {
-            Vec::new()
-        };
-        Ok(Some(DemuxedPacket {
-            stream_index: pkt.stream_index.max(0) as usize,
-            pts: pkt.pts,
-            dts: pkt.dts,
-            duration: pkt.duration,
-            flags: pkt.flags,
-            data,
-        }))
-    }
-
     /// Seek to `timestamp` (in `stream`'s time base) at or before the target
     /// position.
     pub(crate) fn seek(&mut self, stream: c_int, timestamp: i64) -> MediaResult<()> {
@@ -144,10 +106,4 @@ pub(crate) struct DemuxedPacket {
     pub duration: i64,
     pub flags: c_int,
     pub data: Vec<u8>,
-}
-
-impl DemuxedPacket {
-    pub(crate) fn is_keyframe(&self) -> bool {
-        self.flags & ffi::AV_PKT_FLAG_KEY != 0
-    }
 }

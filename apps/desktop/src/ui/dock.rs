@@ -572,29 +572,33 @@ fn tracks_tab(
     });
     search_field(ui, p, &mut state.search);
 
+    // Pre-index spans once so filtering + rendering stay O(T) instead of O(T²).
+    let span_map: std::collections::HashMap<TrackId, (u32, u32)> = data
+        .spans
+        .iter()
+        .filter_map(|(id, s)| s.map(|span| (*id, span)))
+        .collect();
+    let search_q = state.search.trim().to_ascii_lowercase();
+
     // Filtered, stable-ordered rows.
     let rows: Vec<&Track> = data
         .tracks
         .iter()
         .filter(|t| match state.filter {
             TrackFilter::All => true,
-            TrackFilter::AtPlayhead => data
-                .spans
-                .iter()
-                .find(|(id, _)| *id == t.id)
-                .and_then(|(_, s)| *s)
-                .map(|(lo, hi)| data.playhead >= lo && data.playhead <= hi)
+            TrackFilter::AtPlayhead => span_map
+                .get(&t.id)
+                .map(|(lo, hi)| data.playhead >= *lo && data.playhead <= *hi)
                 .unwrap_or(false),
         })
         .filter(|t| {
-            let q = state.search.trim().to_ascii_lowercase();
-            if q.is_empty() {
+            if search_q.is_empty() {
                 return true;
             }
             let class = data.class_map.name(t.class).unwrap_or("unknown");
             format_track_label(class, t.id)
                 .to_ascii_lowercase()
-                .contains(&q)
+                .contains(&search_q)
         })
         .collect();
 
@@ -622,32 +626,34 @@ fn tracks_tab(
         }
     }
 
-    egui::ScrollArea::vertical()
+    let scroll = egui::ScrollArea::vertical()
         .id_salt("dock-objects")
         .auto_shrink([false, true])
-        .max_height(ui.available_height().max(80.0))
-        .show(ui, |ui| {
-            let rows_empty = rows.is_empty();
-            for track in &rows {
-                let a = track_row(ui, state, p, data, track);
+        .max_height(ui.available_height().max(80.0));
+    if rows.is_empty() {
+        scroll.show(ui, |ui| {
+            ui.add_space(tokens::SPACE_S);
+            ui.label(tokens::meta(
+                if data.tracks.is_empty() {
+                    "No objects yet. Draw a box or run Auto-annotate."
+                } else if state.filter == TrackFilter::AtPlayhead {
+                    "No object on this frame. Switch to All."
+                } else {
+                    "No objects match this view."
+                },
+                p,
+            ));
+        });
+    } else {
+        scroll.show_rows(ui, tokens::ROW_H, rows.len(), |ui, range| {
+            for track in &rows[range] {
+                let a = track_row(ui, state, p, data, track, span_map.get(&track.id).copied());
                 if action.is_none() {
                     action = a;
                 }
             }
-            if rows_empty {
-                ui.add_space(tokens::SPACE_S);
-                ui.label(tokens::meta(
-                    if data.tracks.is_empty() {
-                        "No objects yet. Draw a box or run Auto-annotate."
-                    } else if state.filter == TrackFilter::AtPlayhead {
-                        "No object on this frame. Switch to All."
-                    } else {
-                        "No objects match this view."
-                    },
-                    p,
-                ));
-            }
         });
+    }
     action
 }
 
@@ -660,13 +666,9 @@ fn track_row(
     p: &Palette,
     data: &DockData<'_>,
     track: &Track,
+    span: Option<(u32, u32)>,
 ) -> Option<DockAction> {
     let mut action: Option<DockAction> = None;
-    let span = data
-        .spans
-        .iter()
-        .find(|(id, _)| *id == track.id)
-        .and_then(|(_, s)| *s);
     let selected = data.selected == Some(track.id);
     let hidden = data.hidden.contains(&track.id);
     let class_name = data.class_map.name(track.class).unwrap_or("unknown");

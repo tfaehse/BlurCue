@@ -397,12 +397,24 @@ pub fn run_direct_pipeline(
                         }
                         break;
                     }
-                    let _ = decode_tx.try_send(DecodeMsg::Eof);
-                    return Ok(());
+                    loop {
+                        if decode_cancel.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        match decode_tx.try_send(DecodeMsg::Eof) {
+                            Ok(()) => return Ok(()),
+                            Err(mpsc::TrySendError::Full(_)) => std::thread::sleep(poll),
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                return Err(EngineError::Job("decoder peer disconnected".into()));
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
-                    let _ = decode_tx.try_send(DecodeMsg::Failed(e));
-                    return Ok(()); // error forwarded downstream
+                    // Return the root-cause decode error directly and stop peers
+                    // instead of risking a dropped try_send on a full queue.
+                    let _ = decode_tx.try_send(DecodeMsg::Failed(EngineError::Job(e.to_string())));
+                    return Err(e);
                 }
             }
         }
@@ -477,7 +489,14 @@ pub fn run_direct_pipeline(
             let msg = match decode_rx.recv_timeout(poll) {
                 Ok(m) => m,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if analyze_cancel.is_cancelled() {
+                        return Err(EngineError::Cancelled);
+                    }
+                    return Err(EngineError::Job(
+                        "decode worker disconnected before EOF".into(),
+                    ));
+                }
             };
             match msg {
                 DecodeMsg::Frame(frame) => {
@@ -503,12 +522,23 @@ pub fn run_direct_pipeline(
                     }
                     analyzer.finish()?;
                     analyze_trace.eof_seen.store(true, Ordering::SeqCst);
-                    let _ = analyze_tx.try_send(AnalyzeMsg::Eof);
-                    return Ok(());
+                    loop {
+                        if analyze_cancel.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        match analyze_tx.try_send(AnalyzeMsg::Eof) {
+                            Ok(()) => return Ok(()),
+                            Err(mpsc::TrySendError::Full(_)) => std::thread::sleep(poll),
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                return Err(EngineError::Job("render peer disconnected".into()));
+                            }
+                        }
+                    }
                 }
                 DecodeMsg::Failed(e) => {
-                    let _ = analyze_tx.try_send(AnalyzeMsg::Failed(e));
-                    return Ok(());
+                    let _ =
+                        analyze_tx.try_send(AnalyzeMsg::Failed(EngineError::Job(e.to_string())));
+                    return Err(e);
                 }
             }
         }
@@ -549,7 +579,14 @@ pub fn run_direct_pipeline(
                 Ok(AnalyzeMsg::Eof) => break,
                 Ok(AnalyzeMsg::Failed(e)) => return Err(e),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if render_cancel.is_cancelled() {
+                        return Err(EngineError::Cancelled);
+                    }
+                    return Err(EngineError::Job(
+                        "analyze worker disconnected before EOF".into(),
+                    ));
+                }
             }
         }
         Ok(frames_written)
@@ -598,6 +635,8 @@ pub fn run_direct_pipeline(
                 if msg == "decoder peer disconnected"
                     || msg == "render peer disconnected"
                     || msg == "audio sink disconnected"
+                    || msg == "decode worker disconnected before EOF"
+                    || msg == "analyze worker disconnected before EOF"
         )
     };
     let mut failure: Option<EngineError> = None;

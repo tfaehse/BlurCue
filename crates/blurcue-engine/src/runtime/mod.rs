@@ -70,6 +70,8 @@ struct ImageRequest {
 struct ImageWorker {
     req_tx: mpsc::Sender<ImageRequest>,
     thumb_tx: mpsc::Sender<ImageRequest>,
+    canvas_handle: Option<std::thread::JoinHandle<()>>,
+    thumb_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ImageWorker {
@@ -81,18 +83,36 @@ impl ImageWorker {
     ) -> Self {
         let (req_tx, req_rx) = mpsc::channel();
         let canvas_tx = img_tx.clone();
-        std::thread::Builder::new()
+        let canvas_handle = std::thread::Builder::new()
             .name("blurcue-preview-worker".into())
             .spawn(move || canvas_worker_loop(preview, req_rx, canvas_tx))
             .expect("spawn preview worker");
 
         let (thumb_tx, thumb_rx) = mpsc::channel();
-        std::thread::Builder::new()
+        let thumb_handle = std::thread::Builder::new()
             .name("blurcue-thumb-worker".into())
             .spawn(move || thumb_worker_loop(project_path, settings, thumb_rx, img_tx))
             .expect("spawn thumbnail worker");
 
-        Self { req_tx, thumb_tx }
+        Self {
+            req_tx,
+            thumb_tx,
+            canvas_handle: Some(canvas_handle),
+            thumb_handle: Some(thumb_handle),
+        }
+    }
+
+    /// Close channels and join both preview/thumbnail worker threads so no
+    /// transient SQLite read handle can race a Windows file swap.
+    fn stop_and_join(mut self) {
+        drop(self.req_tx);
+        drop(self.thumb_tx);
+        if let Some(h) = self.canvas_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.thumb_handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -506,12 +526,12 @@ impl EngineRuntime {
     /// is loudly reported ([`IndexPoll::Repaired`]), never silent.
     fn finish_index_check(
         &mut self,
-        check: Result<crate::media_index::IndexCheck, String>,
+        check: Result<(crate::media_index::IndexCheck, Option<Vec<MediaTime>>), String>,
         job: Option<u64>,
     ) -> IndexPoll {
         // The validation job always terminates (it produced the check).
         let outcome = match &check {
-            Ok(c) if c.matches() => JobOutcomeUi::Completed(JobReceiptUi {
+            Ok((c, _)) if c.matches() => JobOutcomeUi::Completed(JobReceiptUi {
                 kind: JobKindUi::Indexing,
                 outputs: Vec::new(),
                 output_sha256: Vec::new(),
@@ -540,7 +560,7 @@ impl EngineRuntime {
                 let _ = record.tx.send(JobEventUi::Terminal { job: id, outcome });
             }
         }
-        let Ok(check) = check else {
+        let Ok((check, fresh)) = check else {
             return IndexPoll::Failed(format!(
                 "frame index check: {}",
                 check.err().unwrap_or_default()
@@ -551,23 +571,18 @@ impl EngineRuntime {
             return IndexPoll::Idle;
         }
         let explanation = check.explanation();
-        let rebuilt = (|| -> Result<u64, String> {
-            let video = self
-                .info
-                .as_ref()
-                .map(|i| i.source.path.clone())
-                .ok_or("no source")?;
-            let cancel = crate::pipeline::CancelFlag::new();
-            let fresh =
-                crate::media_index::build_presentation_times(&video, &mut |_, _| {}, &cancel)
-                    .map_err(|e| e.to_string())?;
-            self.session_mut()
+        // Reuse the fresh presentation times already scanned on the worker
+        // thread instead of re-demuxing the entire video synchronously on the UI thread.
+        let rebuilt = match fresh {
+            Some(fresh_times) => self
+                .session_mut()
                 .and_then(|s| {
-                    s.rebuild_presentation_times(SINGLE_SOURCE, &fresh)
+                    s.rebuild_presentation_times(SINGLE_SOURCE, &fresh_times)
                         .map_err(map_engine_err)
                 })
-                .map_err(|e| e.to_string())
-        })();
+                .map_err(|e| e.to_string()),
+            None => Err("missing fresh presentation times from validation worker".into()),
+        };
         match rebuilt {
             Ok(n) => {
                 let mut v = self.times_shared.lock().expect("times lock");
@@ -637,7 +652,7 @@ impl EngineRuntime {
             // Validation route: compare the fresh scan with the stored rows
             // and ship the check to the poller (which rebuilds when needed).
             if validating {
-                let check = result.as_ref().map(|fresh| {
+                let check = result.map(|fresh| {
                     let mut first_divergent = None;
                     for (i, (a, b)) in stored.iter().zip(fresh.iter()).enumerate() {
                         if a.pts != b.pts || a.time_base != b.time_base {
@@ -645,11 +660,13 @@ impl EngineRuntime {
                             break;
                         }
                     }
-                    crate::media_index::IndexCheck {
+                    let c = crate::media_index::IndexCheck {
                         source_frames: fresh.len(),
                         stored_frames: stored.len(),
                         first_divergent,
-                    }
+                    };
+                    let payload = if c.matches() { None } else { Some(fresh) };
+                    (c, payload)
                 });
                 let _ = result_tx.send(StoredIndexResult::Check(check.map_err(|e| e.to_string())));
                 return;
@@ -681,12 +698,25 @@ impl EngineRuntime {
 /// index check against the stored rows (validation pass).
 enum StoredIndexResult {
     Fresh(Result<Vec<MediaTime>, EngineError>),
-    Check(Result<crate::media_index::IndexCheck, String>),
+    Check(Result<(crate::media_index::IndexCheck, Option<Vec<MediaTime>>), String>),
 }
 
 impl Default for EngineRuntime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for EngineRuntime {
+    fn drop(&mut self) {
+        for job in self.jobs.values() {
+            if !job.finished {
+                job.cancel.cancel();
+            }
+        }
+        if let Some(worker) = self.img_worker.take() {
+            worker.stop_and_join();
+        }
     }
 }
 
@@ -827,29 +857,39 @@ impl EngineRuntime {
             // file; nothing to publish, prior generation untouched.
             return outcome;
         };
-        let Some(session) = self.session.as_mut() else {
-            return outcome;
+        // Stop and join preview/thumbnail workers BEFORE renaming over the
+        // live `.blurcue` file so no transient read handle can block the swap
+        // on Windows (`ERROR_SHARING_VIOLATION`).
+        if let Some(worker) = self.img_worker.take() {
+            worker.stop_and_join();
+        }
+        let publish_result = {
+            let Some(session) = self.session.as_mut() else {
+                return outcome;
+            };
+            session
+                .publish_staged(&staged, state.base)
+                .map_err(map_engine_err)
         };
-        match session
-            .publish_staged(&staged, state.base)
-            .map_err(map_engine_err)
-        {
+        match publish_result {
             Ok(()) => {
                 // Same path, same id, same revision — but different content.
                 // The UI refreshes caches via `take_document_reloaded`; the
-                // image worker needs a fresh snapshot for the new generation.
+                // image worker needs a fresh session for the new generation.
                 self.document_reloaded = true;
                 self.restart_image_worker();
                 outcome
             }
             Err(BridgeError::StaleEdit { expected, head }) => {
                 EditorSession::discard_staged(&staged);
+                self.restart_image_worker();
                 JobOutcomeUi::Failed(format!(
                     "analysis superseded by your edits (rev {expected} -> {head}) — prior generation kept; run Auto-annotate again to refresh detections"
                 ))
             }
             Err(e) => {
                 EditorSession::discard_staged(&staged);
+                self.restart_image_worker();
                 JobOutcomeUi::Failed(format!("publish analysis: {e} — prior generation kept"))
             }
         }
@@ -1696,7 +1736,7 @@ impl EngineRuntime {
         let workers = self.workers.clone();
         let document_id = info.document_id.clone();
         std::thread::spawn(move || {
-            let rx = match workers.submit_snap(request) {
+            let rx = match workers.submit_snap(request, cancel.clone()) {
                 Ok(rx) => rx,
                 Err(e) => {
                     let _ = tx.send(JobEventUi::Terminal {
@@ -1779,7 +1819,7 @@ impl EngineRuntime {
         let workers = self.workers.clone();
         let document_id = info.document_id.clone();
         std::thread::spawn(move || {
-            let rx = match workers.submit_refine(request) {
+            let rx = match workers.submit_refine(request, cancel.clone()) {
                 Ok(rx) => rx,
                 Err(e) => {
                     let _ = tx.send(JobEventUi::Terminal {
@@ -2054,9 +2094,18 @@ impl EngineRuntime {
     /// bookkeeping + warm model sessions/embeddings), then start the workers
     /// for the freshly opened document.
     fn reset_workers(&mut self) {
+        // Cancel any in-flight document-scoped index or analysis jobs before
+        // dropping their handles so they don't keep burning CPU/VRAM or
+        // holding file handles on the previous project.
+        if let Some(id) = self.times_job.take() {
+            self.cancel_job(id);
+        }
+        let analysis_ids: Vec<u64> = self.analysis_jobs.keys().copied().collect();
+        for id in analysis_ids {
+            self.cancel_job(id);
+        }
         self.times_shared = Arc::new(Mutex::new(Vec::new()));
         self.times_result_rx = None;
-        self.times_job = None;
         self.index_check_done = false;
         self.index_reported_len = 0;
         self.document_reloaded = false;

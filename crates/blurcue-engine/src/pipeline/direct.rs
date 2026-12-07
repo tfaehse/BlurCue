@@ -179,11 +179,23 @@ impl DirectAnalyzer {
                         log::debug!("recovery rejected track {}: {reason}", state.id);
                     }
                     RecoveryOutcome::WindowExpired => {
-                        self.tracker.end_track(
+                        if let Some(end) = self.tracker.end_track(
                             state.id,
                             FrameIndex(frame.index),
                             EndReason::WindowExpired,
-                        );
+                        ) {
+                            tick.ends.push(end);
+                        }
+                        driver.forget(state.id);
+                    }
+                    RecoveryOutcome::TooManyFailures => {
+                        if let Some(end) = self.tracker.end_track(
+                            state.id,
+                            FrameIndex(frame.index),
+                            EndReason::RecoveryFailed,
+                        ) {
+                            tick.ends.push(end);
+                        }
                         driver.forget(state.id);
                     }
                     RecoveryOutcome::Ineligible { reason } => {
@@ -225,15 +237,24 @@ impl DirectAnalyzer {
             if let Some(driver) = self.recovery.as_mut() {
                 driver.bump_failure(*id);
                 if driver.failed_attempts(*id) >= driver.policy().max_failed_attempts {
-                    self.tracker
-                        .end_track(*id, FrameIndex(frame.index), EndReason::RecoveryFailed);
+                    if let Some(end) = self.tracker.end_track(
+                        *id,
+                        FrameIndex(frame.index),
+                        EndReason::RecoveryFailed,
+                    ) {
+                        tick.ends.push(end);
+                    }
                     driver.forget(*id);
                 }
             }
         }
         for (id, _) in &resolution.dropped_updates {
-            self.tracker
-                .end_track(*id, FrameIndex(frame.index), EndReason::RecoveryFailed);
+            if let Some(end) =
+                self.tracker
+                    .end_track(*id, FrameIndex(frame.index), EndReason::RecoveryFailed)
+            {
+                tick.ends.push(end);
+            }
             if let Some(driver) = self.recovery.as_mut() {
                 driver.forget(*id);
             }
@@ -241,23 +262,33 @@ impl DirectAnalyzer {
         for (id, _) in &resolution.suppressed_spawns {
             self.tracker.cancel_spawn(*id);
         }
-        // Kept recovery claims: reacquire under the existing ID (using resolved
-        // geometry, which may have reclaimed a colliding fresh detection); the
-        // missed frame itself must be redacted.
+        // Kept recovery claims: commit visual state and reacquire under the
+        // existing ID (using resolved geometry, which may have reclaimed a
+        // colliding fresh detection); the missed frame itself must be redacted.
         for kept in resolution.recovered {
+            if let Some(driver) = self.recovery.as_mut() {
+                driver.commit_recovery(kept.session_track);
+            }
             self.tracker
                 .reacquire(kept.session_track, FrameIndex(frame.index), kept.rect);
             tick.recovered.push(kept);
+        }
+        // Forget all aged-out/retired tracks from the recovery driver so
+        // per-track visual state never leaks over long clips.
+        if let Some(driver) = self.recovery.as_mut() {
+            for e in &tick.ends {
+                driver.forget(e.session_track);
+            }
         }
 
         // 4. Finalize: ingest into the project (when selected). Rendering runs
         //    from the committed project snapshot in pass 2.
         if let Some(project) = self.project.as_mut() {
             project
-                .ingest_frame(build_ingest(
+                .ingest_frame(build_ingest_with_detector(
                     &tick,
                     frame,
-                    self.settings.detector.high_score_threshold,
+                    &self.settings.detector,
                 ))
                 .map_err(EngineError::from)?;
         }
@@ -381,6 +412,21 @@ pub fn build_ingest(
     frame: &SourceFrame,
     high_score_threshold: f32,
 ) -> blurcue_project::document::IngestFrame {
+    let detector = crate::settings::DetectorSettings {
+        high_score_threshold,
+        ..crate::settings::Settings::default().detector
+    };
+    build_ingest_with_detector(tick, frame, &detector)
+}
+
+/// Build an [`IngestFrame`] honoring per-class `high_threshold_for()` overrides
+/// so classes with lower per-class high thresholds still receive detector anchors.
+pub fn build_ingest_with_detector(
+    tick: &crate::tracking::TrackerTick,
+    frame: &SourceFrame,
+    detector: &crate::settings::DetectorSettings,
+) -> blurcue_project::document::IngestFrame {
+    let class_map = blurcue_domain::ClassMap::application();
     let mut detections = Vec::new();
     // Recovery observations first: the missed frame itself gets an
     // observation with origin Recovery (review distinguishes it).
@@ -394,14 +440,19 @@ pub fn build_ingest(
             anchor: None,
         });
     }
-    let detector_anchor = |score: f32| -> Option<(blurcue_domain::ObservationAnchor, String)> {
-        (score >= high_score_threshold).then(|| {
-            (
-                blurcue_domain::ObservationAnchor::Detector,
-                format!("score>={high_score_threshold:.2}"),
-            )
-        })
-    };
+    let detector_anchor =
+        |class: ClassId, score: f32| -> Option<(blurcue_domain::ObservationAnchor, String)> {
+            let threshold = class_map
+                .name(class)
+                .map(|name| detector.high_threshold_for(name))
+                .unwrap_or(detector.high_score_threshold);
+            (score >= threshold).then(|| {
+                (
+                    blurcue_domain::ObservationAnchor::Detector,
+                    format!("score>={threshold:.2}"),
+                )
+            })
+        };
     for u in &tick.updates {
         detections.push(blurcue_project::document::IngestDetection {
             session_track: u.session_track,
@@ -409,7 +460,7 @@ pub fn build_ingest(
             rect: u.rect,
             origin: ObservationOrigin::Detection,
             score: Some(u.score),
-            anchor: detector_anchor(u.score),
+            anchor: detector_anchor(u.class, u.score),
         });
     }
     for s in &tick.spawns {
@@ -419,7 +470,7 @@ pub fn build_ingest(
             rect: s.rect,
             origin: ObservationOrigin::Detection,
             score: Some(s.score),
-            anchor: detector_anchor(s.score),
+            anchor: detector_anchor(s.class, s.score),
         });
     }
     let mut track_events = Vec::new();

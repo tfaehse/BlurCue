@@ -339,12 +339,8 @@ impl BlurCueApp {
                             );
                         // The eye controls ONLY annotation visibility — it
                         // never changes what gets redacted or exported.
-                        let boxes_resp = ui
-                            .checkbox(&mut self.show_overlays, "Boxes")
+                        ui.checkbox(&mut self.show_overlays, "Boxes")
                             .on_hover_text("Show or hide the boxes (never affects the export)");
-                        if boxes_resp.changed() {
-                            self.requested_image = None;
-                        }
                         // What is drawn on the video, stated here instead of
                         // over the picture.
                         if !self.show_overlays {
@@ -517,7 +513,7 @@ impl BlurCueApp {
                         .find(|o| o.track == id)
                         .cloned()
                 });
-                let caps = self.bridge.capabilities();
+                let caps = self.cached_caps.clone();
                 let effect = self.model_settings.render.effect;
                 let redaction_label = match effect {
                     blurcue_engine::runtime::EffectUi::Blur => "Blur",
@@ -584,7 +580,7 @@ impl BlurCueApp {
         });
         // No project: the centered Open target owns the window.
         if self.project.is_none() {
-            let caps = self.bridge.capabilities();
+            let caps = self.cached_caps.clone();
             let det_variant = self.model_settings.detector.variant;
             let statuses = self.bridge.delivery_statuses();
             egui::CentralPanel::default()

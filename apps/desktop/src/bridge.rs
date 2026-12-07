@@ -9,12 +9,9 @@
 //! they answer; the UI drops any reply whose tag is no longer the latest, so
 //! a stale async result can never paint.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use blurcue_domain::{
-    ClassMap, EditCommand, FrameIndex, FrameKey, MediaTime, NormalizedRect, Observation,
-    RevisionId, SourceId, Suppression, Track, TrackId,
-};
+use blurcue_domain::{FrameKey, NormalizedRect, RevisionId, SourceId, TrackId};
 
 // ---------------------------------------------------------------------------
 // UI-side value types (mirrors of the engine/project surfaces the UI needs)
@@ -163,16 +160,9 @@ pub struct JobReceiptUi {
     pub project_label: Option<String>,
 }
 
-/// Frozen-at-start detector schedule with observed call counts.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DetectorScheduleReceiptUi {
-    pub mode: &'static str,
-    pub source_width: u32,
-    pub source_height: u32,
-    pub planned_views_per_frame: u32,
-    pub observed_view_calls: u64,
-    pub presented_frames: u64,
-}
+/// Frozen-at-start detector schedule with observed call counts (re-exported
+/// directly from the engine — no duplicate UI mirror).
+pub use blurcue_engine::jobs::DetectorScheduleReceipt as DetectorScheduleReceiptUi;
 
 /// What one tracking job should walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,38 +321,13 @@ pub struct SettingsUi {
     pub export: ExportSettingsUi,
 }
 
-/// ByteTrack association knobs (1:1 with the engine's `TrackingSettings`).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct TrackingSettingsUi {
-    pub high_gate_distance: f32,
-    pub low_gate_distance: f32,
-    pub max_age_frames: u32,
-    pub min_hits: u32,
-}
-
-/// UETrack-S recovery knobs (1:1 with the engine's `RecoverySettings`).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RecoverySettingsUi {
-    pub enabled: bool,
-    /// Which pack the recovery worker binds: Automatic prefers Base and
-    /// falls back to an installed Small pack (resolved at job start and
-    /// written back so the generation hash captures it).
-    pub variant: TrackerVariantUi,
-    pub max_recovery_gap_frames: u32,
-    pub min_confidence: f32,
-    pub max_failed_attempts: u32,
-    pub min_visible_fraction: f32,
-    pub max_cross_iou: f32,
-}
-
-/// Recovery pack choice (mirrors the engine's `TrackerVariantChoice`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum TrackerVariantUi {
-    #[default]
-    Auto,
-    Base,
-    Small,
-}
+// Engine settings types re-exported directly (no 1:1 UI mirror structs).
+pub use blurcue_engine::settings::{
+    DetectorVariantChoice as DetectorVariantUi, EffectChoice as EffectUi,
+    ExportSettings as ExportSettingsUi, RecoverySettings as RecoverySettingsUi,
+    TrackerVariantChoice as TrackerVariantUi, TrackingSettings as TrackingSettingsUi,
+    ViewSchedule as ViewScheduleUi,
+};
 
 /// Offline reverse pass (analysis backfill stage; engine `BackfillOptions`).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -399,34 +364,9 @@ fn default_min_full_frame_dim() -> u32 {
     SettingsUi::default().detector.min_full_frame_dim
 }
 
-/// Detector pack choice (mirrors the engine's `DetectorVariantChoice`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DetectorVariantUi {
-    #[default]
-    Auto,
-    Large,
-    Medium,
-    Nano,
-}
-
-impl DetectorVariantUi {
-    pub const fn catalog_pack_id(self) -> &'static str {
-        match self {
-            DetectorVariantUi::Auto | DetectorVariantUi::Large => "detection",
-            DetectorVariantUi::Medium => "detection-medium",
-            DetectorVariantUi::Nano => "detection-nano",
-        }
-    }
-}
-
-/// Result of probing the safe GPU batch size for a detector model.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchProbeUi {
-    pub recommended: u32,
-    pub max_ok: u32,
-    pub provider: String,
-    pub detail: String,
-}
+/// Result of probing the safe GPU batch size for a detector model (re-exported
+/// directly from the engine — no duplicate UI mirror).
+pub use blurcue_engine::diagnostics::BatchProbeReport as BatchProbeUi;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DetectorSettingsUi {
@@ -483,17 +423,6 @@ impl DetectorSettingsUi {
     }
 }
 
-/// Engine-side schedule mirror (job boundary; the UI never stores this).
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum ViewScheduleUi {
-    FullFrameOnly,
-    Auto {
-        tile_size_px: u32,
-        tile_overlap: f32,
-        min_full_frame_dim: u32,
-    },
-}
-
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RenderSettingsUi {
     pub effect: EffectUi,
@@ -501,88 +430,60 @@ pub struct RenderSettingsUi {
     pub pixelate_block_px: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum EffectUi {
-    #[default]
-    Blur,
-    Pixelate,
-    Blackout,
-}
-
-impl EffectUi {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            EffectUi::Blur => "Blur",
-            EffectUi::Pixelate => "Pixelate",
-            EffectUi::Blackout => "Blackout",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ExportSettingsUi {
-    /// Export-default project output (engine `ExportSettings`).
-    pub also_save_project: bool,
-    pub video_crf: u32,
-    pub video_preset: String,
-}
-
 impl Default for SettingsUi {
-    /// 1:1 with `config/desktop.toml` (the shipped defaults; the engine's
-    /// `Settings::default()` mirrors the same file).
+    /// Derived directly from `blurcue_engine::settings::Settings::default()`
+    /// so there is one canonical source of truth for shipped defaults.
     fn default() -> Self {
+        let eng = blurcue_engine::settings::Settings::default();
+        let (schedule_mode, tile_size_px, tile_overlap, min_full_frame_dim) =
+            match eng.detector.view_schedule {
+                ViewScheduleUi::FullFrameOnly => (ScheduleModeUi::FullFrameOnly, 1080, 0.15, 1280),
+                ViewScheduleUi::Auto {
+                    tile_size_px,
+                    tile_overlap,
+                    min_full_frame_dim,
+                } => (
+                    ScheduleModeUi::Auto,
+                    tile_size_px,
+                    tile_overlap,
+                    min_full_frame_dim,
+                ),
+            };
+        let backfill = blurcue_engine::pipeline::backfill::BackfillOptions::default();
         Self {
             detector: DetectorSettingsUi {
-                high_score_threshold: 0.5,
-                low_score_threshold: 0.3,
-                selected_classes: vec!["face".into(), "plate".into()],
-                variant: DetectorVariantUi::Auto,
-                schedule_mode: Default::default(),
-                tile_size_px: 1080,
-                tile_overlap: 0.15,
-                min_full_frame_dim: 1280,
-                merge_iou: 0.5,
-                box_margin: 0.0,
-                roi_zoom_refine: false,
-                max_batch_size: 8,
+                high_score_threshold: eng.detector.high_score_threshold,
+                low_score_threshold: eng.detector.low_score_threshold,
+                selected_classes: eng.detector.selected_classes,
+                variant: eng.detector.variant,
+                schedule_mode,
+                tile_size_px,
+                tile_overlap,
+                min_full_frame_dim,
+                merge_iou: eng.detector.merge_iou,
+                box_margin: eng.detector.box_margin,
+                roi_zoom_refine: eng.detector.roi_zoom_refine,
+                max_batch_size: eng.detector.max_batch_size,
             },
-            tracking: TrackingSettingsUi {
-                // ByteTrack association-cost gates (1 - IoU), per upstream.
-                high_gate_distance: 0.8,
-                low_gate_distance: 0.5,
-                max_age_frames: 30,
-                min_hits: 3,
-            },
-            recovery: RecoverySettingsUi {
-                enabled: true,
-                variant: TrackerVariantUi::Auto,
-                max_recovery_gap_frames: 45,
-                min_confidence: 0.10,
-                max_failed_attempts: 2,
-                min_visible_fraction: 0.35,
-                max_cross_iou: 0.7,
-            },
+            tracking: eng.tracking,
+            recovery: eng.recovery,
             backfill: BackfillSettingsUi {
-                enabled: true,
-                max_frames_per_track: 0,
-                min_seed_side_px: 8,
+                enabled: backfill.enabled,
+                max_frames_per_track: backfill.max_frames_per_track,
+                min_seed_side_px: backfill.min_seed_side_px as u32,
             },
-            masks_enabled: true,
+            masks_enabled: eng.masks.enabled,
             editor: EditorDefaultsUi {
                 snap_new_boxes: true,
-                show_review_overlays: true,
+                show_review_overlays: eng.render.review_overlays_default,
             },
             device: DeviceChoiceUi::Auto,
             render: RenderSettingsUi {
-                effect: EffectUi::Blur,
-                blur_radius_px: 24,
-                pixelate_block_px: 24,
+                effect: eng.render.effect,
+                blur_radius_px: eng.render.blur_radius_px,
+                pixelate_block_px: eng.render.pixelate_block_px,
             },
-            export: ExportSettingsUi {
-                also_save_project: false,
-                video_crf: 20,
-                video_preset: "veryfast".into(),
-            },
+            export: eng.export,
         }
     }
 }
@@ -638,49 +539,12 @@ impl CapabilitiesUi {
 }
 
 // ---------------------------------------------------------------------------
-// Model delivery mirrors (engine download service events/status)
+// Model delivery (re-exported directly from engine download service)
 // ---------------------------------------------------------------------------
 
-/// Delivery phase for one catalog pack.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DeliveryPhaseUi {
-    Idle,
-    Downloading,
-    Verifying,
-    Activating,
-    Installed,
-    Failed,
-    Cancelled,
-}
-
-/// One pack's delivery status (Model Settings table + progress rows).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackDeliveryStatusUi {
-    pub pack_id: String,
-    pub phase: DeliveryPhaseUi,
-    pub done_bytes: u64,
-    pub total_bytes: u64,
-    pub current_file: Option<String>,
-    pub revision: Option<String>,
-    pub error: Option<String>,
-}
-
-impl PackDeliveryStatusUi {
-    pub fn in_flight(&self) -> bool {
-        matches!(
-            self.phase,
-            DeliveryPhaseUi::Downloading | DeliveryPhaseUi::Verifying | DeliveryPhaseUi::Activating
-        )
-    }
-
-    /// Progress fraction 0.0..=1.0 for in-flight phases.
-    pub fn progress(&self) -> Option<f32> {
-        if self.total_bytes == 0 || !self.in_flight() {
-            return None;
-        }
-        Some((self.done_bytes as f32 / self.total_bytes as f32).clamp(0.0, 1.0))
-    }
-}
+pub use blurcue_engine::download::{
+    DeliveryPhase as DeliveryPhaseUi, PackDeliveryStatus as PackDeliveryStatusUi,
+};
 
 /// One delivery event, drained from the engine's service by the UI loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -706,17 +570,8 @@ pub enum DeliveryEventUi {
     },
 }
 
-/// An optional model pack capability. Absence is a supported state, not an
-/// error; the reason names what to install (Models panel).
-#[derive(Clone, Debug, PartialEq)]
-pub struct PackCapabilityUi {
-    pub available: bool,
-    pub unavailable_reason: Option<String>,
-    pub pack_sha256: Option<String>,
-    pub pack_revision: Option<String>,
-    /// Revision this build was qualified against.
-    pub qualified_revision: String,
-}
+/// Optional model pack capability (re-exported directly from the engine).
+pub use blurcue_engine::capabilities::PackCapability as PackCapabilityUi;
 
 /// Why a bridge call failed. `StaleEdit` is surfaced distinctly: the UI must
 /// refresh state and show the conflict (G6).
@@ -759,256 +614,6 @@ pub enum IndexPoll {
     /// the operator-facing explanation; it must be surfaced, not logged.
     Repaired(String),
     Failed(String),
-}
-
-// ---------------------------------------------------------------------------
-// Bridge trait
-// ---------------------------------------------------------------------------
-
-pub trait Bridge {
-    // ---- document lifecycle -------------------------------------------------
-
-    /// Open an existing `.blurcue` project.
-    fn open_project(&mut self, path: &Path) -> BridgeResult<ProjectInfo>;
-
-    /// Probe `video` and create a new project document at `project_path`
-    /// bound to it (the manual-box slice: editing works with no analysis).
-    fn create_project_for_video(
-        &mut self,
-        video: &Path,
-        project_path: &Path,
-    ) -> BridgeResult<ProjectInfo>;
-
-    /// Save As from a consistent snapshot; the current document stays open.
-    fn save_as(&mut self, dest: &Path) -> BridgeResult<ProjectInfo>;
-
-    /// Currently open project summary (cached; cheap).
-    fn project(&self) -> Option<&ProjectInfo>;
-
-    // ---- queries (current head revision) ------------------------------------
-
-    fn head_revision(&self) -> BridgeResult<RevisionId>;
-    fn tracks(&self) -> BridgeResult<Vec<Track>>;
-    fn observations_at(&self, key: FrameKey) -> BridgeResult<Vec<Observation>>;
-    fn observations_for_track(&self, track: TrackId) -> BridgeResult<Vec<Observation>>;
-    /// Contiguous stale-coverage ranges: derived frames whose committed
-    /// geometry predates the seed edit they depend on. A reviewed export
-    /// refuses these; the timeline keeps them hatched until a retrack or
-    /// undo resolves them.
-    fn stale_spans(&self) -> BridgeResult<Vec<blurcue_domain::StaleSpan>>;
-    fn suppressions(&self) -> BridgeResult<Vec<Suppression>>;
-    /// Real presentation times (integer PTS + time base) for all presented
-    /// frames, presentation order. Nominal fps is never involved.
-    fn presentation_times(&self) -> BridgeResult<Vec<MediaTime>>;
-    fn frame_count(&self) -> BridgeResult<u64>;
-    fn class_map(&self) -> BridgeResult<ClassMap>;
-    /// Fetch an accepted mask by id for the desktop mask inspector.
-    fn mask(
-        &self,
-        id: blurcue_domain::track::MaskId,
-    ) -> BridgeResult<Option<blurcue_domain::RoiMask>>;
-    /// Content fingerprint of a candidate media file (media probe), without
-    /// opening it as the project source. Err = readable reason when unreadable.
-    fn probe_fingerprint(&self, path: &Path) -> BridgeResult<String>;
-    /// Relink the source. `relink_unverified = true` also updates the
-    /// recorded fingerprint — the UI emits that decision only after explicit
-    /// user confirmation of a mismatch.
-    fn relink_source(
-        &mut self,
-        path: &Path,
-        fingerprint: Option<&str>,
-        relink_unverified: bool,
-    ) -> BridgeResult<SourceInfo>;
-    // ---- model delivery (download / offline import / cancel / retry) ----------
-    //
-    // (The legacy `activate_pack` entry point folded into `import_pack_dir`:
-    // offline imports now verify against the SIGNED catalog before
-    // activation, so a repacked self-consistent manifest cannot smuggle
-    // itself in through the old verify-only path.)
-
-    /// Request catalog downloads for the named pack ids ("detection",
-    /// "tracking", "segmentation"). Deduplicates in-flight requests; bytes
-    /// are streamed, digest-verified during receipt and activated
-    /// atomically. Progress arrives via [`Self::poll_delivery_events`].
-    fn request_pack_download(&mut self, pack_ids: &[&str]) -> BridgeResult<()> {
-        let _ = pack_ids;
-        Err(BridgeError::NotImplemented(
-            "model downloads are unavailable in this build".into(),
-        ))
-    }
-
-    /// Cancel an in-flight download. The existing installation is preserved.
-    fn cancel_pack_download(&mut self, pack_id: &str) {
-        let _ = pack_id;
-    }
-
-    /// Drain delivery events (progress / installed / failed / cancelled).
-    fn poll_delivery_events(&mut self) -> Vec<DeliveryEventUi> {
-        Vec::new()
-    }
-
-    /// Current status of every catalog pack (Model Settings table).
-    fn delivery_statuses(&mut self) -> Vec<PackDeliveryStatusUi> {
-        Vec::new()
-    }
-
-    /// Offline import of a pack directory (optional-pack OR detector
-    /// format; published `pack/` layout or installed layout) through the
-    /// SAME verification and activation path as a download: signed-catalog
-    /// digests first, then the shared verify→stage→re-verify→atomic-publish.
-    fn import_pack_dir(&mut self, dir: &Path, pack_id: &str) -> BridgeResult<CapabilitiesUi> {
-        let _ = (dir, pack_id);
-        Err(BridgeError::NotImplemented(
-            "pack import through the catalog is unavailable in this build".into(),
-        ))
-    }
-
-    // ---- edits ---------------------------------------------------------------
-
-    /// Apply one atomic edit. `expected_base` MUST be the head revision read
-    /// immediately before issuing (the UI reads [`Bridge::head_revision`]);
-    /// on mismatch the bridge returns [`BridgeError::StaleEdit`].
-    fn apply_edit(&mut self, cmd: EditCommand, expected_base: RevisionId) -> BridgeResult<EditAck>;
-
-    fn undo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId>;
-    fn redo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId>;
-
-    // ---- async images (coalesced; UI polls, never blocks) ---------------------
-
-    /// True when the bridge replaced the open document's content in place
-    /// (staged-analysis publish): the UI must re-query everything and drop
-    /// cached pixels even though path and revision are unchanged.
-    fn take_document_reloaded(&mut self) -> bool {
-        false
-    }
-
-    /// Whether this bridge can deliver frame images at all. The UI shows an
-    /// explicit "frame display unavailable" state instead of requesting
-    /// frames when this is false (real bridge until the engine preview
-    /// facade lands).
-    fn images_available(&self) -> bool {
-        true
-    }
-
-    /// Request an image for `key`. Only the LATEST request is serviced;
-    /// replacing a pending request coalesces scrub bursts.
-    fn request_image(&mut self, key: FrameKey, kind: ImageKind, tag: u64);
-
-    /// Poll for a finished image, if any.
-    fn poll_image(&mut self) -> Option<ImageReply>;
-
-    // ---- jobs (fire-and-forget; UI drains events every frame) ------------------
-
-    fn start_direct_export(&mut self, opts: DirectExportUi) -> BridgeResult<u64>;
-    fn start_reviewed_export(&mut self, opts: ReviewedExportUi) -> BridgeResult<u64>;
-    fn start_analysis(&mut self) -> BridgeResult<u64>;
-
-    /// One-click batch refinement: convert every box observation without a
-    /// mask into an accepted SAM mask (one revision-checked edit per row;
-    /// empty/failed candidates keep their box). Progress flows through the
-    /// job strip with the stage "refining masks".
-    fn start_mask_batch(&mut self) -> BridgeResult<u64> {
-        Err(BridgeError::NotImplemented("mask batch refinement".into()))
-    }
-    /// Background box snap for a freshly drawn/edited human keyframe: run
-    /// EfficientViT-SAM-L0 in the background and deliver the mask's tight
-    /// bounds as a BOX (`SnapReady`). The redaction stays a box; the result
-    /// is pinned to (document, track, frame, base revision). Requires the
-    /// segmentation pack; unavailable packs surface as a typed error.
-    fn start_box_snap(
-        &mut self,
-        track: TrackId,
-        frame: FrameKey,
-        rect: NormalizedRect,
-    ) -> BridgeResult<u64> {
-        let _ = (track, frame, rect);
-        Err(BridgeError::NotImplemented(
-            "box snapping requires the segmentation model pack".into(),
-        ))
-    }
-    /// Explicit refine-to-mask probe on any selected box (`MaskReady`):
-    /// decode the frame, probe the mask, and deliver the exact candidate for
-    /// preview. Nothing is applied until the user accepts.
-    fn start_mask_refine(
-        &mut self,
-        track: TrackId,
-        frame: FrameKey,
-        rect: NormalizedRect,
-    ) -> BridgeResult<u64> {
-        let _ = (track, frame, rect);
-        Err(BridgeError::NotImplemented(
-            "mask refinement requires the segmentation model pack".into(),
-        ))
-    }
-    /// Start a tracker-driven walk (the Track forwards/backwards actions and
-    /// automatic post-edit span retracks). The walk starts at `seed_frame`
-    /// with `seed_rect`, keeps the track's stable ID, counts the requested
-    /// frames symmetrically (frame zero included backward), and stops at
-    /// protected keyframes, suppressions, user-defined ends, media
-    /// boundaries, the request extent or the first implausible step. Results
-    /// land as ONE revision-checked patch (`WalkReady`).
-    fn start_track_walk(
-        &mut self,
-        track: TrackId,
-        seed_frame: FrameIndex,
-        seed_rect: NormalizedRect,
-        request: WalkRequestUi,
-        automatic: bool,
-    ) -> BridgeResult<u64> {
-        let _ = (track, seed_frame, seed_rect, request, automatic);
-        Err(BridgeError::NotImplemented(
-            "tracking requires the tracking model pack".into(),
-        ))
-    }
-    /// Non-blocking event drain for one job.
-    fn poll_job_event(&mut self, job: u64) -> Option<JobEventUi>;
-    /// Request cooperative cancellation (CancelFlag; in-flight native calls
-    /// finish, workers stop at the next poll boundary).
-    fn cancel_job(&mut self, job: u64);
-    /// Jobs the bridge itself started (e.g. the frame-index pass after
-    /// opening a video) that the UI has not registered yet: (id, kind,
-    /// label). Default: none (the mock starts no own jobs).
-    fn bridge_started_jobs(&self) -> Vec<(u64, JobKindUi, String)> {
-        Vec::new()
-    }
-
-    // ---- capabilities + settings ----------------------------------------------
-
-    fn capabilities(&self) -> CapabilitiesUi;
-
-    /// Poll the background presentation-index worker. `Grew`/`Completed`
-    /// mean the timeline grew or landed (persisted into the project) and the
-    /// UI should refresh; `Failed` carries the indexing error and must be
-    /// shown. `Idle` for bridges without a pending worker (mock).
-    fn poll_index(&mut self) -> IndexPoll {
-        IndexPoll::Idle
-    }
-    fn settings(&self) -> SettingsUi;
-    /// Validates nothing here; persists atomically. On failure the previous
-    /// saved settings stay authoritative and the caller keeps the draft
-    /// open (the UI shows the error).
-    fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()>;
-    /// Probe the maximum safe GPU batch size for `variant` on `device` in the
-    /// background. Returns a one-shot receiver delivering the probe result.
-    fn start_batch_size_probe(
-        &self,
-        _variant: DetectorVariantUi,
-        _device: DeviceChoiceUi,
-    ) -> std::sync::mpsc::Receiver<Result<BatchProbeUi, String>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _ = tx.send(Ok(BatchProbeUi {
-            recommended: 1,
-            max_ok: 1,
-            provider: "CPUExecutionProvider".into(),
-            detail: "CPUExecutionProvider uses batch size 1".into(),
-        }));
-        rx
-    }
-    /// Published analysis generations (0 = Auto-annotate has never run on
-    /// this document). The UI uses it to tell "analysis hasn't run" apart
-    /// from "analysis finished with no flagged spans", and to pick the
-    /// export route default.
-    fn analysis_generation(&self) -> BridgeResult<u64>;
 }
 
 /// One source id per project document (schema v1: exactly one source).

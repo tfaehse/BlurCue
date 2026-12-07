@@ -194,6 +194,9 @@ pub struct TimelineState {
     /// First visible lane row (vertical lane scrolling; the selected track's
     /// lane is revealed by the app when the selection changes elsewhere).
     pub lane_scroll: usize,
+    /// Last observed playhead so auto-follow only triggers when the playhead
+    /// actually moves (never fighting manual Shift+wheel horizontal panning).
+    pub last_playhead: Option<u32>,
     /// Lazy bounded thumbnail strip state. Disabled by default: the app opts
     /// in once the source is open and playback is usable, and drains the
     /// returned request intents each frame (see `ThumbState::drain_requests`).
@@ -259,11 +262,13 @@ impl ThumbState {
         )
     }
 
-    /// Delivers a decoded slot. Any previous texture for the slot is dropped
-    /// so the next draw uploads the fresh pixels.
+    /// Delivers a decoded slot. Any previous texture for the slot (and any
+    /// slot evicted from the bounded cache) is dropped so GPU VRAM stays bounded.
     pub fn provide(&mut self, slot: u32, pixels: ThumbPixels) {
         self.textures.remove(&slot);
-        self.cache.insert(slot, pixels);
+        for evicted in self.cache.insert(slot, pixels) {
+            self.textures.remove(&evicted);
+        }
     }
 
     /// A slot that failed to decode: stops retrying, keeps the placeholder.
@@ -1002,10 +1007,14 @@ pub fn show(
         ));
     }
 
-    // Playhead (auto-follow when zoomed in and playhead leaves the viewport).
+    // Playhead (auto-follow ONLY when the playhead moved since last frame, so
+    // manual Shift+wheel horizontal panning isn't immediately snapped back).
+    let playhead_moved = state.last_playhead != Some(data.playhead);
+    state.last_playhead = Some(data.playhead);
     let total_frames = data.frame_count.min(u32::MAX as u64) as u32;
     let end_visible = view.first_index.saturating_add(view.frames_visible);
-    if total_frames > view.frames_visible
+    if playhead_moved
+        && total_frames > view.frames_visible
         && (data.playhead < view.first_index || data.playhead >= end_visible)
     {
         let target_first = data

@@ -107,24 +107,27 @@ impl ThumbnailCache {
     }
 
     /// Inserts (or refreshes) a slot. When at capacity, the OLDEST entry is
-    /// evicted; a refresh re-dates the slot so recently shown thumbnails
-    /// survive.
-    pub fn insert(&mut self, slot: u32, pixels: ThumbPixels) {
+    /// evicted; returns any evicted slot IDs so callers can drop matching GPU
+    /// textures without leaking VRAM.
+    pub fn insert(&mut self, slot: u32, pixels: ThumbPixels) -> Vec<u32> {
         if self.map.insert(slot, pixels).is_some() {
             // Refresh of an existing slot: re-date it (len unchanged).
             self.touch(slot);
-            return;
+            return Vec::new();
         }
         // New slot: the invariant is len <= cap before, so len <= cap + 1
         // here; evict oldest entries until back within the bound.
+        let mut evicted = Vec::new();
         while self.map.len() > self.cap {
             let oldest = self
                 .order
                 .pop_front()
                 .expect("non-empty order tracks non-empty map");
             self.map.remove(&oldest);
+            evicted.push(oldest);
         }
         self.order.push_back(slot);
+        evicted
     }
 
     fn touch(&mut self, slot: u32) {

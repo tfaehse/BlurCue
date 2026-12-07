@@ -562,6 +562,27 @@ impl ProjectDocument {
         let document_id = store::document_id(&self.conn)?;
         let frames_before = store::frame_count(&self.conn, self.source)?;
 
+        // Validate the staged copy BEFORE closing `self.conn` or renaming so a
+        // corrupt staged file can never overwrite the live document or leave
+        // `self.conn` wedged on an empty in-memory connection.
+        {
+            let staged_conn = open_conn(staged, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let new_head = store::head_revision(&staged_conn)?;
+            if new_head < expected_base {
+                return Err(Corrupt(format!(
+                    "published staged head {new_head:?} lost history against expected {expected_base:?}"
+                )));
+            }
+            if store::document_id(&staged_conn)? != document_id {
+                return Err(Corrupt(
+                    "published staged document id diverges from the live document".into(),
+                ));
+            }
+            if store::frame_count(&staged_conn, self.source)? < frames_before {
+                return Err(Corrupt("published staged copy lost timeline frames".into()));
+            }
+        }
+
         // Close the live handle so the rename can replace the file
         // (Windows refuses to rename over an open file). An in-memory
         // connection takes the field's place until the new file is opened.
@@ -569,8 +590,12 @@ impl ProjectDocument {
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         let closed = std::mem::replace(&mut self.conn, Connection::open_in_memory()?);
         if let Err((_conn, e)) = closed.close() {
-            // Dropping also releases the handle; the swap cannot proceed
-            // safely, so report instead of continuing half-closed.
+            // Reopen the live document before propagating so the session is
+            // never left wedged on an empty in-memory database.
+            if let Ok(reopened) = open_conn(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+                let _ = configure_conn(&reopened);
+                self.conn = reopened;
+            }
             return Err(e.into());
         }
 
@@ -594,27 +619,6 @@ impl ProjectDocument {
 
         let conn = open_conn(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         configure_conn(&conn)?;
-        // The staged copy must carry the same identity and may ONLY have
-        // advanced past the expected base by the analysis job's own edits
-        // (the automatic backward backfill commits its patches as ordinary
-        // revision-checked edits into the private staging copy — nobody
-        // else can edit that file). A staged head BELOW the base lost
-        // history: corruption, not a stale edit. The anti-staleness
-        // guarantee is the live-head check before the swap above.
-        let new_head = store::head_revision(&conn)?;
-        if new_head < expected_base {
-            return Err(Corrupt(format!(
-                "published staged head {new_head:?} lost history against expected {expected_base:?}"
-            )));
-        }
-        if store::document_id(&conn)? != document_id {
-            return Err(Corrupt(
-                "published staged document id diverges from the live document".into(),
-            ));
-        }
-        if store::frame_count(&conn, self.source)? < frames_before {
-            return Err(Corrupt("published staged copy lost timeline frames".into()));
-        }
         self.conn = conn;
         Ok(())
     }

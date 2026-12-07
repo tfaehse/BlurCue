@@ -788,7 +788,7 @@ impl BlurCueApp {
                 self.commit_edit(
                     EditCommand::RevertMaskToBox {
                         track,
-                        frame: frame_key_at(self.playhead),
+                        frame: self.edit_frame(),
                     },
                     "revert to box",
                 );

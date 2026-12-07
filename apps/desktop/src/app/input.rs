@@ -156,8 +156,8 @@ impl BlurCueApp {
             self.open_video_dialog();
         } else if o && !cmd {
             if let Some(track) = self.selected {
-                let at = self.playhead;
-                let span = FrameSpan::new(FrameIndex(at), FrameIndex(at));
+                let at = self.edit_frame().index;
+                let span = FrameSpan::new(at, at);
                 self.commit_edit(EditCommand::SuppressSpan { track, span }, "Frame excluded");
             }
         }
@@ -166,10 +166,9 @@ impl BlurCueApp {
             self.preview_redaction = !self.preview_redaction;
             self.requested_image = None;
         }
-        // H: quick toggle Boxes overlay.
+        // H: quick toggle Boxes overlay (client-side painter flag; no re-decode).
         if h && !cmd {
             self.show_overlays = !self.show_overlays;
-            self.requested_image = None;
         }
         // 0 / Cmd+0: reset canvas zoom & pan.
         if num0 {

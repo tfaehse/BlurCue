@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use blurcue_domain::{FrameIndex, FrameKey};
-use blurcue_media::{DecodedVideoFrame, SourceReader};
+use blurcue_media::SourceReader;
 
 use crate::EngineError;
 use crate::compositor::{Compositor, RedactEffect, ResolvedShape};
@@ -236,17 +236,10 @@ pub fn run_reviewed_export(
                     display_size,
                 )?;
                 trace.analysis_completions.fetch_add(1, Ordering::SeqCst);
-                let pixels = composite_frame(&compositor, &frame, &shapes)?;
+                let mut frame = frame;
+                composite_frame_in_place(&compositor, &mut frame.pixels, &shapes);
                 writer
-                    .write_video(
-                        &blurcue_media::FramePixels::new(
-                            pixels,
-                            frame.pixels.width(),
-                            frame.pixels.height(),
-                            frame.pixels.stride(),
-                        )?,
-                        frame.time.pts,
-                    )
+                    .write_video(&frame.pixels, frame.time.pts)
                     .map_err(EngineError::from)?;
                 trace.encoder_submissions.fetch_add(1, Ordering::SeqCst);
                 if !trace.encode_started.swap(true, Ordering::SeqCst) {
@@ -283,14 +276,17 @@ pub fn run_reviewed_export(
     }
 }
 
-/// Composite one decoded frame with resolved shapes; the shared CPU
-/// reference compositor guarantees preview/export equality.
-fn composite_frame(
+/// Composite one decoded frame in place with resolved shapes; the shared CPU
+/// reference compositor guarantees preview/export equality without a redundant
+/// full-frame allocation/copy.
+fn composite_frame_in_place(
     compositor: &Compositor,
-    frame: &DecodedVideoFrame,
+    pixels: &mut blurcue_media::FramePixels,
     shapes: &[ShapeForRender],
-) -> Result<Vec<u8>, EngineError> {
-    let mut pixels = frame.pixels.as_slice().to_vec();
+) {
+    if shapes.is_empty() {
+        return;
+    }
     let resolved: Vec<ResolvedShape> = shapes
         .iter()
         .filter_map(|s| {
@@ -323,15 +319,9 @@ fn composite_frame(
             })
         })
         .collect();
-    {
-        let mut buf = crate::compositor::FrameBuf::new(
-            &mut pixels,
-            frame.pixels.width(),
-            frame.pixels.height(),
-        );
-        compositor.apply(&mut buf, &resolved);
-    }
-    Ok(pixels)
+    let (w, h) = (pixels.width(), pixels.height());
+    let mut buf = crate::compositor::FrameBuf::new(pixels.as_mut_slice(), w, h);
+    compositor.apply(&mut buf, &resolved);
 }
 
 /// Preview: composited pixels for ONE frame at the pinned snapshot (review
@@ -346,15 +336,10 @@ pub fn preview_frame(
     let effect = effect_for_display_height(&settings.render, display_size.1);
     let resolved = shapes_for_frame(snapshot, key, effect, settings.detector.box_margin)?;
     reader.seek_presentation(key.index)?;
-    let frame = reader
+    let mut frame = reader
         .next_video()?
         .ok_or_else(|| EngineError::Job(format!("frame {} beyond EOF", key.index.0)))?;
     let compositor = Compositor::new();
-    let pixels = composite_frame(&compositor, &frame, &resolved.shapes)?;
-    Ok(blurcue_media::FramePixels::new(
-        pixels,
-        frame.pixels.width(),
-        frame.pixels.height(),
-        frame.pixels.stride(),
-    )?)
+    composite_frame_in_place(&compositor, &mut frame.pixels, &resolved.shapes);
+    Ok(frame.pixels)
 }

@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -46,16 +46,12 @@ use blurcue_engine::pipeline::analyze as staged_pipeline;
 use blurcue_engine::pipeline::direct::{DirectExportOptions, run_direct_export};
 use blurcue_engine::pipeline::render::{RenderOptions, run_reviewed_export};
 use blurcue_engine::pipeline::{CancelFlag, PipelineTrace};
-use blurcue_engine::settings::{
-    DetectorVariantChoice, EffectChoice, ExportSettings, RenderSettings, Settings,
-    TrackerVariantChoice, ViewSchedule,
-};
+use blurcue_engine::settings::{RenderSettings, Settings};
 
 use crate::bridge::{
-    Bridge, BridgeError, BridgeResult, CapabilitiesUi, DeliveryEventUi, DeliveryPhaseUi,
-    DirectExportUi, EditAck, ImageKind, ImageReply, IndexPoll, JobEventUi, JobKindUi, JobOutcomeUi,
-    JobReceiptUi, PackCapabilityUi, PackDeliveryStatusUi, ProjectInfo, ReviewedExportUi,
-    SINGLE_SOURCE, SettingsUi, SourceInfo, WalkRequestUi,
+    BridgeError, BridgeResult, CapabilitiesUi, DeliveryEventUi, DirectExportUi, EditAck, ImageKind,
+    ImageReply, IndexPoll, JobEventUi, JobKindUi, JobOutcomeUi, JobReceiptUi, PackDeliveryStatusUi,
+    ProjectInfo, ReviewedExportUi, SINGLE_SOURCE, SettingsUi, SourceInfo, WalkRequestUi,
 };
 
 /// One pending image request as posted to the worker. The worker resolves it
@@ -70,19 +66,36 @@ struct ImageRequest {
     document_id: String,
 }
 
-/// The image worker thread: owns the preview session for the open document.
+/// The image workers: one dedicated thread for interactive canvas frames
+/// (coalesced to newest request) and a separate low-priority thread with its
+/// own decoder for timeline thumbnails so thumbnail seeks never thrash or
+/// starve playhead scrubbing.
 struct ImageWorker {
     req_tx: mpsc::Sender<ImageRequest>,
+    thumb_tx: mpsc::Sender<ImageRequest>,
 }
 
 impl ImageWorker {
     fn start(
+        project_path: PathBuf,
         preview: blurcue_engine::preview::PreviewSession,
+        settings: Settings,
         img_tx: mpsc::Sender<ImageReply>,
     ) -> Self {
         let (req_tx, req_rx) = mpsc::channel();
-        std::thread::spawn(move || image_worker_loop(preview, req_rx, img_tx));
-        Self { req_tx }
+        let canvas_tx = img_tx.clone();
+        std::thread::Builder::new()
+            .name("blurcue-preview-worker".into())
+            .spawn(move || canvas_worker_loop(preview, req_rx, canvas_tx))
+            .expect("spawn preview worker");
+
+        let (thumb_tx, thumb_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("blurcue-thumb-worker".into())
+            .spawn(move || thumb_worker_loop(project_path, settings, thumb_rx, img_tx))
+            .expect("spawn thumbnail worker");
+
+        Self { req_tx, thumb_tx }
     }
 }
 
@@ -136,82 +149,117 @@ fn downsample_rgb(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Result<Vec<
     Ok(out)
 }
 
-fn image_worker_loop(
+fn make_image_reply(
+    req: &ImageRequest,
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    error: Option<String>,
+) -> ImageReply {
+    ImageReply {
+        tag: req.tag,
+        key: req.key,
+        kind: req.kind,
+        pixels,
+        width,
+        height,
+        error,
+        document_id: req.document_id.clone(),
+        document_revision: req.head.0,
+    }
+}
+
+fn canvas_worker_loop(
     mut preview: blurcue_engine::preview::PreviewSession,
     req_rx: mpsc::Receiver<ImageRequest>,
     img_tx: mpsc::Sender<ImageReply>,
 ) {
-    let resolve = |preview: &mut blurcue_engine::preview::PreviewSession,
-                   req: &ImageRequest|
-     -> ImageReply {
-        let reply = |pixels: Vec<u8>, width: u32, height: u32, error: Option<String>| ImageReply {
-            tag: req.tag,
-            key: req.key,
-            kind: req.kind,
-            pixels,
-            width,
-            height,
-            error,
-            document_id: req.document_id.clone(),
-            document_revision: req.head.0,
-        };
-        match &req.kind {
-            ImageKind::Raw | ImageKind::Preview => {
-                let kind = if req.kind == ImageKind::Raw {
-                    blurcue_engine::capabilities::PreviewKind::Raw
-                } else {
-                    blurcue_engine::capabilities::PreviewKind::Preview
-                };
-                match preview.frame_with(req.key, kind, &req.settings) {
-                    Ok(px) => reply(px.pixels, px.width, px.height, None),
-                    Err(e) => reply(Vec::new(), 0, 0, Some(e.to_string())),
-                }
-            }
-            ImageKind::Thumbnail { slot } => {
-                // Bounded thumbnail: decode the slot's first frame raw and
-                // downsample to ≤160 px wide. Only requested slots are
-                // decoded (the UI drains requests for visible slots).
-                let slot = *slot;
-                match preview.frame_with(
-                    crate::bridge::frame_key_at(slot),
-                    blurcue_engine::capabilities::PreviewKind::Raw,
-                    &req.settings,
-                ) {
-                    Ok(px) => {
-                        let (tw, th) = thumbnail_size(px.width, px.height, 160);
-                        match downsample_rgb(&px.pixels, px.width, px.height, tw, th) {
-                            Ok(small) => reply(small, tw, th, None),
-                            Err(e) => reply(Vec::new(), 0, 0, Some(e.to_string())),
-                        }
-                    }
-                    Err(e) => reply(Vec::new(), 0, 0, Some(e.to_string())),
-                }
-            }
-        }
-    };
     while let Ok(mut req) = req_rx.recv() {
-        // Coalesce seek bursts: only the newest queued request is serviced.
+        // Coalesce seek bursts: only the newest queued canvas request is serviced.
         while let Ok(newer) = req_rx.try_recv() {
             req = newer;
         }
-        // Re-pin the preview snapshot when the head moved (edit/undo/redo);
-        // a mismatch here is a document-level failure, reported per reply.
         if let Err(e) = preview.sync_to_revision(req.head) {
-            let _ = img_tx.send(ImageReply {
-                tag: req.tag,
-                key: req.key,
-                kind: req.kind,
-                pixels: Vec::new(),
-                width: 0,
-                height: 0,
-                error: Some(e.to_string()),
-                document_id: req.document_id,
-                document_revision: req.head.0,
-            });
+            if img_tx
+                .send(make_image_reply(
+                    &req,
+                    Vec::new(),
+                    0,
+                    0,
+                    Some(e.to_string()),
+                ))
+                .is_err()
+            {
+                break;
+            }
             continue;
         }
-        if img_tx.send(resolve(&mut preview, &req)).is_err() {
-            break; // bridge dropped
+        let kind = if req.kind == ImageKind::Raw {
+            blurcue_engine::capabilities::PreviewKind::Raw
+        } else {
+            blurcue_engine::capabilities::PreviewKind::Preview
+        };
+        let reply = match preview.frame_with(req.key, kind, &req.settings) {
+            Ok(px) => make_image_reply(&req, px.pixels, px.width, px.height, None),
+            Err(e) => make_image_reply(&req, Vec::new(), 0, 0, Some(e.to_string())),
+        };
+        if img_tx.send(reply).is_err() {
+            break;
+        }
+    }
+}
+
+fn thumb_worker_loop(
+    project_path: PathBuf,
+    settings: Settings,
+    thumb_rx: mpsc::Receiver<ImageRequest>,
+    img_tx: mpsc::Sender<ImageReply>,
+) {
+    // Open the dedicated thumbnail reader lazily on the first request so
+    // projects that never show thumbnails pay zero extra decoder cost.
+    let mut preview: Option<blurcue_engine::preview::PreviewSession> = None;
+    while let Ok(req) = thumb_rx.recv() {
+        let ImageKind::Thumbnail { slot } = req.kind else {
+            continue;
+        };
+        if preview.is_none() {
+            match blurcue_engine::preview::PreviewSession::open(&project_path, settings.clone()) {
+                Ok(p) => preview = Some(p),
+                Err(e) => {
+                    if img_tx
+                        .send(make_image_reply(
+                            &req,
+                            Vec::new(),
+                            0,
+                            0,
+                            Some(e.to_string()),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        let p = preview.as_mut().expect("opened above");
+        let _ = p.sync_to_revision(req.head);
+        let reply = match p.frame_with(
+            crate::bridge::frame_key_at(slot),
+            blurcue_engine::capabilities::PreviewKind::Raw,
+            &req.settings,
+        ) {
+            Ok(px) => {
+                let (tw, th) = thumbnail_size(px.width, px.height, 160);
+                match downsample_rgb(&px.pixels, px.width, px.height, tw, th) {
+                    Ok(small) => make_image_reply(&req, small, tw, th, None),
+                    Err(e) => make_image_reply(&req, Vec::new(), 0, 0, Some(e)),
+                }
+            }
+            Err(e) => make_image_reply(&req, Vec::new(), 0, 0, Some(e.to_string())),
+        };
+        if img_tx.send(reply).is_err() {
+            break;
         }
     }
 }
@@ -271,11 +319,77 @@ pub struct RealBridge {
     delivery: Option<std::sync::Arc<blurcue_engine::download::DeliveryService>>,
 }
 
+/// Live atomic progress source sampled directly on `poll_job_event` (no
+/// background sleeping poller thread per job).
+enum ProgressSource {
+    DecodeTrace {
+        trace: Arc<PipelineTrace>,
+        total: Option<u64>,
+    },
+    AnalysisTrace {
+        trace: Arc<PipelineTrace>,
+        total: u64,
+    },
+    AtomicPair {
+        done: Arc<AtomicU64>,
+        total: Arc<AtomicU64>,
+        stage: &'static str,
+    },
+    WalkSteps {
+        fwd: Arc<AtomicU64>,
+        bwd: Arc<AtomicU64>,
+        total: Option<u64>,
+    },
+}
+
+impl ProgressSource {
+    fn sample(&self) -> (u64, Option<u64>, Option<String>) {
+        match self {
+            ProgressSource::DecodeTrace { trace, total } => {
+                (trace.decode_deliveries(), *total, None)
+            }
+            ProgressSource::AnalysisTrace { trace, total } => {
+                let forward_over = trace.eof_seen.load(Ordering::SeqCst)
+                    || (*total > 0 && trace.analysis_completions() >= *total);
+                if forward_over {
+                    let backfill_total = trace.backfill_tracks_total.load(Ordering::SeqCst);
+                    (
+                        trace.backfill_tracks_done.load(Ordering::SeqCst),
+                        (backfill_total > 0).then_some(backfill_total),
+                        Some("Backfilling tracks".to_string()),
+                    )
+                } else {
+                    (
+                        trace.analysis_completions(),
+                        (*total > 0).then_some(*total),
+                        None,
+                    )
+                }
+            }
+            ProgressSource::AtomicPair { done, total, stage } => {
+                let t = total.load(Ordering::SeqCst);
+                (
+                    done.load(Ordering::SeqCst),
+                    (t > 0).then_some(t),
+                    Some((*stage).to_string()),
+                )
+            }
+            ProgressSource::WalkSteps { fwd, bwd, total } => (
+                fwd.load(Ordering::SeqCst) + bwd.load(Ordering::SeqCst),
+                *total,
+                None,
+            ),
+        }
+    }
+}
+
 struct RealJob {
     cancel: CancelFlag,
     events: mpsc::Receiver<JobEventUi>,
     /// Kept so worker threads can clone a sender for this job.
     tx: mpsc::Sender<JobEventUi>,
+    progress: Option<ProgressSource>,
+    last_progress: Option<(u64, Option<u64>, Option<String>)>,
     finished: bool,
 }
 
@@ -371,10 +485,15 @@ impl RealBridge {
         let Some(path) = self.info.as_ref().map(|i| i.path.clone()) else {
             return;
         };
-        match blurcue_engine::preview::PreviewSession::open(&path, engine_settings(&self.settings))
-        {
+        let settings = engine_settings(&self.settings);
+        match blurcue_engine::preview::PreviewSession::open(&path, settings.clone()) {
             Ok(preview) => {
-                self.img_worker = Some(ImageWorker::start(preview, self.img_tx.clone()));
+                self.img_worker = Some(ImageWorker::start(
+                    path,
+                    preview,
+                    settings,
+                    self.img_tx.clone(),
+                ));
             }
             Err(e) => {
                 // Surface through the same channel as indexing failures: a
@@ -670,95 +789,39 @@ fn receipt_to_ui(receipt: blurcue_engine::jobs::JobReceipt) -> JobReceiptUi {
         audio_packets_written: receipt.audio_packets_written,
         revision: receipt.revision,
         job_tag: receipt.job_tag,
-        detector_schedule: receipt.detector_schedule.map(|s| {
-            crate::bridge::DetectorScheduleReceiptUi {
-                mode: s.mode,
-                source_width: s.source_width,
-                source_height: s.source_height,
-                planned_views_per_frame: s.planned_views_per_frame,
-                observed_view_calls: s.observed_view_calls,
-                presented_frames: s.presented_frames,
-            }
-        }),
+        detector_schedule: receipt.detector_schedule,
         project_label: None,
     }
 }
 
-fn detector_variant_to_engine(v: crate::bridge::DetectorVariantUi) -> DetectorVariantChoice {
-    match v {
-        crate::bridge::DetectorVariantUi::Auto => DetectorVariantChoice::Auto,
-        crate::bridge::DetectorVariantUi::Large => DetectorVariantChoice::Large,
-        crate::bridge::DetectorVariantUi::Medium => DetectorVariantChoice::Medium,
-        crate::bridge::DetectorVariantUi::Nano => DetectorVariantChoice::Nano,
-    }
-}
-
-/// Map the UI settings mirror onto the engine's full settings struct. Every
-/// engine field the UI exposes is carried 1:1; the editor defaults drive the
-/// engine's `review_overlays_default` (its only editor-side field). Jobs
-/// freeze this conversion at submission.
+/// Map the UI settings onto the engine's full settings struct. Jobs freeze
+/// this conversion at submission.
 fn settings_to_engine(s: &SettingsUi) -> Settings {
     Settings {
         detector: blurcue_engine::settings::DetectorSettings {
             high_score_threshold: s.detector.high_score_threshold,
             low_score_threshold: s.detector.low_score_threshold,
             selected_classes: s.detector.selected_classes.clone(),
-            view_schedule: match s.detector.view_schedule() {
-                crate::bridge::ViewScheduleUi::FullFrameOnly => ViewSchedule::FullFrameOnly,
-                crate::bridge::ViewScheduleUi::Auto {
-                    tile_size_px,
-                    tile_overlap,
-                    min_full_frame_dim,
-                } => ViewSchedule::Auto {
-                    tile_size_px,
-                    tile_overlap,
-                    min_full_frame_dim,
-                },
-            },
+            view_schedule: s.detector.view_schedule(),
             merge_iou: s.detector.merge_iou,
             box_margin: s.detector.box_margin,
-            variant: detector_variant_to_engine(s.detector.variant),
+            variant: s.detector.variant,
             roi_zoom_refine: s.detector.roi_zoom_refine,
             max_batch_size: s.detector.max_batch_size.max(1),
             ..Settings::default().detector
         },
-        tracking: blurcue_engine::settings::TrackingSettings {
-            high_gate_distance: s.tracking.high_gate_distance,
-            low_gate_distance: s.tracking.low_gate_distance,
-            max_age_frames: s.tracking.max_age_frames,
-            min_hits: s.tracking.min_hits,
-        },
-        recovery: blurcue_engine::settings::RecoverySettings {
-            enabled: s.recovery.enabled,
-            max_recovery_gap_frames: s.recovery.max_recovery_gap_frames,
-            min_confidence: s.recovery.min_confidence,
-            max_failed_attempts: s.recovery.max_failed_attempts,
-            min_visible_fraction: s.recovery.min_visible_fraction,
-            max_cross_iou: s.recovery.max_cross_iou,
-            variant: match s.recovery.variant {
-                crate::bridge::TrackerVariantUi::Auto => TrackerVariantChoice::Auto,
-                crate::bridge::TrackerVariantUi::Base => TrackerVariantChoice::Base,
-                crate::bridge::TrackerVariantUi::Small => TrackerVariantChoice::Small,
-            },
-        },
+        tracking: s.tracking.clone(),
+        recovery: s.recovery.clone(),
         masks: blurcue_engine::settings::MaskSettings {
             enabled: s.masks_enabled,
         },
         render: RenderSettings {
-            effect: match s.render.effect {
-                crate::bridge::EffectUi::Blur => EffectChoice::Blur,
-                crate::bridge::EffectUi::Pixelate => EffectChoice::Pixelate,
-                crate::bridge::EffectUi::Blackout => EffectChoice::Blackout,
-            },
+            effect: s.render.effect,
             blur_radius_px: s.render.blur_radius_px,
             pixelate_block_px: s.render.pixelate_block_px,
             review_overlays_default: s.editor.show_review_overlays,
         },
-        export: ExportSettings {
-            also_save_project: s.export.also_save_project,
-            video_crf: s.export.video_crf,
-            video_preset: s.export.video_preset.clone(),
-        },
+        export: s.export.clone(),
     }
 }
 
@@ -810,32 +873,32 @@ impl RealBridge {
     }
 }
 
-impl Bridge for RealBridge {
-    fn open_project(&mut self, path: &Path) -> BridgeResult<ProjectInfo> {
+fn source_info_from_session(session: &EditorSession) -> BridgeResult<SourceInfo> {
+    let binding = session.source().map_err(map_engine_err)?;
+    let tf = blurcue_domain::DisplayTransform::new(
+        binding.orientation,
+        binding.coded_width,
+        binding.coded_height,
+    );
+    let (display_width, display_height) = tf.display_size();
+    Ok(SourceInfo {
+        path: binding.path,
+        display_width,
+        display_height,
+        orientation: binding.orientation,
+        time_base: binding.time_base,
+        start_pts: binding.start_pts,
+        fingerprint: binding.fingerprint,
+        duration_seconds: binding.duration_seconds,
+    })
+}
+
+impl RealBridge {
+    pub(crate) fn open_project(&mut self, path: &Path) -> BridgeResult<ProjectInfo> {
         let session = EditorSession::open(path).map_err(map_engine_err)?;
         let head = session.head_revision().map_err(map_engine_err)?;
         let document_id = session.document_id().map_err(map_engine_err)?;
-        // Source info from a frozen snapshot (types stay inferred — the
-        // desktop may not name blurcue_project types).
-        let snapshot = session.snapshot().map_err(map_engine_err)?;
-        let binding = snapshot.source().map_err(|e| map_engine_err(e.into()))?;
-        let tf = blurcue_domain::DisplayTransform::new(
-            binding.orientation,
-            binding.coded_width,
-            binding.coded_height,
-        );
-        let (display_width, display_height) = tf.display_size();
-        let source = SourceInfo {
-            path: binding.path.clone(),
-            display_width,
-            display_height,
-            orientation: binding.orientation,
-            time_base: binding.time_base,
-            start_pts: binding.start_pts,
-            fingerprint: binding.fingerprint.clone(),
-            duration_seconds: binding.duration_seconds,
-        };
-
+        let source = source_info_from_session(&session)?;
         let frame_count = session.frame_count(SINGLE_SOURCE).map_err(map_engine_err)?;
         self.session = Some(session);
         let info = ProjectInfo {
@@ -847,11 +910,10 @@ impl Bridge for RealBridge {
         };
         self.info = Some(info.clone());
         self.reset_workers();
-        drop(snapshot); // end the frozen read view (types stay inferred)
         Ok(info)
     }
 
-    fn create_project_for_video(
+    pub(crate) fn create_project_for_video(
         &mut self,
         video: &Path,
         project_path: &Path,
@@ -860,26 +922,9 @@ impl Bridge for RealBridge {
             EditorSession::create_from_video(project_path, video).map_err(map_engine_err)?;
         let head = session.head_revision().map_err(map_engine_err)?;
         let document_id = session.document_id().map_err(map_engine_err)?;
-        let snapshot = session.snapshot().map_err(map_engine_err)?;
-        let binding = snapshot.source().map_err(|e| map_engine_err(e.into()))?;
-        let tf = blurcue_domain::DisplayTransform::new(
-            binding.orientation,
-            binding.coded_width,
-            binding.coded_height,
-        );
-        let (display_width, display_height) = tf.display_size();
-        let source = SourceInfo {
-            path: binding.path.clone(),
-            display_width,
-            display_height,
-            orientation: binding.orientation,
-            time_base: binding.time_base,
-            start_pts: binding.start_pts,
-            fingerprint: binding.fingerprint.clone(),
-            duration_seconds: binding.duration_seconds,
-        };
+        let source = source_info_from_session(&session)?;
         // Fresh manual-box projects start with an empty frame index; the
-        // index worker builds it in the background ( cancellable, off the UI
+        // index worker builds it in the background (cancellable, off the UI
         // thread) and persists it when complete.
         let frame_count = session.frame_count(SINGLE_SOURCE).unwrap_or(0);
         self.session = Some(session);
@@ -892,11 +937,10 @@ impl Bridge for RealBridge {
         };
         self.info = Some(info.clone());
         self.reset_workers();
-        drop(snapshot);
         Ok(info)
     }
 
-    fn save_as(&mut self, dest: &Path) -> BridgeResult<ProjectInfo> {
+    pub(crate) fn save_as(&mut self, dest: &Path) -> BridgeResult<ProjectInfo> {
         self.session()?.save_as(dest).map_err(map_engine_err)?;
         let mut info = self.info.clone().ok_or(BridgeError::NoProject)?;
         info.path = dest.to_path_buf();
@@ -906,41 +950,41 @@ impl Bridge for RealBridge {
         Ok(info)
     }
 
-    fn project(&self) -> Option<&ProjectInfo> {
+    pub(crate) fn project(&self) -> Option<&ProjectInfo> {
         self.info.as_ref()
     }
 
-    fn head_revision(&self) -> BridgeResult<RevisionId> {
+    pub(crate) fn head_revision(&self) -> BridgeResult<RevisionId> {
         self.session()?.head_revision().map_err(map_engine_err)
     }
 
-    fn tracks(&self) -> BridgeResult<Vec<Track>> {
+    pub(crate) fn tracks(&self) -> BridgeResult<Vec<Track>> {
         self.session()?.tracks().map_err(map_engine_err)
     }
 
-    fn observations_at(&self, key: FrameKey) -> BridgeResult<Vec<Observation>> {
+    pub(crate) fn observations_at(&self, key: FrameKey) -> BridgeResult<Vec<Observation>> {
         self.session()?.observations_at(key).map_err(map_engine_err)
     }
 
-    fn observations_for_track(&self, track: TrackId) -> BridgeResult<Vec<Observation>> {
+    pub(crate) fn observations_for_track(&self, track: TrackId) -> BridgeResult<Vec<Observation>> {
         self.session()?
             .observations_for_track(track)
             .map_err(map_engine_err)
     }
 
-    fn stale_spans(&self) -> BridgeResult<Vec<blurcue_domain::StaleSpan>> {
+    pub(crate) fn stale_spans(&self) -> BridgeResult<Vec<blurcue_domain::StaleSpan>> {
         self.session()?.stale_spans().map_err(map_engine_err)
     }
 
-    fn suppressions(&self) -> BridgeResult<Vec<Suppression>> {
+    pub(crate) fn suppressions(&self) -> BridgeResult<Vec<Suppression>> {
         self.session()?.suppressions().map_err(map_engine_err)
     }
 
-    fn presentation_times(&self) -> BridgeResult<Vec<MediaTime>> {
+    pub(crate) fn presentation_times(&self) -> BridgeResult<Vec<MediaTime>> {
         self.times_or_fallback()
     }
 
-    fn frame_count(&self) -> BridgeResult<u64> {
+    pub(crate) fn frame_count(&self) -> BridgeResult<u64> {
         let session = self.session()?;
         let doc_count = session.frame_count(SINGLE_SOURCE).map_err(map_engine_err)?;
         if doc_count > 0 {
@@ -949,22 +993,22 @@ impl Bridge for RealBridge {
         Ok(self.times_shared.lock().expect("times lock").len() as u64)
     }
 
-    fn class_map(&self) -> BridgeResult<ClassMap> {
+    pub(crate) fn class_map(&self) -> BridgeResult<ClassMap> {
         self.session()?.class_map().map_err(map_engine_err)
     }
 
-    fn mask(
+    pub(crate) fn mask(
         &self,
         id: blurcue_domain::track::MaskId,
     ) -> BridgeResult<Option<blurcue_domain::RoiMask>> {
         self.session()?.mask(id).map_err(map_engine_err)
     }
 
-    fn probe_fingerprint(&self, path: &Path) -> BridgeResult<String> {
+    pub(crate) fn probe_fingerprint(&self, path: &Path) -> BridgeResult<String> {
         blurcue_engine::resources::probe_file_fingerprint(path).map_err(BridgeError::Job)
     }
 
-    fn relink_source(
+    pub(crate) fn relink_source(
         &mut self,
         path: &Path,
         fingerprint: Option<&str>,
@@ -976,27 +1020,7 @@ impl Bridge for RealBridge {
                 .relink_source(path, fingerprint, relink_unverified)
                 .map_err(map_engine_err)?;
         }
-        // Re-read the source binding so the returned SourceInfo carries the
-        // relinked path (and refreshed fingerprint) exactly as at open.
-        let snapshot = self.session()?.snapshot().map_err(map_engine_err)?;
-        let binding = snapshot.source().map_err(|e| map_engine_err(e.into()))?;
-        let tf = blurcue_domain::DisplayTransform::new(
-            binding.orientation,
-            binding.coded_width,
-            binding.coded_height,
-        );
-        let (display_width, display_height) = tf.display_size();
-        let source = SourceInfo {
-            path: binding.path.clone(),
-            display_width,
-            display_height,
-            orientation: binding.orientation,
-            time_base: binding.time_base,
-            start_pts: binding.start_pts,
-            fingerprint: binding.fingerprint.clone(),
-            duration_seconds: binding.duration_seconds,
-        };
-        drop(snapshot);
+        let source = source_info_from_session(self.session()?)?;
         if let Some(info) = self.info.as_mut() {
             info.source = source.clone();
         }
@@ -1005,7 +1029,7 @@ impl Bridge for RealBridge {
 
     // ---- model delivery -------------------------------------------------------
 
-    fn request_pack_download(&mut self, pack_ids: &[&str]) -> BridgeResult<()> {
+    pub(crate) fn request_pack_download(&mut self, pack_ids: &[&str]) -> BridgeResult<()> {
         let service = self.delivery();
         for (_id, result) in service.request_all(pack_ids) {
             if let Err(e) = result {
@@ -1021,11 +1045,11 @@ impl Bridge for RealBridge {
         Ok(())
     }
 
-    fn cancel_pack_download(&mut self, pack_id: &str) {
+    pub(crate) fn cancel_pack_download(&mut self, pack_id: &str) {
         self.delivery().cancel(pack_id);
     }
 
-    fn poll_delivery_events(&mut self) -> Vec<DeliveryEventUi> {
+    pub(crate) fn poll_delivery_events(&mut self) -> Vec<DeliveryEventUi> {
         self.delivery()
             .poll_events()
             .into_iter()
@@ -1069,41 +1093,15 @@ impl Bridge for RealBridge {
             .collect()
     }
 
-    fn delivery_statuses(&mut self) -> Vec<PackDeliveryStatusUi> {
-        self.delivery()
-            .snapshot()
-            .into_iter()
-            .map(|s| PackDeliveryStatusUi {
-                pack_id: s.pack_id,
-                phase: match s.phase {
-                    blurcue_engine::download::DeliveryPhase::Idle => DeliveryPhaseUi::Idle,
-                    blurcue_engine::download::DeliveryPhase::Downloading => {
-                        DeliveryPhaseUi::Downloading
-                    }
-                    blurcue_engine::download::DeliveryPhase::Verifying => {
-                        DeliveryPhaseUi::Verifying
-                    }
-                    blurcue_engine::download::DeliveryPhase::Activating => {
-                        DeliveryPhaseUi::Activating
-                    }
-                    blurcue_engine::download::DeliveryPhase::Installed => {
-                        DeliveryPhaseUi::Installed
-                    }
-                    blurcue_engine::download::DeliveryPhase::Failed => DeliveryPhaseUi::Failed,
-                    blurcue_engine::download::DeliveryPhase::Cancelled => {
-                        DeliveryPhaseUi::Cancelled
-                    }
-                },
-                done_bytes: s.done_bytes,
-                total_bytes: s.total_bytes,
-                current_file: s.current_file,
-                revision: s.revision,
-                error: s.error,
-            })
-            .collect()
+    pub(crate) fn delivery_statuses(&mut self) -> Vec<PackDeliveryStatusUi> {
+        self.delivery().snapshot()
     }
 
-    fn import_pack_dir(&mut self, dir: &Path, pack_id: &str) -> BridgeResult<CapabilitiesUi> {
+    pub(crate) fn import_pack_dir(
+        &mut self,
+        dir: &Path,
+        pack_id: &str,
+    ) -> BridgeResult<CapabilitiesUi> {
         let catalog = blurcue_engine::catalog::ModelCatalog::embedded();
         let pack = catalog
             .pack(pack_id)
@@ -1113,7 +1111,11 @@ impl Bridge for RealBridge {
         Ok(self.capabilities())
     }
 
-    fn apply_edit(&mut self, cmd: EditCommand, expected_base: RevisionId) -> BridgeResult<EditAck> {
+    pub(crate) fn apply_edit(
+        &mut self,
+        cmd: EditCommand,
+        expected_base: RevisionId,
+    ) -> BridgeResult<EditAck> {
         let outcome = self.session_mut()?.apply_edit(cmd, expected_base)?;
         let ack = EditAck {
             revision: outcome.revision,
@@ -1126,7 +1128,7 @@ impl Bridge for RealBridge {
         Ok(ack)
     }
 
-    fn undo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
+    pub(crate) fn undo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
         let outcome = self.session_mut()?.undo(expected_base)?;
         if let Some(info) = self.info.as_mut() {
             info.head_revision = outcome.revision;
@@ -1134,7 +1136,7 @@ impl Bridge for RealBridge {
         Ok(outcome.revision)
     }
 
-    fn redo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
+    pub(crate) fn redo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
         let outcome = self.session_mut()?.redo(expected_base)?;
         if let Some(info) = self.info.as_mut() {
             info.head_revision = outcome.revision;
@@ -1144,11 +1146,11 @@ impl Bridge for RealBridge {
 
     // ---- async images --------------------------------------------------------
 
-    fn images_available(&self) -> bool {
+    pub(crate) fn images_available(&self) -> bool {
         self.img_worker.is_some()
     }
 
-    fn request_image(&mut self, key: FrameKey, kind: ImageKind, tag: u64) {
+    pub(crate) fn request_image(&mut self, key: FrameKey, kind: ImageKind, tag: u64) {
         let Some(worker) = self.img_worker.as_ref() else {
             return;
         };
@@ -1161,23 +1163,31 @@ impl Bridge for RealBridge {
             .as_ref()
             .map(|i| i.document_id.clone())
             .unwrap_or_default();
-        let _ = worker.req_tx.send(ImageRequest {
+        let req = ImageRequest {
             tag,
             kind,
             key,
             settings: preview_settings(&self.settings),
             head,
             document_id,
-        });
+        };
+        match kind {
+            ImageKind::Thumbnail { .. } => {
+                let _ = worker.thumb_tx.send(req);
+            }
+            ImageKind::Raw | ImageKind::Preview => {
+                let _ = worker.req_tx.send(req);
+            }
+        }
     }
 
-    fn poll_image(&mut self) -> Option<ImageReply> {
+    pub(crate) fn poll_image(&mut self) -> Option<ImageReply> {
         self.img_rx.try_recv().ok()
     }
 
     // ---- jobs -----------------------------------------------------------------
 
-    fn start_direct_export(&mut self, opts: DirectExportUi) -> BridgeResult<u64> {
+    pub(crate) fn start_direct_export(&mut self, opts: DirectExportUi) -> BridgeResult<u64> {
         let engine_opts = DirectExportOptions {
             source: opts.source_video.clone(),
             output_video: opts.output_video.clone(),
@@ -1217,39 +1227,26 @@ impl Bridge for RealBridge {
             .filter(|i| i.source.path == opts.source_video)
             .map(|i| live_frame_count(self, &i.source.path))
             .unwrap_or(0);
+        let trace = Arc::new(blurcue_engine::pipeline::PipelineTrace::default());
+        self.set_job_progress(
+            id,
+            ProgressSource::DecodeTrace {
+                trace: Arc::clone(&trace),
+                total: (total > 0).then_some(total),
+            },
+        );
         std::thread::spawn(move || {
-            let trace = Arc::new(blurcue_engine::pipeline::PipelineTrace::default());
-            // Live progress from the shared trace (decode deliveries vs the
-            // known total), same as the reviewed path.
-            let done = Arc::new(AtomicBool::new(false));
-            {
-                let tx = tx.clone();
-                let trace = trace.clone();
-                let done = done.clone();
-                std::thread::spawn(move || {
-                    while !done.load(Ordering::SeqCst) {
-                        let _ = tx.send(JobEventUi::Progress {
-                            job: id,
-                            completed: trace.decode_deliveries(),
-                            total: if total > 0 { Some(total) } else { None },
-                            stage: None,
-                        });
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                });
-            }
-            let outcome = match run_direct_export(engine_opts, cancel, trace.clone()) {
+            let outcome = match run_direct_export(engine_opts, cancel, trace) {
                 Ok((receipt, _trace)) => JobOutcomeUi::Completed(receipt_to_ui(receipt)),
                 Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
                 Err(e) => JobOutcomeUi::Failed(map_engine_err(e).to_string()),
             };
-            done.store(true, Ordering::SeqCst);
             let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
         });
         Ok(id)
     }
 
-    fn start_reviewed_export(&mut self, opts: ReviewedExportUi) -> BridgeResult<u64> {
+    pub(crate) fn start_reviewed_export(&mut self, opts: ReviewedExportUi) -> BridgeResult<u64> {
         let engine_opts = RenderOptions {
             project_path: opts.project_path.clone(),
             output_video: opts.output_video.clone(),
@@ -1259,68 +1256,42 @@ impl Bridge for RealBridge {
         let id = self.allocate_job();
         let cancel = self.jobs[&id].cancel.clone();
         let tx = self.job_tx(id);
+        let trace = Arc::new(PipelineTrace::default());
+        let total = engine_total_frames(&engine_opts.project_path);
+        self.set_job_progress(
+            id,
+            ProgressSource::DecodeTrace {
+                trace: Arc::clone(&trace),
+                total,
+            },
+        );
         std::thread::spawn(move || {
-            let trace = Arc::new(PipelineTrace::default());
-            // Live progress from the shared trace (decode deliveries vs
-            // total). The poller stops when the runner signals completion.
-            let done = Arc::new(AtomicBool::new(false));
-            {
-                let tx = tx.clone();
-                let trace = trace.clone();
-                let done = done.clone();
-                let total = engine_total_frames(&engine_opts.project_path);
-                std::thread::spawn(move || {
-                    while !done.load(Ordering::SeqCst) {
-                        let _ = tx.send(JobEventUi::Progress {
-                            job: id,
-                            completed: trace.decode_deliveries(),
-                            total,
-                            stage: None,
-                        });
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                });
-            }
             let outcome = match run_reviewed_export(engine_opts, cancel, trace) {
                 Ok(receipt) => JobOutcomeUi::Completed(receipt_to_ui(receipt)),
                 Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
                 Err(e) => JobOutcomeUi::Failed(map_engine_err(e).to_string()),
             };
-            done.store(true, Ordering::SeqCst);
             let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
         });
         Ok(id)
     }
 
-    fn start_mask_batch(&mut self) -> BridgeResult<u64> {
+    pub(crate) fn start_mask_batch(&mut self) -> BridgeResult<u64> {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let id = self.allocate_job();
         let cancel = self.jobs[&id].cancel.clone();
         let tx = self.job_tx(id);
         let project_path = info.path.clone();
-        // Shared counters the progress poller reads: the engine reports
-        // per-frame progress; the strip shows "refining masks k / n".
         let frames_done = Arc::new(AtomicU64::new(0));
         let frames_total = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicBool::new(false));
-        {
-            let tx = tx.clone();
-            let frames_done = Arc::clone(&frames_done);
-            let frames_total = Arc::clone(&frames_total);
-            let done = Arc::clone(&done);
-            std::thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    let t = frames_total.load(Ordering::SeqCst);
-                    let _ = tx.send(JobEventUi::Progress {
-                        job: id,
-                        completed: frames_done.load(Ordering::SeqCst),
-                        total: (t > 0).then_some(t),
-                        stage: Some("Refining masks".to_string()),
-                    });
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-            });
-        }
+        self.set_job_progress(
+            id,
+            ProgressSource::AtomicPair {
+                done: Arc::clone(&frames_done),
+                total: Arc::clone(&frames_total),
+                stage: "Refining masks",
+            },
+        );
         std::thread::spawn(move || {
             let frames_done_cb = Arc::clone(&frames_done);
             let frames_total_cb = Arc::clone(&frames_total);
@@ -1351,13 +1322,12 @@ impl Bridge for RealBridge {
                 Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
                 Err(e) => JobOutcomeUi::Failed(map_engine_err(e).to_string()),
             };
-            done.store(true, Ordering::SeqCst);
             let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
         });
         Ok(id)
     }
 
-    fn start_analysis(&mut self) -> BridgeResult<u64> {
+    pub(crate) fn start_analysis(&mut self) -> BridgeResult<u64> {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         // Freeze the base revision NOW: the staged result is pinned to it and
         // an edit after submission makes the result stale.
@@ -1401,44 +1371,13 @@ impl Bridge for RealBridge {
         // whole forward pass would run as "123 / ?" even though the
         // timeline already knows the real count.
         let total = live_frame_count(self, &info.source.path);
-        let done = Arc::new(AtomicBool::new(false));
-        {
-            let tx = tx.clone();
-            let trace = trace.clone();
-            let done = done.clone();
-            std::thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    // Once the forward pass is over the bar switches to the
-                    // backfill stage IMMEDIATELY (even while the walk set is
-                    // still being planned, and even when the frame total was
-                    // unknown) — the frozen "900" look is exactly what this
-                    // exists to prevent.
-                    let forward_over = trace.eof_seen.load(Ordering::SeqCst)
-                        || (total > 0 && trace.analysis_completions() >= total);
-                    let backfill_total = trace.backfill_tracks_total.load(Ordering::SeqCst);
-                    let (completed, stage, tot) = if forward_over {
-                        (
-                            trace.backfill_tracks_done.load(Ordering::SeqCst),
-                            Some("Backfilling tracks".to_string()),
-                            (backfill_total > 0).then_some(backfill_total),
-                        )
-                    } else {
-                        (
-                            trace.analysis_completions(),
-                            None,
-                            if total > 0 { Some(total) } else { None },
-                        )
-                    };
-                    let _ = tx.send(JobEventUi::Progress {
-                        job: id,
-                        completed,
-                        total: tot,
-                        stage,
-                    });
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-            });
-        }
+        self.set_job_progress(
+            id,
+            ProgressSource::AnalysisTrace {
+                trace: Arc::clone(&trace),
+                total,
+            },
+        );
         std::thread::spawn(move || {
             let mut staged_ready: Option<(PathBuf, u64, u32)> = None;
             let outcome = match staged_pipeline::run_auto_annotate_staged(opts, cancel, trace) {
@@ -1475,7 +1414,6 @@ impl Bridge for RealBridge {
                     generation,
                 });
             }
-            done.store(true, Ordering::SeqCst);
             let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
         });
         Ok(id)
@@ -1487,7 +1425,7 @@ impl Bridge for RealBridge {
     /// base revision) and the UI commits them as one revision-checked patch.
     /// A `SpanRetrack` request runs both directions on the worker and merges
     /// the boxes into a single patch.
-    fn start_track_walk(
+    pub(crate) fn start_track_walk(
         &mut self,
         track: TrackId,
         seed_frame: FrameIndex,
@@ -1499,45 +1437,34 @@ impl Bridge for RealBridge {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let base = self.session()?.head_revision().map_err(map_engine_err)?;
         let document_id = info.document_id.clone();
-        // OTHER tracks' boxes per frame: the until-loss merge check (a walk
-        // that drifts onto another track's object stops and says so).
-        // Anchored rows carry independently supported evidence — same-class
-        // walks must not approach them even at low IoU.
-        let mut others = std::collections::BTreeMap::new();
-        {
+        // Single SQL pass for tracks + other-track observations (avoids N+1 queries).
+        let (target_class, target_end_frame, target_obs, target_suppressions, others) = {
             let session = self.session()?;
-            for t in session.tracks().map_err(map_engine_err)? {
-                if t.id == track {
-                    continue;
-                }
-                for o in session
-                    .observations_for_track(t.id)
-                    .map_err(map_engine_err)?
-                {
+            let all_tracks = session.tracks().map_err(map_engine_err)?;
+            let target = all_tracks
+                .iter()
+                .find(|t| t.id == track)
+                .ok_or(BridgeError::NoProject)?;
+            let class_by_track: std::collections::HashMap<TrackId, blurcue_domain::ClassId> =
+                all_tracks.iter().map(|t| (t.id, t.class)).collect();
+
+            let mut others = std::collections::BTreeMap::new();
+            for o in session
+                .observations_except_track(track)
+                .map_err(map_engine_err)?
+            {
+                if let Some(&class) = class_by_track.get(&o.track) {
                     others.entry(o.frame.index.0).or_insert_with(Vec::new).push(
                         blurcue_engine::pipeline::retrack::OtherTrackBox {
-                            track: t.id,
-                            class: t.class,
+                            track: o.track,
+                            class,
                             rect: o.rect,
                             anchored: o.anchor.is_some(),
                         },
                     );
                 }
             }
-        }
-        let snapshot = walk::TrackSnapshot {
-            track,
-            source: SINGLE_SOURCE,
-            class: self
-                .session()?
-                .tracks()
-                .map_err(map_engine_err)?
-                .iter()
-                .find(|t| t.id == track)
-                .map(|t| t.class)
-                .ok_or(BridgeError::NoProject)?,
-            observations: self
-                .session()?
+            let target_obs = session
                 .observations_for_track(track)
                 .map_err(map_engine_err)?
                 .into_iter()
@@ -1552,23 +1479,29 @@ impl Bridge for RealBridge {
                         },
                     )
                 })
-                .collect(),
-            suppressions: self
-                .session()?
+                .collect();
+            let target_suppressions = session
                 .suppressions()
                 .map_err(map_engine_err)?
                 .iter()
                 .filter(|s| s.track == track)
                 .map(|s| (s.from.0, s.to.0))
-                .collect(),
-            end_frame: self
-                .session()?
-                .tracks()
-                .map_err(map_engine_err)?
-                .iter()
-                .find(|t| t.id == track)
-                .and_then(|t| t.end_frame())
-                .map(|f| f.0),
+                .collect();
+            (
+                target.class,
+                target.end_frame().map(|f| f.0),
+                target_obs,
+                target_suppressions,
+                others,
+            )
+        };
+        let snapshot = walk::TrackSnapshot {
+            track,
+            source: SINGLE_SOURCE,
+            class: target_class,
+            observations: target_obs,
+            suppressions: target_suppressions,
+            end_frame: target_end_frame,
             others,
         };
         // The seed box must exist (the UI only offers tracking on a box).
@@ -1630,14 +1563,8 @@ impl Bridge for RealBridge {
                 seed_frame.0.saturating_sub(1).max(span.0),
             ),
         };
-        // Live walk progress: per-side counters summed by a poller so the
-        // span retrack reports CUMULATIVE accepted steps. The total is
-        // known only for bounded spans; until-loss walks stay indeterminate
-        // with a live count, and the stop reason lands on the terminal
-        // event.
         let fwd_steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let bwd_steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let walk_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let progress_total: Option<u64> = match request {
             WalkRequestUi::Forward { max_frames, .. }
             | WalkRequestUi::Backward { max_frames, .. } => Some(u64::from(max_frames)),
@@ -1645,23 +1572,14 @@ impl Bridge for RealBridge {
                 retrack_frames.0.min(max_span) + retrack_frames.1.min(max_span),
             )),
         };
-        {
-            let tx = tx.clone();
-            let fwd = fwd_steps.clone();
-            let bwd = bwd_steps.clone();
-            let done = walk_done.clone();
-            std::thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    let _ = tx.send(JobEventUi::Progress {
-                        job: id,
-                        completed: fwd.load(Ordering::SeqCst) + bwd.load(Ordering::SeqCst),
-                        total: progress_total,
-                        stage: None,
-                    });
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            });
-        }
+        self.set_job_progress(
+            id,
+            ProgressSource::WalkSteps {
+                fwd: Arc::clone(&fwd_steps),
+                bwd: Arc::clone(&bwd_steps),
+                total: progress_total,
+            },
+        );
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let run_one = |forward: bool,
@@ -1698,7 +1616,6 @@ impl Bridge for RealBridge {
                     }
                 }
             };
-            walk_done.store(true, Ordering::SeqCst);
             let outcome = (|| {
                 let (mut boxes, stop_text, inference_ms) = match request {
                     WalkRequestUi::Forward { max_frames, .. } => run_one(true, max_frames)?,
@@ -1788,7 +1705,7 @@ impl Bridge for RealBridge {
     /// pack required). Delivers `SnapReady` with the mask's tight bounds as
     /// a BOX; an empty/failed snap delivers `tight: None` (the drawn box is
     /// kept) and the Terminal event explains why.
-    fn start_box_snap(
+    pub(crate) fn start_box_snap(
         &mut self,
         track: TrackId,
         frame: FrameKey,
@@ -1871,7 +1788,7 @@ impl Bridge for RealBridge {
     /// Explicit refine-to-mask probe on the warm mask worker: delivers
     /// `MaskReady` with the exact candidate (tight-packed by the engine);
     /// nothing is applied until the user accepts in the preview dialog.
-    fn start_mask_refine(
+    pub(crate) fn start_mask_refine(
         &mut self,
         track: TrackId,
         frame: FrameKey,
@@ -1954,14 +1871,28 @@ impl Bridge for RealBridge {
         Ok(id)
     }
 
-    fn poll_job_event(&mut self, job: u64) -> Option<JobEventUi> {
+    pub(crate) fn poll_job_event(&mut self, job: u64) -> Option<JobEventUi> {
         let entry = self.jobs.get_mut(&job)?;
         if entry.finished {
             return None;
         }
         let ev = match entry.events.try_recv() {
             Ok(ev) => ev,
-            Err(_) => return None,
+            Err(_) => {
+                if let Some(src) = entry.progress.as_ref() {
+                    let sample = src.sample();
+                    if entry.last_progress.as_ref() != Some(&sample) {
+                        entry.last_progress = Some(sample.clone());
+                        return Some(JobEventUi::Progress {
+                            job,
+                            completed: sample.0,
+                            total: sample.1,
+                            stage: sample.2,
+                        });
+                    }
+                }
+                return None;
+            }
         };
         match ev {
             // Internal: the staged pass finished; hold the staging file for
@@ -1994,7 +1925,7 @@ impl Bridge for RealBridge {
         }
     }
 
-    fn cancel_job(&mut self, job: u64) {
+    pub(crate) fn cancel_job(&mut self, job: u64) {
         if let Some(entry) = self.jobs.get_mut(&job) {
             if !entry.finished {
                 entry.cancel.cancel();
@@ -2002,7 +1933,7 @@ impl Bridge for RealBridge {
         }
     }
 
-    fn bridge_started_jobs(&self) -> Vec<(u64, JobKindUi, String)> {
+    pub(crate) fn bridge_started_jobs(&self) -> Vec<(u64, JobKindUi, String)> {
         // The frame-index pass — build OR stored-index validation (plan 5:
         // indexing is observable like any job).
         match self.times_job {
@@ -2013,10 +1944,10 @@ impl Bridge for RealBridge {
         }
     }
 
-    fn capabilities(&self) -> CapabilitiesUi {
+    pub(crate) fn capabilities(&self) -> CapabilitiesUi {
         let c = blurcue_engine::capabilities::report_with_detector(
             "auto",
-            detector_variant_to_engine(self.settings.detector.variant),
+            self.settings.detector.variant,
         );
         CapabilitiesUi {
             requested_provider: c.detector.requested,
@@ -2024,26 +1955,14 @@ impl Bridge for RealBridge {
             accelerated: c.detector.accelerated,
             model_sha256: c.detector.model_sha256,
             detector_available: c.detector.available,
-            tracking: PackCapabilityUi {
-                available: c.tracking.available,
-                unavailable_reason: c.tracking.unavailable_reason,
-                pack_sha256: c.tracking.pack_sha256,
-                pack_revision: c.tracking.pack_revision,
-                qualified_revision: c.tracking.qualified_revision,
-            },
-            segmentation: PackCapabilityUi {
-                available: c.segmentation.available,
-                unavailable_reason: c.segmentation.unavailable_reason,
-                pack_sha256: c.segmentation.pack_sha256,
-                pack_revision: c.segmentation.pack_revision,
-                qualified_revision: c.segmentation.qualified_revision,
-            },
+            tracking: c.tracking,
+            segmentation: c.segmentation,
             platform_os: c.platform.os,
             platform_arch: c.platform.arch,
         }
     }
 
-    fn poll_index(&mut self) -> IndexPoll {
+    pub(crate) fn poll_index(&mut self) -> IndexPoll {
         self.start_indexing_if_needed();
         // Final result from the index worker: persist the completed index
         // into the open document (reopen never rescans) and report — or,
@@ -2102,41 +2021,33 @@ impl Bridge for RealBridge {
         IndexPoll::Idle
     }
 
-    fn take_document_reloaded(&mut self) -> bool {
+    pub(crate) fn take_document_reloaded(&mut self) -> bool {
         std::mem::replace(&mut self.document_reloaded, false)
     }
 
-    fn settings(&self) -> SettingsUi {
+    pub(crate) fn settings(&self) -> SettingsUi {
         self.settings.clone()
     }
 
-    fn start_batch_size_probe(
+    pub(crate) fn start_batch_size_probe(
         &self,
         variant: crate::bridge::DetectorVariantUi,
         device: crate::bridge::DeviceChoiceUi,
     ) -> std::sync::mpsc::Receiver<Result<crate::bridge::BatchProbeUi, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let eng_variant = detector_variant_to_engine(variant);
         let eng_device = match device {
             crate::bridge::DeviceChoiceUi::Auto => blurcue_engine::DeviceChoice::Auto,
             crate::bridge::DeviceChoiceUi::Cpu => blurcue_engine::DeviceChoice::Cpu,
         };
         std::thread::spawn(move || {
-            let res =
-                blurcue_engine::diagnostics::probe_detector_batch_size(eng_variant, eng_device)
-                    .map(|r| crate::bridge::BatchProbeUi {
-                        recommended: r.recommended,
-                        max_ok: r.max_ok,
-                        provider: r.provider,
-                        detail: r.detail,
-                    })
-                    .map_err(|e| e.to_string());
+            let res = blurcue_engine::diagnostics::probe_detector_batch_size(variant, eng_device)
+                .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
         rx
     }
 
-    fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()> {
+    pub(crate) fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()> {
         // Persist atomically BEFORE the in-memory swap. A failed write keeps
         // the previous saved AND live settings (the caller keeps the draft
         // open and shows the error) — a half-applied settings change is
@@ -2149,7 +2060,7 @@ impl Bridge for RealBridge {
         Ok(())
     }
 
-    fn analysis_generation(&self) -> BridgeResult<u64> {
+    pub(crate) fn analysis_generation(&self) -> BridgeResult<u64> {
         match self.session() {
             Ok(session) => Ok(u64::from(session.generation()?)),
             Err(_) => Ok(0), // no project: analysis never ran
@@ -2194,10 +2105,18 @@ impl RealBridge {
                 cancel: CancelFlag::new(),
                 events: rx,
                 tx,
+                progress: None,
+                last_progress: None,
                 finished: false,
             },
         );
         id
+    }
+
+    fn set_job_progress(&mut self, id: u64, progress: ProgressSource) {
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.progress = Some(progress);
+        }
     }
 
     fn job_tx(&self, id: u64) -> mpsc::Sender<JobEventUi> {
@@ -2215,6 +2134,7 @@ fn engine_total_frames(project_path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blurcue_engine::settings::{EffectChoice, TrackerVariantChoice};
 
     /// The user-data-dir override is PROCESS-GLOBAL: every test that uses
     /// it — the persistence tests here, and the in-app flow test, whose
@@ -2463,7 +2383,6 @@ mod in_app_flow {
     //! the persisted index. Runs the REAL detector on the REAL fixture.
 
     use super::*;
-    use crate::bridge::Bridge;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -2497,10 +2416,7 @@ mod in_app_flow {
         let document_id = info.document_id.clone();
         assert_eq!(info.source.display_width, 640);
         assert_eq!(info.source.display_height, 360);
-        assert!(
-            Bridge::images_available(&bridge),
-            "preview worker must be live"
-        );
+        assert!(bridge.images_available(), "preview worker must be live");
 
         // --- canvas image request (Raw + Preview) off the UI thread ---------
         let key = FrameKey::new(SINGLE_SOURCE, blurcue_domain::FrameIndex(5));

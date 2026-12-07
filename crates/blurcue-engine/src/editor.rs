@@ -199,6 +199,13 @@ impl EditorSession {
         Ok(self.doc.observations_for_track(track)?)
     }
 
+    pub fn observations_except_track(
+        &self,
+        exclude: TrackId,
+    ) -> Result<Vec<Observation>, EngineError> {
+        Ok(self.doc.observations_except_track(exclude)?)
+    }
+
     /// Contiguous stale-coverage ranges at the head revision: derived frames
     /// whose committed geometry predates the seed edit they depend on.
     pub fn stale_spans(&self) -> Result<Vec<blurcue_domain::StaleSpan>, EngineError> {

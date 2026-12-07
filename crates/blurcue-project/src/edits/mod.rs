@@ -1,0 +1,918 @@
+//! The edit engine: materialized commands, exact inverses, undo/redo.
+//!
+//! Model (see plan section 4 "Project format"):
+//!
+//! * Every committed edit - user edit, undo, redo - is a row in `edits` whose
+//!   forward command folds onto the previous head. Folding *all* rows therefore
+//!   always reproduces the head state, and pinned snapshots are plain SQLite
+//!   read snapshots.
+//! * Commands that allocate ids (tracks, masks, suppressions, observation
+//!   rows) are *materialized* at commit time: the allocated ids are written
+//!   into the stored command so undo/redo replay is exact.
+//! * Undo pops the top live command and commits its stored inverse as a new
+//!   edit; redo re-applies a popped forward command as a new edit. A new user
+//!   edit clears the redo stack (the undone branch is discarded).
+//! * Ids are allocated monotonically from meta counters, so a restored track
+//!   keeps its id and no later row can collide with it.
+//!
+//! `compute_inverse` reads the pre-edit state inside the same transaction as
+//! the forward application; nothing between the two can interleave.
+
+use crate::ProjectError::{self, InvalidEdit};
+use crate::ProjectResult;
+use crate::mask_store::{self, MASK_COLS, MaskRow};
+use crate::observations as store;
+use crate::observations::{ObsRow, SuppRow, TrackRow};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
+
+use blurcue_domain::{
+    ClassId, EditCommand, FrameIndex, FrameKey, FrameSpan, MaskId, NormalizedRect,
+    ObservationAnchor, ObservationOrigin, RevisionId, TrackEndReason, TrackId, TrackOrigin,
+    TrackStatus,
+};
+
+mod execute;
+mod inverse;
+mod materialize;
+
+pub(crate) use execute::execute;
+pub(crate) use inverse::compute_inverse;
+pub(crate) use materialize::materialize;
+
+/// Result of one committed edit (including undo/redo applications).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditOutcome {
+    /// The revision this edit produced (new head).
+    pub revision: RevisionId,
+    /// Tracks that came into existence through this edit. Restoring a deleted
+    /// track (undo of `DeleteTrack`, redo of a create/split) counts: the id is
+    /// identical to the original.
+    pub created_tracks: Vec<TrackId>,
+    /// Suppression ids created by this edit.
+    pub created_suppressions: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Effects {
+    pub created_tracks: Vec<TrackId>,
+    pub created_suppressions: Vec<u64>,
+}
+
+/// One write performed by a propagation: the anchor's rect written onto one
+/// frame. `old_geometry` records the replaced row's prior geometry (the frame
+/// keeps its obs id and any accepted mask); `new_obs_id` is set when the frame
+/// had no observation and one is created.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PropWrite {
+    pub frame: FrameIndex,
+    pub new_obs_id: Option<i64>,
+    pub old_geometry: Option<(NormalizedRect, ObservationOrigin)>,
+    pub new_origin: ObservationOrigin,
+    /// Pre-write stale flag of a replaced row (undo restores it exactly).
+    pub old_stale: bool,
+}
+
+/// One materialized write of the interpolation edit: the interpolated rect
+/// rides along (unlike PropagateGeometry, where every write gets the
+/// anchor's rect).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct InterpWrite {
+    pub frame: u32,
+    pub new_obs_id: Option<i64>,
+    pub old_geometry: Option<(NormalizedRect, ObservationOrigin)>,
+    pub new_rect: NormalizedRect,
+    /// Pre-write stale flag of a replaced row (undo restores it exactly).
+    pub old_stale: bool,
+}
+
+/// One write of a tracking patch: replace or create one derived observation.
+/// Replaced rows keep their obs id; `old_row` captures the exact pre-patch
+/// row (geometry, origin, score, anchor provenance) so undo restores it
+/// byte-exactly. Created rows carry the allocated id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PatchWrite {
+    pub frame: FrameIndex,
+    pub new_obs_id: Option<i64>,
+    pub old_row: Option<ObsRow>,
+    pub rect: NormalizedRect,
+    pub confidence: f32,
+}
+
+/// A committed command. User commands that need no id allocation are stored
+/// verbatim ([`StoredCommand::User`]); the rest are materialized forms. The
+/// `restore_*` variants are internal: they never originate from a user
+/// command, only as stored inverses (or as replayed undo/redo payloads).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum StoredCommand {
+    // -- materialized user commands --------------------------------------
+    CreateManualTrack {
+        track: u64,
+        obs: i64,
+        frame: FrameKey,
+        class: ClassId,
+        rect: NormalizedRect,
+    },
+    AddObservation {
+        track: u64,
+        obs: i64,
+        frame: FrameKey,
+        rect: NormalizedRect,
+        origin: ObservationOrigin,
+    },
+    AcceptMask {
+        mask: MaskRow,
+    },
+    SuppressSpan {
+        track: u64,
+        suppression: u64,
+        span: FrameSpan,
+    },
+    SplitTrack {
+        first: u64,
+        second: u64,
+        at: FrameIndex,
+    },
+    /// Explicit backward/forward propagation, materialized into the exact
+    /// write set so replay is deterministic.
+    PropagateGeometry {
+        track: u64,
+        anchor: FrameKey,
+        rect: NormalizedRect,
+        writes: Vec<PropWrite>,
+    },
+    InterpolateGeometry {
+        track: u64,
+        from: FrameKey,
+        writes: Vec<InterpWrite>,
+    },
+    /// Tracker-driven recompute (editor tracking actions and post-edit
+    /// span retracks), materialized into the exact write set plus the extent
+    /// recorded on the seed row. One journal entry = one undoable patch.
+    TrackingPatch {
+        track: u64,
+        seed: FrameKey,
+        /// Span of derived frames this patch wrote (recorded on the seed row).
+        extent: Option<FrameSpan>,
+        writes: Vec<PatchWrite>,
+    },
+
+    // -- id-free user commands -------------------------------------------
+    User(EditCommand),
+
+    // -- internal restoration primitives ----------------------------------
+    SetObservationGeometry {
+        track: u64,
+        frame: FrameKey,
+        rect: NormalizedRect,
+        origin: ObservationOrigin,
+        stale: bool,
+    },
+    /// Set (or clear) the derived-span extent recorded on one observation.
+    SetObservationExtent {
+        track: u64,
+        frame: FrameKey,
+        extent: Option<FrameSpan>,
+    },
+    RestoreObservations {
+        observations: Vec<ObsRow>,
+        masks: Vec<MaskRow>,
+    },
+    ClearObservations {
+        targets: Vec<(u64, FrameKey)>,
+    },
+    RestoreTrack {
+        track: TrackRow,
+        observations: Vec<ObsRow>,
+        masks: Vec<MaskRow>,
+        suppressions: Vec<SuppRow>,
+        /// (generation, session_track) mappings to re-establish.
+        session_map: Vec<(i64, i64)>,
+    },
+    DeleteTrack {
+        track: u64,
+    },
+    MergeTrack {
+        first: u64,
+        second: u64,
+        moved_suppressions: Vec<u64>,
+        first_status: TrackStatus,
+    },
+    SetTrackStatus {
+        track: u64,
+        status: TrackStatus,
+    },
+    SetTrackLabel {
+        track: u64,
+        label: Option<String>,
+    },
+    RestoreSuppression {
+        row: SuppRow,
+    },
+    ClearMask {
+        observation: i64,
+    },
+    RestoreMaskRow {
+        row: MaskRow,
+    },
+    /// Disjoint-effect command group. Only constructed with commands touching
+    /// disjoint rows; inverses are then independent of application order.
+    Batch {
+        parts: Vec<StoredCommand>,
+    },
+}
+
+fn invalid(msg: impl Into<String>) -> ProjectError {
+    InvalidEdit(msg.into())
+}
+
+fn corrupt(msg: impl Into<String>) -> ProjectError {
+    ProjectError::Corrupt(msg.into())
+}
+
+fn stale(expected: RevisionId, head: RevisionId) -> ProjectError {
+    ProjectError::StaleEdit {
+        expected: expected.0,
+        head: head.0,
+    }
+}
+
+pub(crate) fn validate_rect(rect: &NormalizedRect) -> ProjectResult<()> {
+    NormalizedRect::new(rect.x, rect.y, rect.w, rect.h)
+        .map(|_| ())
+        .map_err(|e| invalid(format!("invalid rect: {e}")))
+}
+
+fn require_track(conn: &Connection, track: TrackId) -> ProjectResult<TrackRow> {
+    store::track_row(conn, track)?.ok_or_else(|| invalid(format!("unknown track {track:?}")))
+}
+
+// ---- transaction drivers ----------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct EditLogRow {
+    command_json: String,
+    base_revision: i64,
+    inverse_json: String,
+    prev_live_top: i64,
+}
+
+const EDIT_COLS: &str = "seq, command_json, base_revision, resulting_revision, applied_at_ms, inverse_json, prev_live_top";
+
+fn load_edit_row(conn: &Connection, seq: i64) -> ProjectResult<EditLogRow> {
+    conn.query_row(
+        &format!("SELECT {EDIT_COLS} FROM edits WHERE seq = ?1"),
+        params![seq],
+        |r| {
+            Ok(EditLogRow {
+                command_json: r.get(1)?,
+                base_revision: r.get(2)?,
+                inverse_json: r.get(5)?,
+                prev_live_top: r.get(6)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| corrupt(format!("edit log row {seq} missing")))
+}
+
+fn parse_stored(json: &str) -> ProjectResult<StoredCommand> {
+    serde_json::from_str(json).map_err(|e| corrupt(format!("bad stored command: {e}")))
+}
+
+/// Appends the committed edit row, moves the head and the live-chain top, and
+/// (for plain user edits) clears the redo stack.
+///
+/// `prev_live_top` is the live-chain top *before* this edit; it is stored on
+/// the row as its link backwards through the live chain. When
+/// `row_becomes_top` (user edit, redo), the freshly appended row itself
+/// becomes the chain top; otherwise (undo) the chain top moves back to
+/// `prev_live_top`, the popped row's predecessor.
+/// The row to append for one committed edit.
+struct PendingEdit<'a> {
+    forward: &'a StoredCommand,
+    inverse: &'a StoredCommand,
+    base: RevisionId,
+    resulting: RevisionId,
+    /// Live-chain top before this edit; stored on the row as its backward
+    /// link through the live chain.
+    prev_live_top: i64,
+    /// When set (user edit, redo), the freshly appended row becomes the new
+    /// chain top; otherwise (undo) the chain top moves back to `prev_live_top`.
+    row_becomes_top: bool,
+}
+
+fn record_and_finish(
+    conn: &Connection,
+    edit: &PendingEdit<'_>,
+    clear_redo: bool,
+) -> ProjectResult<i64> {
+    let seq = store::bump_counter(conn, store::META_NEXT_SEQ)?;
+    let now_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    conn.execute(
+        &format!("INSERT INTO edits ({EDIT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
+        params![
+            seq,
+            serde_json::to_string(edit.forward)
+                .map_err(|e| corrupt(format!("serialize forward: {e}")))?,
+            edit.base.0 as i64,
+            edit.resulting.0 as i64,
+            now_ms,
+            serde_json::to_string(edit.inverse)
+                .map_err(|e| corrupt(format!("serialize inverse: {e}")))?,
+            edit.prev_live_top,
+        ],
+    )?;
+    let new_live_top = if edit.row_becomes_top {
+        seq
+    } else {
+        edit.prev_live_top
+    };
+    store::meta_set(
+        conn,
+        store::META_HEAD_REVISION,
+        &edit.resulting.0.to_string(),
+    )?;
+    store::meta_set(conn, store::META_LIVE_TOP, &new_live_top.to_string())?;
+    if clear_redo {
+        conn.execute("DELETE FROM redo_stack", [])?;
+    }
+    Ok(seq)
+}
+
+fn apply_one_user_edit(
+    tx: &Connection,
+    cmd: EditCommand,
+    head: RevisionId,
+) -> ProjectResult<EditOutcome> {
+    let rev = RevisionId(head.0 + 1);
+    let live_top_before = store::live_top(tx)?;
+    let materialized = materialize(tx, cmd, rev)?;
+    let inverse = compute_inverse(tx, &materialized)?;
+    let effects = execute(tx, &materialized, rev)?;
+    record_and_finish(
+        tx,
+        &PendingEdit {
+            forward: &materialized,
+            inverse: &inverse,
+            base: head,
+            resulting: rev,
+            prev_live_top: live_top_before,
+            row_becomes_top: true,
+        },
+        true,
+    )?;
+    Ok(EditOutcome {
+        revision: rev,
+        created_tracks: effects.created_tracks,
+        created_suppressions: effects.created_suppressions,
+    })
+}
+
+pub(crate) fn apply_user_edit(
+    conn: &mut Connection,
+    cmd: EditCommand,
+    expected: RevisionId,
+) -> ProjectResult<EditOutcome> {
+    let tx = begin(conn)?;
+    let head = store::head_revision(&tx)?;
+    if head != expected {
+        return Err(stale(expected, head));
+    }
+    let outcome = apply_one_user_edit(&tx, cmd, head)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+pub(crate) fn apply_user_edits_batch(
+    conn: &mut Connection,
+    cmds: Vec<EditCommand>,
+    expected: RevisionId,
+) -> ProjectResult<EditOutcome> {
+    let tx = begin(conn)?;
+    let mut head = store::head_revision(&tx)?;
+    if head != expected {
+        return Err(stale(expected, head));
+    }
+    let mut created_tracks = Vec::new();
+    let mut created_suppressions = Vec::new();
+    for cmd in cmds {
+        let outcome = apply_one_user_edit(&tx, cmd, head)?;
+        head = outcome.revision;
+        created_tracks.extend(outcome.created_tracks);
+        created_suppressions.extend(outcome.created_suppressions);
+    }
+    tx.commit()?;
+    Ok(EditOutcome {
+        revision: head,
+        created_tracks,
+        created_suppressions,
+    })
+}
+
+pub(crate) fn undo(conn: &mut Connection, expected: RevisionId) -> ProjectResult<EditOutcome> {
+    let tx = begin(conn)?;
+    let head = store::head_revision(&tx)?;
+    if head != expected {
+        return Err(stale(expected, head));
+    }
+    let top = store::live_top(&tx)?;
+    if top <= 0 {
+        return Err(invalid("nothing to undo"));
+    }
+    // The live-chain top's forward command produced the current logical
+    // state; its inverse therefore applies exactly. (head is a monotonic
+    // counter of committed edits - undo/redo applications bump it too - so no
+    // numeric relation to row.resulting_revision holds here.)
+    let row = load_edit_row(&tx, top)?;
+    let forward = parse_stored(&row.inverse_json)?;
+    let inverse = parse_stored(&row.command_json)?;
+    let rev = RevisionId(head.0 + 1);
+    let effects = execute(&tx, &forward, rev)?;
+    record_and_finish(
+        &tx,
+        &PendingEdit {
+            forward: &forward,
+            inverse: &inverse,
+            base: head,
+            resulting: rev,
+            prev_live_top: row.prev_live_top,
+            row_becomes_top: false,
+        },
+        false,
+    )?;
+    tx.execute(
+        "INSERT INTO redo_stack (command_json, inverse_json, base_revision) VALUES (?1, ?2, ?3)",
+        params![row.command_json, row.inverse_json, row.base_revision],
+    )?;
+    tx.commit()?;
+    Ok(EditOutcome {
+        revision: rev,
+        created_tracks: effects.created_tracks,
+        created_suppressions: effects.created_suppressions,
+    })
+}
+
+pub(crate) fn redo(conn: &mut Connection, expected: RevisionId) -> ProjectResult<EditOutcome> {
+    let tx = begin(conn)?;
+    let head = store::head_revision(&tx)?;
+    if head != expected {
+        return Err(stale(expected, head));
+    }
+    let entry = tx
+        .query_row(
+            "SELECT entry_id, command_json, inverse_json, base_revision FROM redo_stack
+             ORDER BY entry_id DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| invalid("nothing to redo"))?;
+    let (entry_id, command_json, inverse_json, _original_base) = entry;
+    let forward = parse_stored(&command_json)?;
+    let inverse = parse_stored(&inverse_json)?;
+    let rev = RevisionId(head.0 + 1);
+    let live_top_before = store::live_top(&tx)?;
+    let effects = execute(&tx, &forward, rev)?;
+    record_and_finish(
+        &tx,
+        &PendingEdit {
+            forward: &forward,
+            inverse: &inverse,
+            base: head,
+            resulting: rev,
+            prev_live_top: live_top_before,
+            row_becomes_top: true,
+        },
+        false,
+    )?;
+    tx.execute(
+        "DELETE FROM redo_stack WHERE entry_id = ?1",
+        params![entry_id],
+    )?;
+    tx.commit()?;
+    Ok(EditOutcome {
+        revision: rev,
+        created_tracks: effects.created_tracks,
+        created_suppressions: effects.created_suppressions,
+    })
+}
+
+fn begin(conn: &mut Connection) -> ProjectResult<Transaction<'_>> {
+    Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+// ---- test support -----------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Full logical state for exactness assertions in unit tests. Revision
+    /// columns are normalized to 0: every committed edit bumps the revision
+    /// of the rows it touches (including restores), so revisions are
+    /// bookkeeping, not part of the compared logical state.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct StateDump {
+        pub head: RevisionId,
+        pub tracks: Vec<TrackRow>,
+        pub observations: Vec<ObsRow>,
+        pub masks: Vec<MaskRow>,
+        pub suppressions: Vec<SuppRow>,
+    }
+
+    /// A copy with the head revision normalized: undo/redo applications bump
+    /// the head counter monotonically, so exactness is asserted over the
+    /// logical state only.
+    pub fn logical(state: &StateDump) -> StateDump {
+        let mut copy = state.clone();
+        copy.head = RevisionId(0);
+        copy
+    }
+
+    pub fn dump_state(conn: &Connection) -> ProjectResult<StateDump> {
+        let zero = || RevisionId(0);
+
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM observations ORDER BY obs_id",
+            store::OBS_COLS
+        ))?;
+        let mut observations: Vec<ObsRow> = stmt
+            .query_map([], store::read_obs_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in &mut observations {
+            row.revision = zero();
+        }
+
+        let mut stmt = conn.prepare(&format!("SELECT {MASK_COLS} FROM masks ORDER BY mask_id"))?;
+        let mut masks: Vec<MaskRow> = stmt
+            .query_map([], mask_store::read_mask_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in &mut masks {
+            row.revision = zero();
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT suppression_id, track_id, from_frame, to_frame, revision
+             FROM suppressions ORDER BY suppression_id",
+        )?;
+        let mut suppressions: Vec<SuppRow> = stmt
+            .query_map([], |r| {
+                Ok(SuppRow {
+                    suppression_id: r.get::<_, i64>(0)? as u64,
+                    track: TrackId(r.get::<_, i64>(1)? as u64),
+                    from: FrameIndex(r.get::<_, i64>(2)? as u32),
+                    to: FrameIndex(r.get::<_, i64>(3)? as u32),
+                    revision: RevisionId(r.get::<_, i64>(4)? as u64),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in &mut suppressions {
+            row.revision = zero();
+        }
+
+        let mut tracks: Vec<TrackRow> = {
+            let mut stmt = conn.prepare(
+                "SELECT track_id, class_id, label, origin, status, end_frame, end_reason, revision
+                 FROM tracks ORDER BY track_id",
+            )?;
+            stmt.query_map([], store::read_track_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for row in &mut tracks {
+            row.revision = zero();
+        }
+
+        Ok(StateDump {
+            head: store::head_revision(conn)?,
+            tracks,
+            observations,
+            masks,
+            suppressions,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{StateDump, dump_state, logical};
+    use super::*;
+    use crate::document::{IngestDetection, IngestFrame, ProjectDocument, SourceBinding};
+    use blurcue_domain::{
+        ClassMap, MediaTime, Orientation, PixelRect, Rational, RoiMask, SourceId,
+    };
+    use std::path::PathBuf;
+
+    fn binding() -> SourceBinding {
+        SourceBinding {
+            path: PathBuf::from("/media/unit.mp4"),
+            stream_index: 0,
+            fingerprint: "fp-edits".into(),
+            bytes: 1,
+            duration_seconds: 10.0,
+            coded_width: 640,
+            coded_height: 480,
+            orientation: Orientation::Deg0,
+            time_base: Rational::new(1, 30),
+            start_pts: 0,
+        }
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> NormalizedRect {
+        NormalizedRect::new(x, y, w, h).unwrap()
+    }
+
+    fn key(index: u32) -> FrameKey {
+        FrameKey::new(SourceId(1), FrameIndex(index))
+    }
+
+    fn test_mask() -> RoiMask {
+        let bounds = PixelRect::new(10, 20, 9, 2).unwrap();
+        let stride = RoiMask::stride(9) as usize;
+        let mut mask = RoiMask::new(bounds, vec![0u8; stride * 2]).unwrap();
+        mask.set(4, 1, true);
+        mask
+    }
+
+    struct DocGuard {
+        doc: ProjectDocument,
+        _dir: PathBuf,
+    }
+
+    impl Drop for DocGuard {
+        fn drop(&mut self) {
+            let _ = self.doc.close();
+        }
+    }
+
+    fn make_doc(name: &str) -> DocGuard {
+        let dir = std::env::temp_dir().join(format!("blurcue-edits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.blurcue"));
+        let _ = std::fs::remove_file(&path);
+        let mut doc = ProjectDocument::create(&path, binding(), &ClassMap::application()).unwrap();
+        // One session track with detections on frames 0..5.
+        for i in 0..5u32 {
+            doc.ingest_frame(IngestFrame {
+                key: key(i),
+                time: MediaTime::new(i64::from(i), Rational::new(1, 30)),
+                detections: vec![IngestDetection {
+                    session_track: 1,
+                    class: ClassId(1),
+                    rect: rect(0.1, 0.1, 0.2, 0.2),
+                    origin: ObservationOrigin::Detection,
+                    score: Some(0.9),
+                    anchor: None,
+                }],
+                track_events: if i == 0 {
+                    vec![crate::document::TrackEvent::SessionFirstSeen {
+                        session_track: 1,
+                        class: ClassId(1),
+                        origin: TrackOrigin::Detection,
+                    }]
+                } else {
+                    vec![]
+                },
+            })
+            .unwrap();
+        }
+        DocGuard { doc, _dir: dir }
+    }
+
+    fn state(doc: &ProjectDocument) -> StateDump {
+        doc.with_connection(dump_state).unwrap()
+    }
+
+    /// Undo must restore the exact previous logical state and redo the exact
+    /// post-edit state, across every command kind: materialized allocations,
+    /// mask blobs, suppressions, splits and propagation.
+    #[test]
+    fn undo_redo_is_exact_across_command_kinds() {
+        let mut guard = make_doc("exact");
+        let doc = &mut guard.doc;
+        let base = state(doc);
+        assert_eq!(base.head, RevisionId(0));
+
+        let mut snapshots: Vec<StateDump> = vec![base];
+        let commands = vec![
+            EditCommand::CreateManualTrack {
+                frame: key(7),
+                class: ClassId(3),
+                rect: rect(0.4, 0.4, 0.1, 0.1),
+            },
+            EditCommand::SetObservationRect {
+                track: TrackId(1),
+                frame: key(2),
+                rect: rect(0.3, 0.3, 0.2, 0.2),
+            },
+            EditCommand::AcceptMask {
+                track: TrackId(1),
+                frame: key(1),
+                mask: test_mask(),
+            },
+            EditCommand::SuppressSpan {
+                track: TrackId(1),
+                span: FrameSpan::new(FrameIndex(4), FrameIndex(4)),
+            },
+            EditCommand::SplitTrack {
+                track: TrackId(1),
+                at: FrameIndex(3),
+            },
+            EditCommand::PropagateGeometry {
+                track: TrackId(1),
+                anchor: key(0),
+                span: FrameSpan::new(FrameIndex(0), FrameIndex(1)),
+            },
+            EditCommand::TrimTrack {
+                track: TrackId(1),
+                from: None,
+                to: Some(FrameIndex(1)),
+            },
+        ];
+        for cmd in commands {
+            doc.apply_edit(cmd, doc.head_revision().unwrap()).unwrap();
+            snapshots.push(state(doc));
+        }
+        assert_eq!(doc.head_revision().unwrap(), RevisionId(7));
+
+        // Undo one step at a time: each step must reproduce the exact state
+        // captured before the corresponding edit...
+        for expected in snapshots.iter().rev().skip(1) {
+            doc.undo(doc.head_revision().unwrap()).unwrap();
+            assert_eq!(
+                logical(&state(doc)),
+                logical(expected),
+                "undo step must be exact"
+            );
+        }
+        // ...and redo must walk back up with identical ids, geometry, mask
+        // bytes and lifecycle.
+        for expected in snapshots.iter().skip(1) {
+            doc.redo(doc.head_revision().unwrap()).unwrap();
+            assert_eq!(
+                logical(&state(doc)),
+                logical(expected),
+                "redo step must be exact"
+            );
+        }
+        // Now undo all seven edits again and verify we are back at the base
+        // state (with 7 additional committed undo applications on the log).
+        for _ in 0..7 {
+            doc.undo(doc.head_revision().unwrap()).unwrap();
+        }
+        let final_state = state(doc);
+        assert_eq!(final_state.head, RevisionId(28));
+        assert_eq!(final_state.tracks.len(), 1);
+        assert_eq!(final_state.tracks[0].track_id, TrackId(1));
+        assert!(matches!(final_state.tracks[0].status, TrackStatus::Active));
+        assert_eq!(final_state.observations.len(), 5);
+        assert!(final_state.masks.is_empty());
+        assert!(final_state.suppressions.is_empty());
+        // The second undo loop re-populates the redo branch; verify it still
+        // replays exactly, then confirm it is drained.
+        doc.redo(doc.head_revision().unwrap()).unwrap();
+        assert_eq!(
+            logical(&state(doc)),
+            logical(&snapshots[1]),
+            "redo after final undo is exact"
+        );
+        for _ in 1..7 {
+            doc.redo(doc.head_revision().unwrap()).unwrap();
+        }
+        assert_eq!(logical(&state(doc)), logical(&snapshots[7]));
+        assert!(doc.redo(doc.head_revision().unwrap()).is_err());
+    }
+
+    /// Edits target the head; a stale expectation must change nothing.
+    #[test]
+    fn stale_edit_leaves_state_untouched() {
+        let mut guard = make_doc("stale");
+        let doc = &mut guard.doc;
+        let before = state(doc);
+        let err = doc
+            .apply_edit(
+                EditCommand::DeleteTrack { track: TrackId(1) },
+                RevisionId(5),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProjectError::StaleEdit {
+                expected: 5,
+                head: 0
+            }
+        ));
+        assert_eq!(state(doc), before);
+    }
+
+    /// Undo of DeleteTrack restores ids, observations and the exact mask blob.
+    #[test]
+    fn delete_track_undo_restores_ids_and_masks() {
+        let mut guard = make_doc("delete");
+        let doc = &mut guard.doc;
+        doc.apply_edit(
+            EditCommand::AcceptMask {
+                track: TrackId(1),
+                frame: key(3),
+                mask: test_mask(),
+            },
+            doc.head_revision().unwrap(),
+        )
+        .unwrap();
+        let after_mask = state(doc);
+        assert_eq!(after_mask.masks.len(), 1);
+
+        doc.apply_edit(
+            EditCommand::DeleteTrack { track: TrackId(1) },
+            doc.head_revision().unwrap(),
+        )
+        .unwrap();
+        let after_delete = state(doc);
+        assert!(after_delete.tracks.is_empty());
+        assert!(after_delete.observations.is_empty());
+        assert!(after_delete.masks.is_empty());
+
+        doc.undo(doc.head_revision().unwrap()).unwrap();
+        let restored = state(doc);
+        assert_eq!(restored.tracks.len(), 1);
+        assert_eq!(restored.tracks[0].track_id, TrackId(1));
+        assert_eq!(restored.observations.len(), 5);
+        assert_eq!(restored.masks, after_mask.masks);
+    }
+
+    /// A new edit after undo discards the redo branch permanently.
+    #[test]
+    fn new_edit_discards_redo_branch() {
+        let mut guard = make_doc("branch");
+        let doc = &mut guard.doc;
+        doc.apply_edit(
+            EditCommand::SetTrackLabel {
+                track: TrackId(1),
+                label: "one".into(),
+            },
+            doc.head_revision().unwrap(),
+        )
+        .unwrap();
+        doc.undo(doc.head_revision().unwrap()).unwrap();
+        assert!(doc.redo(doc.head_revision().unwrap()).is_ok());
+        doc.undo(doc.head_revision().unwrap()).unwrap();
+        doc.apply_edit(
+            EditCommand::SetTrackLabel {
+                track: TrackId(1),
+                label: "two".into(),
+            },
+            doc.head_revision().unwrap(),
+        )
+        .unwrap();
+        assert!(doc.redo(doc.head_revision().unwrap()).is_err());
+        assert_eq!(doc.tracks().unwrap()[0].label.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn merge_tracks_moves_observations_and_undoes_cleanly() {
+        let mut guard = make_doc("merge");
+        let doc = &mut guard.doc;
+        // Split track 1 at frame 3 to get two tracks, then merge back with MergeTracks.
+        let split = doc
+            .apply_edit(
+                EditCommand::SplitTrack {
+                    track: TrackId(1),
+                    at: FrameIndex(3),
+                },
+                doc.head_revision().unwrap(),
+            )
+            .unwrap();
+        let second = split.created_tracks[0];
+        let before_merge = state(doc);
+        assert_eq!(before_merge.tracks.len(), 2);
+
+        doc.apply_edit(
+            EditCommand::MergeTracks {
+                target: TrackId(1),
+                source: second,
+            },
+            doc.head_revision().unwrap(),
+        )
+        .unwrap();
+        let merged = state(doc);
+        assert_eq!(merged.tracks.len(), 1);
+        assert_eq!(merged.observations.len(), 5);
+
+        doc.undo(doc.head_revision().unwrap()).unwrap();
+        let undone = state(doc);
+        assert_eq!(undone.tracks.len(), 2);
+        assert_eq!(undone.observations.len(), 5);
+    }
+}

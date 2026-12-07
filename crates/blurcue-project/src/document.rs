@@ -670,6 +670,10 @@ impl ProjectDocument {
         store::observations_for_track(&self.conn, track)
     }
 
+    pub fn observations_except_track(&self, exclude: TrackId) -> ProjectResult<Vec<Observation>> {
+        store::observations_except_track(&self.conn, exclude)
+    }
+
     pub fn mask(&self, mask: MaskId) -> ProjectResult<Option<RoiMask>> {
         Ok(mask_store::mask_row(&self.conn, mask)?.map(|row| row.to_roi()))
     }

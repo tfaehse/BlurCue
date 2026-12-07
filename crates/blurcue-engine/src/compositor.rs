@@ -387,55 +387,77 @@ fn apply_separable_blur(
         }
     }
 
-    // Pass 2: vertical sliding running sum over horiz -> frame.
+    // Pass 2: row-major vertical sliding running sum over horiz -> frame.
+    // Iterating rows outer and columns inner keeps both `horiz` reads and
+    // `frame` writes sequential in L1 cache and shares `inv_cnt` across the row.
     let w_top0 = ry0.saturating_sub(r).max(sy0);
     let w_bot0 = ry0.saturating_add(r).min(sy1 - 1);
-    for dx in 0..rw {
-        let fx = rx0 + dx as u32;
-        let mut vsum = [0f64; 3];
-        let mut cnt = (w_bot0 - w_top0 + 1) as f64;
-        for yy in w_top0..=w_bot0 {
-            let off = ((yy - sy0) as usize * rw + dx) * 3;
-            vsum[0] += horiz[off] as f64;
-            vsum[1] += horiz[off + 1] as f64;
-            vsum[2] += horiz[off + 2] as f64;
+    let mut vsum = vec![[0f64; 3]; rw];
+    for yy in w_top0..=w_bot0 {
+        let row_off = (yy - sy0) as usize * rw * 3;
+        for (acc, px) in vsum
+            .iter_mut()
+            .zip(horiz[row_off..row_off + rw * 3].chunks_exact(3))
+        {
+            acc[0] += px[0] as f64;
+            acc[1] += px[1] as f64;
+            acc[2] += px[2] as f64;
         }
+    }
+    let mut cnt = (w_bot0 - w_top0 + 1) as f64;
+    let inv_cnt0 = 1.0 / cnt;
+    for (dx, acc) in vsum.iter().enumerate() {
+        let fx = rx0 + dx as u32;
         if shape_contains(mask, fx, ry0) && claim_pixel(&mut coverage, fx, ry0) {
             frame.write(
                 fx,
                 ry0,
                 [
-                    (vsum[0] / cnt).round().clamp(0.0, 255.0) as u8,
-                    (vsum[1] / cnt).round().clamp(0.0, 255.0) as u8,
-                    (vsum[2] / cnt).round().clamp(0.0, 255.0) as u8,
+                    (acc[0] * inv_cnt0).round().clamp(0.0, 255.0) as u8,
+                    (acc[1] * inv_cnt0).round().clamp(0.0, 255.0) as u8,
+                    (acc[2] * inv_cnt0).round().clamp(0.0, 255.0) as u8,
                 ],
             );
         }
-        for fy in (ry0 + 1)..ry1 {
-            let old_top = fy as i32 - 1 - r as i32;
-            if old_top >= sy0 as i32 {
-                let off = ((old_top as u32 - sy0) as usize * rw + dx) * 3;
-                vsum[0] -= horiz[off] as f64;
-                vsum[1] -= horiz[off + 1] as f64;
-                vsum[2] -= horiz[off + 2] as f64;
-                cnt -= 1.0;
+    }
+    for fy in (ry0 + 1)..ry1 {
+        let old_top = fy as i32 - 1 - r as i32;
+        if old_top >= sy0 as i32 {
+            let row_off = (old_top as u32 - sy0) as usize * rw * 3;
+            for (acc, px) in vsum
+                .iter_mut()
+                .zip(horiz[row_off..row_off + rw * 3].chunks_exact(3))
+            {
+                acc[0] -= px[0] as f64;
+                acc[1] -= px[1] as f64;
+                acc[2] -= px[2] as f64;
             }
-            let new_bot = fy + r;
-            if new_bot < sy1 {
-                let off = ((new_bot - sy0) as usize * rw + dx) * 3;
-                vsum[0] += horiz[off] as f64;
-                vsum[1] += horiz[off + 1] as f64;
-                vsum[2] += horiz[off + 2] as f64;
-                cnt += 1.0;
+            cnt -= 1.0;
+        }
+        let new_bot = fy + r;
+        if new_bot < sy1 {
+            let row_off = (new_bot - sy0) as usize * rw * 3;
+            for (acc, px) in vsum
+                .iter_mut()
+                .zip(horiz[row_off..row_off + rw * 3].chunks_exact(3))
+            {
+                acc[0] += px[0] as f64;
+                acc[1] += px[1] as f64;
+                acc[2] += px[2] as f64;
             }
+            cnt += 1.0;
+        }
+        let inv_cnt = 1.0 / cnt;
+        for (dx, acc) in vsum.iter().enumerate() {
+            let fx = rx0 + dx as u32;
             if shape_contains(mask, fx, fy) && claim_pixel(&mut coverage, fx, fy) {
                 frame.write(
                     fx,
                     fy,
                     [
-                        (vsum[0] / cnt).round().clamp(0.0, 255.0) as u8,
-                        (vsum[1] / cnt).round().clamp(0.0, 255.0) as u8,
-                        (vsum[2] / cnt).round().clamp(0.0, 255.0) as u8,
+                        (acc[0] * inv_cnt).round().clamp(0.0, 255.0) as u8,
+                        (acc[1] * inv_cnt).round().clamp(0.0, 255.0) as u8,
+                        (acc[2] * inv_cnt).round().clamp(0.0, 255.0) as u8,
                     ],
                 );
             }

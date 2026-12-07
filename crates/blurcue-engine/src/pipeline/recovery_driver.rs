@@ -34,6 +34,8 @@ pub enum RecoveryOutcome {
     Ineligible { reason: String },
     /// The bounded recovery window expired: the ID retires.
     WindowExpired,
+    /// Consecutive failed attempts reached `max_failed_attempts`: the ID retires.
+    TooManyFailures,
 }
 
 /// Per-track driver state.
@@ -51,6 +53,8 @@ struct TrackRecovery {
     /// Frame & pixel area when the UETrack template was last extracted.
     template_frame: FrameIndex,
     template_area_px: f32,
+    /// Proposed step awaiting post-claim-resolution commit or rejection.
+    pending_step: Option<(FrameIndex, blurcue_inference::TrackerStep)>,
 }
 
 /// Owns the shared graph and per-track visual states.
@@ -135,6 +139,7 @@ impl TrackRecoveryDriver {
                             last_accepted_frame: anchor_frame,
                             template_frame: anchor_frame,
                             template_area_px: box_area_px,
+                            pending_step: None,
                         },
                     );
                 }
@@ -145,12 +150,26 @@ impl TrackRecoveryDriver {
         }
     }
 
+    /// Commit a recovery proposal that survived same-class claim resolution:
+    /// resets the consecutive-failure counter and advances the visual state.
+    pub fn commit_recovery(&mut self, session_track: u64) {
+        if let Some(track) = self.tracks.get_mut(&session_track) {
+            if let Some((frame, step)) = track.pending_step.take() {
+                track.failed_attempts = 0;
+                track.last_accepted_px = step.box_px;
+                track.last_accepted_frame = frame;
+                track.state.accept(&step);
+            }
+        }
+    }
+
     /// Count a claim-resolution drop as a failed attempt: a recovery
     /// proposal that collided with a detection-backed owner must not retry
-    /// indefinitely — the bounded consecutive-failure rule applies to it
-    /// exactly like a rejected plausibility step.
+    /// indefinitely — rewind the rolling state and increment the failure count.
     pub fn bump_failure(&mut self, session_track: u64) {
         if let Some(track) = self.tracks.get_mut(&session_track) {
+            track.pending_step = None;
+            track.state.reset_to(track.last_accepted_px);
             track.failed_attempts += 1;
         }
     }
@@ -200,11 +219,7 @@ impl TrackRecoveryDriver {
                     reason: "anchor too weak".into(),
                 };
             }
-            Eligibility::TooManyFailures => {
-                return RecoveryOutcome::Ineligible {
-                    reason: "too many failed attempts".into(),
-                };
-            }
+            Eligibility::TooManyFailures => return RecoveryOutcome::TooManyFailures,
             Eligibility::NoAnchor => {
                 return RecoveryOutcome::Ineligible {
                     reason: "no anchor".into(),
@@ -233,13 +248,13 @@ impl TrackRecoveryDriver {
                 };
                 match evaluate(&ctx, &result, &policy) {
                     RecoveryDecision::Accept => {
-                        track.failed_attempts = 0;
-                        track.last_accepted_px = step.box_px;
-                        track.last_accepted_frame = ctx.current_frame;
-                        track.state.accept(&step);
+                        // Hold step pending claim resolution so a collision drop
+                        // does not reset `failed_attempts` or advance visual state.
+                        let confidence = step.confidence;
+                        track.pending_step = Some((ctx.current_frame, step));
                         RecoveryOutcome::Accepted {
                             rect: candidate,
-                            confidence: step.confidence,
+                            confidence,
                         }
                     }
                     RecoveryDecision::Reject(reason) => {

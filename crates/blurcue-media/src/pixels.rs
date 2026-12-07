@@ -45,6 +45,14 @@ impl FramePixels {
         &self.data
     }
 
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.data
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }

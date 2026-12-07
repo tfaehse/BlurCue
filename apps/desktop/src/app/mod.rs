@@ -83,6 +83,10 @@ pub struct BlurCueApp {
     geometry_mask_count: u32,
     cached_revision: Option<RevisionId>,
     cached_playhead_obs: Option<PlayheadObsCache>,
+    cached_mask_inspect: Option<(
+        blurcue_domain::MaskId,
+        crate::ui::mask_inspector::MaskInspect,
+    )>,
     /// Published analysis generations for the open document (0 = Auto-
     /// annotate never ran). Distinguishes "analysis hasn't run" from
     /// "analysis finished with no flagged spans" and picks the export
@@ -104,9 +108,9 @@ pub struct BlurCueApp {
     /// wrong-frame edit risk).
     displayed_frame: Option<blurcue_domain::FrameKey>,
     /// A canvas edit gesture completed while the frame was still decoding:
-    /// held here and applied when the requested pixels arrive; dropped if
-    /// the user navigated elsewhere meanwhile.
-    pending_canvas_edit: Option<(EditCommand, &'static str)>,
+    /// held here with its target frame and applied when the requested pixels
+    /// arrive; dropped only if the user navigated to a different frame.
+    pending_canvas_edit: Option<(blurcue_domain::FrameKey, EditCommand, &'static str)>,
     texture: Option<egui::TextureHandle>,
     decoding: bool,
     /// Show composited redaction preview instead of the raw frame.
@@ -192,6 +196,10 @@ pub struct BlurCueApp {
     dialog_stack: Vec<(OwnedDialog, Option<egui::Id>)>,
     /// Cached mirror of the bridge settings (export defaults read this).
     model_settings: SettingsUi,
+    /// Cached engine capabilities (filesystem + ORT provider probe), refreshed
+    /// on startup, settings save, pack import, and pack install instead of
+    /// probing disk/FFI multiple times every 16 ms UI frame.
+    cached_caps: blurcue_engine::runtime::CapabilitiesUi,
 
     // ---- status --------------------------------------------------------------------
     autosave: Option<AutosaveMark>,
@@ -376,6 +384,7 @@ impl BlurCueApp {
             geometry_mask_count: 0,
             cached_playhead_obs: None,
             cached_revision: None,
+            cached_mask_inspect: None,
             analysis_generation: 0,
             playhead: 0,
             playing: false,
@@ -427,9 +436,11 @@ impl BlurCueApp {
             last_focus: None,
             dialog_stack: Vec::new(),
             model_settings,
+            cached_caps: blurcue_engine::runtime::CapabilitiesUi::unknown(),
             autosave: None,
             toast: None,
         };
+        app.refresh_capabilities();
         // Opening the demo/mock document eagerly gives an immediately usable
         // window when the bridge starts with a document already open.
         app.refresh();
@@ -820,19 +831,47 @@ impl BlurCueApp {
         });
     }
 
+    pub(super) fn refresh_capabilities(&mut self) {
+        self.cached_caps = self.bridge.capabilities();
+    }
+
+    /// Lightweight update for `IndexPoll::Grew`: refreshes timeline times and
+    /// frame count without re-querying tracks/observations or clearing
+    /// `requested_image` (avoids 60 FPS re-decode flicker while indexing).
+    pub(super) fn refresh_index_only(&mut self) {
+        let Some(project) = self.project.as_mut() else {
+            return;
+        };
+        self.times = self.bridge.presentation_times().unwrap_or_default();
+        let count = self
+            .bridge
+            .frame_count()
+            .unwrap_or(self.times.len() as u64)
+            .max(self.times.len() as u64);
+        project.frame_count = count;
+        self.timeline.thumbs.enabled = count > 0;
+        if count > 0 && self.playhead as u64 >= count {
+            self.playhead = (count - 1) as u32;
+            self.requested_image = None;
+        } else if self.displayed_frame.is_none() {
+            self.requested_image = None;
+        }
+    }
+
     fn refresh_observations_cache(&mut self) {
+        let frame_idx = self.edit_frame().index.0;
         let rev = self.cached_revision;
         let doc_id = self.project.as_ref().map(|p| p.document_id.as_str());
         let hit = self.cached_playhead_obs.as_ref().is_some_and(|c| {
-            c.playhead == self.playhead && c.revision == rev && c.document_id.as_deref() == doc_id
+            c.playhead == frame_idx && c.revision == rev && c.document_id.as_deref() == doc_id
         });
         if !hit {
             let obs = self
                 .bridge
-                .observations_at(frame_key_at(self.playhead))
+                .observations_at(frame_key_at(frame_idx))
                 .unwrap_or_default();
             self.cached_playhead_obs = Some(PlayheadObsCache {
-                playhead: self.playhead,
+                playhead: frame_idx,
                 revision: rev,
                 document_id: doc_id.map(str::to_owned),
                 observations: obs,
@@ -849,22 +888,29 @@ impl BlurCueApp {
     }
 
     /// Mask-inspector payload for the selected track on the displayed frame:
-    /// fetch the committed mask by its observation id and state the quality
-    /// explicitly (observation score = verified; absent = unknown).
+    /// cached by immutable `MaskId` so holding a selection never queries SQLite
+    /// on every UI frame.
     fn mask_inspector_payload(&mut self) -> Option<crate::ui::mask_inspector::MaskInspect> {
         let track = self.selected?;
         let (id, score) = {
             let o = self.observations_here().iter().find(|o| o.track == track)?;
             (o.mask?, o.score)
         };
+        if let Some((cached_id, inspect)) = &self.cached_mask_inspect {
+            if *cached_id == id {
+                return Some(inspect.clone());
+            }
+        }
         let mask = self.bridge.mask(id).ok().flatten()?;
-        Some(crate::ui::mask_inspector::MaskInspect {
+        let inspect = crate::ui::mask_inspector::MaskInspect {
             mask,
             quality: match score {
                 Some(s) => crate::ui::mask_inspector::MaskQuality::Verified(s),
                 None => crate::ui::mask_inspector::MaskQuality::Unknown,
             },
-        })
+        };
+        self.cached_mask_inspect = Some((id, inspect.clone()));
+        Some(inspect)
     }
 
     fn canvas_observations(
@@ -908,16 +954,20 @@ impl BlurCueApp {
         )
     }
 
-    /// Manual anchor frames of a track (interpolation endpoints, propagate
-    /// dialog extent, written-count honoring).
+    /// Manual anchor frames of a track (derived from cached `self.keyframes`
+    /// so opening the Propagate dialog never queries SQLite every UI frame).
     fn manual_anchor_frames(&self, track: TrackId) -> Vec<u32> {
-        self.bridge
-            .observations_for_track(track)
+        self.keyframes
+            .iter()
+            .find(|(t, _)| *t == track)
+            .map(|(_, marks)| {
+                marks
+                    .iter()
+                    .filter(|m| m.kind == KeyframeKind::Human)
+                    .map(|m| m.frame)
+                    .collect()
+            })
             .unwrap_or_default()
-            .into_iter()
-            .filter(|o| o.origin.is_manual())
-            .map(|o| o.frame.index.0)
-            .collect()
     }
 
     /// The track's last geometry frame (default end-frame extent for the
@@ -994,10 +1044,14 @@ impl eframe::App for BlurCueApp {
         // runs; completion persists the index into the project.
         match self.bridge.poll_index() {
             blurcue_engine::runtime::IndexPoll::Idle => {}
-            blurcue_engine::runtime::IndexPoll::Grew
-            | blurcue_engine::runtime::IndexPoll::Completed => {
+            blurcue_engine::runtime::IndexPoll::Grew => {
+                self.refresh_index_only();
+            }
+            blurcue_engine::runtime::IndexPoll::Completed => {
                 self.refresh();
-                self.requested_image = None; // frame count may have changed
+                if self.displayed_frame.is_none() {
+                    self.requested_image = None;
+                }
             }
             blurcue_engine::runtime::IndexPoll::Repaired(explanation) => {
                 // The stored timing disagreed with the source and was
@@ -1065,9 +1119,12 @@ impl eframe::App for BlurCueApp {
             );
         }
 
-        // Keep animating while playing so PTS-driven playback advances.
-        if self.playing || self.decoding || self.jobs.iter().any(|j| j.finished.is_none()) {
+        // Keep animating at 60 FPS only during playback/decoding; throttle
+        // background-job-only polling to 10 Hz to keep idle CPU low.
+        if self.playing || self.decoding {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else if self.jobs.iter().any(|j| j.finished.is_none()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 }

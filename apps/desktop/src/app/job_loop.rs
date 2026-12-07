@@ -35,7 +35,8 @@ impl BlurCueApp {
         describe: &'static str,
     ) -> Option<EditAck> {
         if self.decoding && self.requested_image.is_some() {
-            self.pending_canvas_edit = Some((cmd, describe));
+            let target = frame_key_at(self.playhead);
+            self.pending_canvas_edit = Some((target, cmd, describe));
             self.toast(
                 "The edit is queued until the frame is displayed",
                 ToastKind::Info,
@@ -71,8 +72,12 @@ impl BlurCueApp {
         // dropped as well (raw frames are revision-independent).
         while let Some(reply) = self.bridge.poll_image() {
             // Thumbnail replies bypass the display stale-protection: they
-            // are matched by slot, not by the display image tag.
+            // are matched by slot + document identity, not display tag.
             if let blurcue_engine::runtime::ImageKind::Thumbnail { slot } = reply.kind {
+                let doc_id = self.project.as_ref().map(|p| p.document_id.as_str());
+                if doc_id != Some(reply.document_id.as_str()) {
+                    continue;
+                }
                 if reply.error.is_none() && !reply.pixels.is_empty() {
                     self.timeline.thumbs.provide(
                         slot,
@@ -112,20 +117,21 @@ impl BlurCueApp {
                 }
             }
         }
-        // A gesture that completed mid-seek applies now that the pixels it
-        // was drawn against are displayed (and the playhead matches); a
-        // navigation away from that frame drops it as stale.
-        if let Some((cmd, describe)) = self.pending_canvas_edit.take() {
-            if !self.decoding && self.displayed_frame == Some(frame_key_at(self.playhead)) {
-                // commit_edit owns the post-commit follow-ups (snap, span
-                // retrack) — the deferred edit follows the same path as an
-                // immediate one.
-                self.commit_edit(cmd, describe);
-            } else if self.displayed_frame != Some(frame_key_at(self.playhead)) {
+        // A gesture that completed mid-seek stays queued while the target
+        // frame is still decoding; once displayed, commit it. Only drop if
+        // the user actually navigated away to a different frame.
+        if let Some((target, _, _)) = &self.pending_canvas_edit {
+            let target = *target;
+            if frame_key_at(self.playhead) != target {
+                self.pending_canvas_edit = None;
                 self.toast(
                     "The edit was discarded because you moved to another frame",
                     ToastKind::Warn,
                 );
+            } else if !self.decoding && self.displayed_frame == Some(target) {
+                if let Some((_, cmd, describe)) = self.pending_canvas_edit.take() {
+                    self.commit_edit(cmd, describe);
+                }
             }
         }
         // Nothing pending anymore (e.g. project closed): clear decode state.
@@ -1143,7 +1149,10 @@ impl BlurCueApp {
                 blurcue_engine::runtime::DeliveryEventUi::Verifying { .. } => {}
                 blurcue_engine::runtime::DeliveryEventUi::Installed {
                     pack_id, revision, ..
-                } => installed.push((pack_id, revision)),
+                } => {
+                    self.refresh_capabilities();
+                    installed.push((pack_id, revision));
+                }
                 blurcue_engine::runtime::DeliveryEventUi::Failed {
                     pack_id,
                     stage,
@@ -1261,13 +1270,16 @@ impl BlurCueApp {
                         .pick_folder()
                     {
                         match self.bridge.import_pack_dir(&dir, &pack_id) {
-                            Ok(_) => self.toast(
-                                format!(
-                                    "{} verified and installed",
-                                    crate::ui::models::pack_title(&pack_id)
-                                ),
-                                ToastKind::Info,
-                            ),
+                            Ok(caps) => {
+                                self.cached_caps = caps;
+                                self.toast(
+                                    format!(
+                                        "{} verified and installed",
+                                        crate::ui::models::pack_title(&pack_id)
+                                    ),
+                                    ToastKind::Info,
+                                );
+                            }
                             Err(e) => self.toast(
                                 format!(
                                     "{} could not be imported: {e}",
@@ -1523,7 +1535,9 @@ impl BlurCueApp {
         self.pending_canvas_edit = None;
         self.canvas.reset_view();
         self.timeline.view = None;
+        self.timeline.thumbs.clear();
         self.cached_revision = None;
+        self.cached_mask_inspect = None;
         // Per-document overlays and flows do not survive a document switch.
         self.propagate.open = false;
         self.propagate_anchor = None;

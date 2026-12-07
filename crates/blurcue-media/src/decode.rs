@@ -435,9 +435,15 @@ impl SourceReader {
             })?;
         let target = index.0 as u64;
 
-        // Fast path: the next frame we would return already is the target.
+        // Fast path: the next frame we would return already is the target,
+        // or the target is a short forward step within the same GOP (avoid
+        // flushing the decoder and re-decoding from the preceding keyframe).
         if let DecodeCursor::Normal { next } = self.cursor {
             if next == target {
+                return Ok(());
+            }
+            if target > next && target - next <= 16 {
+                self.cursor = DecodeCursor::Seeking { target, next };
                 return Ok(());
             }
         }
@@ -603,37 +609,85 @@ impl SourceReader {
 
             // The decoder wants input. Send the pending packet if one is
             // held (a previous send hit EAGAIN), otherwise read the next
-            // demux packet.
-            let pkt = match self.pending_packet.take() {
-                Some(pkt) => pkt,
-                None => match self.demuxer.read_packet(self.packet)? {
-                    Some(pkt) if pkt.stream_index == self.video_stream_index => pkt,
-                    Some(pkt) => {
-                        self.stash_packet(&pkt);
-                        continue;
+            // demux packet directly into self.packet (zero-copy for video).
+            if let Some(pkt) = self.pending_packet.take() {
+                self.send_packet(&pkt)?;
+                continue;
+            }
+            // SAFETY: demuxer ctx and self.packet are exclusively owned by us;
+            // self.packet is always unreffed before leaving this scope.
+            let read_rc = unsafe { ffi::av_read_frame(self.demuxer.ctx(), self.packet) };
+            if read_rc == ffi::AVERROR_EOF {
+                // Demux EOF: flush the decoder and drain what it still holds.
+                let rc = unsafe { ffi::avcodec_send_packet(self.decoder, std::ptr::null()) };
+                if rc < 0 && rc != ffi::AVERROR_EOF {
+                    return Err(ffi::ff_err(rc));
+                }
+                self.pump = PumpState::Draining;
+                continue;
+            }
+            if read_rc < 0 {
+                return Err(ffi::ff_err(read_rc));
+            }
+            let stream_index = unsafe { (*self.packet).stream_index.max(0) as usize };
+            if stream_index == self.video_stream_index {
+                let send_rc = unsafe { ffi::avcodec_send_packet(self.decoder, self.packet) };
+                if send_rc == ffi::AVERROR_EAGAIN {
+                    // Rare: copy out into pending_packet before unreffing.
+                    let pkt = unsafe { &*self.packet };
+                    let data = if pkt.size > 0 && !pkt.data.is_null() {
+                        unsafe { std::slice::from_raw_parts(pkt.data, pkt.size as usize) }.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    self.pending_packet = Some(DemuxedPacket {
+                        stream_index,
+                        pts: pkt.pts,
+                        dts: pkt.dts,
+                        duration: pkt.duration,
+                        flags: pkt.flags,
+                        data,
+                    });
+                    unsafe { ffi::av_packet_unref(self.packet) };
+                    log::warn!("decoder demanded receive before send; holding packet");
+                } else {
+                    unsafe { ffi::av_packet_unref(self.packet) };
+                    if send_rc < 0 {
+                        return Err(ffi::ff_err(send_rc));
                     }
-                    None => {
-                        // Demux EOF: flush the decoder and drain what it
-                        // still holds.
-                        // SAFETY: sending a null packet starts decoder
-                        // draining; EOF from a double flush is fine.
-                        let rc =
-                            unsafe { ffi::avcodec_send_packet(self.decoder, std::ptr::null()) };
-                        if rc < 0 && rc != ffi::AVERROR_EOF {
-                            return Err(ffi::ff_err(rc));
-                        }
-                        self.pump = PumpState::Draining;
-                        continue;
-                    }
-                },
-            };
-            self.send_packet(&pkt)?;
+                }
+            } else {
+                // Audio (or ignored stream): copy once if tracked audio, then unref.
+                let is_audio = self
+                    .probe
+                    .audio_streams
+                    .iter()
+                    .any(|a| a.stream_index == stream_index);
+                if is_audio {
+                    let pkt = unsafe { &*self.packet };
+                    let data = if pkt.size > 0 && !pkt.data.is_null() {
+                        unsafe { std::slice::from_raw_parts(pkt.data, pkt.size as usize) }.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let tb = self.demuxer.stream_time_base(stream_index);
+                    self.audio_packets.push(EncodedAudioPacket {
+                        stream_index,
+                        data,
+                        pts: pkt.pts,
+                        time_base: Rational::new(tb.num, tb.den),
+                        duration_pts: pkt.duration,
+                        keyframe: (pkt.flags & ffi::AV_PKT_FLAG_KEY) != 0,
+                    });
+                }
+                unsafe { ffi::av_packet_unref(self.packet) };
+            }
             // Loop back to receive_frame, per the libav invariant that send
             // after receive-EAGAIN is accepted.
         }
     }
 
-    /// Send a demuxed video packet into the decoder.
+    /// Send a demuxed video packet into the decoder (pending-packet fallback).
     fn send_packet(&mut self, pkt: &DemuxedPacket) -> MediaResult<()> {
         // SAFETY: fill the scratch packet (owned by us), send it, then unref
         // so libav releases its buffer reference. The decoder copies or
@@ -666,27 +720,6 @@ impl SourceReader {
             }
         }
         Ok(())
-    }
-
-    /// Buffer a non-video container packet (audio) for the caller.
-    fn stash_packet(&mut self, pkt: &DemuxedPacket) {
-        let is_audio = self
-            .probe
-            .audio_streams
-            .iter()
-            .any(|a| a.stream_index == pkt.stream_index);
-        if !is_audio {
-            return;
-        }
-        let tb = self.demuxer.stream_time_base(pkt.stream_index);
-        self.audio_packets.push(EncodedAudioPacket {
-            stream_index: pkt.stream_index,
-            data: pkt.data.clone(),
-            pts: pkt.pts,
-            time_base: Rational::new(tb.num, tb.den),
-            duration_pts: pkt.duration,
-            keyframe: pkt.is_keyframe(),
-        });
     }
 
     /// Cached swscale context converting the coded frame to RGB24.

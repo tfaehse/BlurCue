@@ -60,11 +60,13 @@ pub enum MaskMsg {
     Snap {
         request: MaskRefineRequest,
         respond: Sender<Result<SnapBox, EngineError>>,
+        cancel: crate::pipeline::CancelFlag,
     },
     /// Explicit refine-to-mask probe: exact ROI mask candidate.
     Refine {
         request: MaskRefineRequest,
         respond: Sender<Result<MaskCandidate, EngineError>>,
+        cancel: crate::pipeline::CancelFlag,
     },
     /// Drop the session and cached embeddings (project switch / pack
     /// change).
@@ -118,12 +120,14 @@ impl Workers {
     pub fn submit_snap(
         &self,
         request: MaskRefineRequest,
+        cancel: crate::pipeline::CancelFlag,
     ) -> Result<Receiver<Result<SnapBox, EngineError>>, EngineError> {
         let (tx, rx) = mpsc::channel();
         self.mask_tx
             .send(MaskMsg::Snap {
                 request,
                 respond: tx,
+                cancel,
             })
             .map_err(|_| EngineError::Job("mask worker stopped".into()))?;
         Ok(rx)
@@ -133,12 +137,14 @@ impl Workers {
     pub fn submit_refine(
         &self,
         request: MaskRefineRequest,
+        cancel: crate::pipeline::CancelFlag,
     ) -> Result<Receiver<Result<MaskCandidate, EngineError>>, EngineError> {
         let (tx, rx) = mpsc::channel();
         self.mask_tx
             .send(MaskMsg::Refine {
                 request,
                 respond: tx,
+                cancel,
             })
             .map_err(|_| EngineError::Job("mask worker stopped".into()))?;
         Ok(rx)
@@ -179,6 +185,9 @@ fn walk_with_warm_session(
     cancel: crate::pipeline::CancelFlag,
     progress: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<WalkReceipt, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
     if graph.is_none() {
         // Same variant preference as the analysis path: UETrack-B when
         // installed, UETrack-S as the explicit low-resource fallback.
@@ -202,7 +211,15 @@ fn mask_worker(rx: Receiver<MaskMsg>, device: DeviceChoice) {
                 // the struct.
                 session = None;
             }
-            MaskMsg::Snap { request, respond } => {
+            MaskMsg::Snap {
+                request,
+                respond,
+                cancel,
+            } => {
+                if cancel.is_cancelled() {
+                    let _ = respond.send(Err(EngineError::Cancelled));
+                    continue;
+                }
                 let started = Instant::now();
                 let result = probe_with_warm_session(&mut session, &request, device);
                 let out = result.and_then(|candidate| match candidate.tight_snap_box() {
@@ -226,7 +243,15 @@ fn mask_worker(rx: Receiver<MaskMsg>, device: DeviceChoice) {
                 });
                 let _ = respond.send(out);
             }
-            MaskMsg::Refine { request, respond } => {
+            MaskMsg::Refine {
+                request,
+                respond,
+                cancel,
+            } => {
+                if cancel.is_cancelled() {
+                    let _ = respond.send(Err(EngineError::Cancelled));
+                    continue;
+                }
                 let result = probe_with_warm_session(&mut session, &request, device);
                 let _ = respond.send(result);
             }

@@ -683,6 +683,17 @@ pub(super) fn export_section(
         if resp.changed() {
             edited = true;
         }
+        let resp = check_row(
+            ui,
+            p,
+            "Mute / strip audio on export",
+            "Omit all source audio streams from exported videos for audio privacy",
+            true,
+            &mut d.export.strip_audio,
+        );
+        if resp.changed() {
+            edited = true;
+        }
     });
     edited
 }

@@ -151,6 +151,45 @@ pub fn job_unit(stage: Option<&str>) -> &'static str {
     }
 }
 
+/// Live throughput + remaining-time estimate once a job has made measurable
+/// progress (`completed > 0`, `elapsed >= 1.5 s`).
+pub fn format_eta(
+    completed: u64,
+    total: Option<u64>,
+    elapsed_secs: f64,
+    unit: &str,
+) -> Option<String> {
+    if completed == 0 || elapsed_secs < 1.5 {
+        return None;
+    }
+    let rate = completed as f64 / elapsed_secs;
+    if !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    let rem_str = total.and_then(|t| {
+        let rem = t.saturating_sub(completed);
+        if rem == 0 {
+            return None;
+        }
+        let secs = (rem as f64 / rate).ceil() as u64;
+        Some(if secs >= 3600 {
+            format!("~{}h {}m left", secs / 3600, (secs % 3600) / 60)
+        } else if secs >= 60 {
+            format!("~{}m {}s left", secs / 60, secs % 60)
+        } else {
+            format!("~{}s left", secs.max(1))
+        })
+    });
+    if unit == "frames" {
+        match rem_str {
+            Some(rem) => Some(format!("{rate:.1} fps · {rem}")),
+            None => Some(format!("{rate:.1} fps")),
+        }
+    } else {
+        rem_str
+    }
+}
+
 /// The unit counts text with the STAGE's actual unit: "36 / 900 frames" or
 /// "3 / 40 tracks" with a known total, live units without one.
 pub fn job_counts_text(row: &JobRow<'_>) -> String {
@@ -232,10 +271,21 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, data: &JobsStripData<'_>) -> Option<
                     // A running job is a live state, not a warning: primary
                     // ink with a live dot, the label and elapsed time in mono.
                     kit::status(ui, job_status_text(row), p.accent);
-                    ui.label(tokens::mono_muted(
-                        format!("{} · {}", row.label, format_elapsed(row.elapsed_secs)),
-                        p,
-                    ));
+                    let eta = format_eta(
+                        row.completed,
+                        row.total,
+                        row.elapsed_secs,
+                        job_unit(row.stage),
+                    );
+                    let detail = match eta {
+                        Some(eta) => format!(
+                            "{} · {} · {eta}",
+                            row.label,
+                            format_elapsed(row.elapsed_secs)
+                        ),
+                        None => format!("{} · {}", row.label, format_elapsed(row.elapsed_secs)),
+                    };
+                    ui.label(tokens::mono_muted(detail, p));
                 } else {
                     ui.spinner();
                     ui.label(tokens::meta(job_activity_text(row.kind), p));

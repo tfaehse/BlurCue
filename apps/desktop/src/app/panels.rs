@@ -553,6 +553,8 @@ impl BlurCueApp {
                     playhead: self.playhead,
                     observation_here: obs_here.as_ref(),
                     suppressions: &self.suppressions,
+                    stale: &self.stale,
+                    times: &self.times,
                     caps: &caps,
                     masks_enabled: self.model_settings.masks_enabled,
                     redaction_label,
@@ -596,7 +598,15 @@ impl BlurCueApp {
                     } else {
                         None
                     };
-                    match empty::show(ui, &p, dropped_action, &caps, det_variant, &statuses) {
+                    match empty::show(
+                        ui,
+                        &p,
+                        dropped_action,
+                        &caps,
+                        det_variant,
+                        &statuses,
+                        &self.recent_projects,
+                    ) {
                         Some(EmptyAction::OpenVideo) => self.open_video_dialog(),
                         Some(EmptyAction::DroppedVideo) => {
                             if let Some(path) = dropped {
@@ -608,6 +618,9 @@ impl BlurCueApp {
                             if let Some(path) = dropped {
                                 self.open_project_at(&path);
                             }
+                        }
+                        Some(EmptyAction::OpenRecent(path)) => {
+                            self.open_project_at(&path);
                         }
                         Some(EmptyAction::SelectDetectorVariant(v)) => {
                             let mut next = self.bridge.settings();
@@ -756,6 +769,54 @@ impl BlurCueApp {
                             },
                             "Box resized",
                         );
+                    }
+                    Some(CanvasAction::ContextAction(track, cmd)) => {
+                        use crate::ui::canvas::CanvasContextCmd;
+                        self.result_mode = false;
+                        self.selected = Some(track);
+                        let frame = self.edit_frame();
+                        match cmd {
+                            CanvasContextCmd::ExcludeFrame => {
+                                let span = FrameSpan::new(frame.index, frame.index);
+                                self.commit_edit(
+                                    EditCommand::SuppressSpan { track, span },
+                                    "Frame excluded",
+                                );
+                            }
+                            CanvasContextCmd::KeepUnblurred => {
+                                self.apply_dock_action(DockAction::ExcludeWholeTrack(track));
+                            }
+                            CanvasContextCmd::RefineMask => self.start_mask_refine(track),
+                            CanvasContextCmd::TrackForward => self.start_track_action(
+                                true,
+                                self.dock.until_loss,
+                                self.dock.propagate_span.max(1),
+                            ),
+                            CanvasContextCmd::TrackBackward => self.start_track_action(
+                                false,
+                                self.dock.until_loss,
+                                self.dock.propagate_span.max(1),
+                            ),
+                            CanvasContextCmd::SplitHere => {
+                                self.apply_dock_action(DockAction::SplitAt(frame.index.0));
+                            }
+                            CanvasContextCmd::EndHere => {
+                                self.apply_dock_action(DockAction::EndHere(frame.index.0));
+                            }
+                            CanvasContextCmd::DeleteFrameBox => {
+                                self.commit_edit(
+                                    EditCommand::DeleteObservation { track, frame },
+                                    "Box removed",
+                                );
+                            }
+                            CanvasContextCmd::DeleteTrack => {
+                                self.commit_edit(
+                                    EditCommand::DeleteTrack { track },
+                                    "Object deleted",
+                                );
+                                self.selected = None;
+                            }
+                        }
                     }
                     None => {}
                 }

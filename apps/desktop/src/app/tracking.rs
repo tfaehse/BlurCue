@@ -798,6 +798,14 @@ impl BlurCueApp {
                 let span = FrameSpan::new(FrameIndex(from), FrameIndex(to));
                 self.commit_edit(EditCommand::SuppressSpan { track, span }, "Span excluded");
             }
+            DockAction::ExcludeWholeTrack(track) => {
+                let last = self.frame_count().saturating_sub(1).min(u32::MAX as u64) as u32;
+                let span = FrameSpan::new(FrameIndex(0), FrameIndex(last));
+                self.commit_edit(
+                    EditCommand::SuppressSpan { track, span },
+                    "Object kept unblurred",
+                );
+            }
             DockAction::SplitAt(at) => {
                 let Some(track) = self.selected else { return };
                 self.commit_edit(

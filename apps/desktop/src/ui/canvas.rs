@@ -264,6 +264,8 @@ pub struct CanvasState {
     drag: Option<DragState>,
     /// The pointer's frame-normalized position on the last frame.
     pub last_pointer_norm: Option<(f32, f32)>,
+    /// Track targeted by a right-click context menu on the canvas.
+    context_track: Option<TrackId>,
 }
 
 impl CanvasState {
@@ -301,6 +303,20 @@ struct DragState {
     current_norm: (f32, f32),
 }
 
+/// Quick actions triggered from a right-click context menu on a canvas box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasContextCmd {
+    ExcludeFrame,
+    KeepUnblurred,
+    RefineMask,
+    TrackForward,
+    TrackBackward,
+    SplitHere,
+    EndHere,
+    DeleteFrameBox,
+    DeleteTrack,
+}
+
 /// What the user did on the canvas this frame.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CanvasAction {
@@ -312,6 +328,8 @@ pub enum CanvasAction {
     CommitMove(TrackId, NormalizedRect),
     /// Box resized to a new rect.
     CommitResize(TrackId, NormalizedRect),
+    /// Context menu command invoked on a box.
+    ContextAction(TrackId, CanvasContextCmd),
 }
 
 /// Everything the widget needs to draw one frame.
@@ -548,6 +566,81 @@ pub fn show(
                 }
             };
         }
+    }
+
+    // --- right-click context menu targeting ----------------------------------
+    if response.secondary_clicked() {
+        state.context_track = pointer_norm.and_then(|norm| {
+            hit_test(
+                norm,
+                &data
+                    .observations
+                    .iter()
+                    .map(|(t, _, r, _, _)| (*t, *r))
+                    .collect::<Vec<_>>(),
+                handle_size_norm(HANDLE_PX, draw_rect),
+            )
+            .map(|h| h.track)
+        });
+        if let Some(track) = state.context_track {
+            action = Some(CanvasAction::SelectTrack(track));
+        }
+    }
+    if let Some(ctx_track) = state.context_track {
+        response.context_menu(|ui| {
+            let label = data
+                .observations
+                .iter()
+                .find(|(t, ..)| *t == ctx_track)
+                .map(|(_, cid, ..)| {
+                    format_track_label(data.class_map.name(*cid).unwrap_or("object"), ctx_track)
+                })
+                .unwrap_or_else(|| format!("Object #{}", ctx_track.0));
+            ui.label(tokens::medium_at(label, tokens::TEXT_META));
+            ui.separator();
+            let mut pick =
+                |ui: &mut egui::Ui, text: &str, shortcut: &str, cmd: CanvasContextCmd| {
+                    if ui
+                        .add(egui::Button::new(text).shortcut_text(shortcut))
+                        .clicked()
+                    {
+                        action = Some(CanvasAction::ContextAction(ctx_track, cmd));
+                        ui.close();
+                    }
+                };
+            pick(
+                ui,
+                "Exclude this frame",
+                "O",
+                CanvasContextCmd::ExcludeFrame,
+            );
+            pick(
+                ui,
+                "Keep unblurred (whole clip)",
+                "",
+                CanvasContextCmd::KeepUnblurred,
+            );
+            ui.separator();
+            pick(ui, "Refine to mask", "M", CanvasContextCmd::RefineMask);
+            pick(ui, "Track forward", "T", CanvasContextCmd::TrackForward);
+            pick(ui, "Track backward", "⇧T", CanvasContextCmd::TrackBackward);
+            ui.separator();
+            pick(ui, "Split object here", "", CanvasContextCmd::SplitHere);
+            pick(ui, "End object here", "", CanvasContextCmd::EndHere);
+            ui.separator();
+            pick(
+                ui,
+                "Delete box on this frame",
+                "Del",
+                CanvasContextCmd::DeleteFrameBox,
+            );
+            pick(
+                ui,
+                "Delete entire object",
+                "⇧Del",
+                CanvasContextCmd::DeleteTrack,
+            );
+        });
     }
 
     // --- click selection -----------------------------------------------------

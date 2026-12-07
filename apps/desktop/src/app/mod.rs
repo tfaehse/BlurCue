@@ -115,6 +115,9 @@ pub struct BlurCueApp {
     decoding: bool,
     /// Show composited redaction preview instead of the raw frame.
     preview_redaction: bool,
+    /// True while the user is holding `\` to temporarily peek at the opposite
+    /// preview mode (restored automatically on release or focus loss).
+    peek_active: bool,
 
     // ---- selection / tools ------------------------------------------------------
     selected: Option<TrackId>,
@@ -172,6 +175,10 @@ pub struct BlurCueApp {
     known_jobs: HashSet<u64>,
     export_dialog: ExportDialogState,
     show_diagnostics: bool,
+    show_shortcuts: bool,
+    /// Recently opened `.blurcue` project paths (newest first, persisted to
+    /// `user_data_dir/recent.json`).
+    recent_projects: Vec<std::path::PathBuf>,
     /// The post-analysis FIRST SCREEN: while set, the dock shows the result
     /// panel (redacted preview + Export primary) and the rail carries the
     /// outcome status instead of the editing tools. Cleared by any
@@ -354,6 +361,7 @@ enum OwnedDialog {
     MaskPreview,
     Relink,
     Diagnostics,
+    Shortcuts,
 }
 
 const TOAST_TTL: f64 = 4.0;
@@ -398,6 +406,7 @@ impl BlurCueApp {
             texture: None,
             decoding: false,
             preview_redaction: false,
+            peek_active: false,
             selected: None,
             hidden: Vec::new(),
             // Overlays-on-open default from the saved settings (applied per
@@ -429,6 +438,8 @@ impl BlurCueApp {
             delivery: crate::ui::model_delivery::DeliveryUi::default(),
             export_dialog: ExportDialogState::default(),
             show_diagnostics: false,
+            show_shortcuts: false,
+            recent_projects: load_recent_projects(),
             result_mode: false,
             analysis_result: None,
             settings_page: crate::ui::settings::SettingsPageState::default(),
@@ -612,6 +623,83 @@ impl BlurCueApp {
     fn step(&mut self, delta: i32) {
         let current = self.playhead as i64 + delta as i64;
         self.set_playhead(current.clamp(0, self.frame_count_u32() as i64 - 1) as u32);
+    }
+
+    /// Jump to the next/previous stale-coverage span (falling back to the
+    /// next/previous track entrance when no stale spans exist).
+    pub(super) fn jump_issue(&mut self, forward: bool) {
+        if !self.stale.is_empty() {
+            let mut entries: Vec<(u32, TrackId)> =
+                self.stale.iter().map(|s| (s.from.0, s.track)).collect();
+            entries.sort_by_key(|(f, t)| (*f, t.0));
+            entries.dedup();
+            let chosen = if forward {
+                entries
+                    .iter()
+                    .copied()
+                    .find(|(f, _)| *f > self.playhead)
+                    .or_else(|| entries.first().copied())
+            } else {
+                entries
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|(f, _)| *f < self.playhead)
+                    .or_else(|| entries.last().copied())
+            };
+            if let Some((frame, track)) = chosen {
+                self.result_mode = false;
+                self.selected = Some(track);
+                self.dock.sync_defaults(frame);
+                self.set_playhead(frame);
+                self.reveal_selected_lane();
+                return;
+            }
+        }
+        // Fallback: next/previous track entrance across all tracks.
+        let mut entrances: Vec<(u32, TrackId)> = self
+            .spans
+            .iter()
+            .filter_map(|(t, span)| span.map(|(lo, _)| (lo, *t)))
+            .collect();
+        entrances.sort_by_key(|(f, t)| (*f, t.0));
+        let chosen = if forward {
+            entrances
+                .iter()
+                .copied()
+                .find(|(f, _)| *f > self.playhead)
+                .or_else(|| entrances.first().copied())
+        } else {
+            entrances
+                .iter()
+                .rev()
+                .copied()
+                .find(|(f, _)| *f < self.playhead)
+                .or_else(|| entrances.last().copied())
+        };
+        match chosen {
+            Some((frame, track)) => {
+                self.result_mode = false;
+                self.selected = Some(track);
+                self.dock.sync_defaults(frame);
+                self.set_playhead(frame);
+                self.reveal_selected_lane();
+            }
+            None => self.toast("No objects or issues to jump to", ToastKind::Info),
+        }
+    }
+
+    pub(super) fn record_recent_project(&mut self, path: &std::path::Path) {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.recent_projects.retain(|p| p != &canonical);
+        self.recent_projects.insert(0, canonical);
+        self.recent_projects.truncate(8);
+        save_recent_projects(&self.recent_projects);
+    }
+
+    pub(super) fn clear_recent_projects(&mut self) {
+        self.recent_projects.clear();
+        save_recent_projects(&self.recent_projects);
     }
 
     /// Jump to the previous/next protected keyframe. Scoped to the selected
@@ -1107,6 +1195,7 @@ impl eframe::App for BlurCueApp {
         self.handle_delivery(ctx);
         self.draw_settings_page(ctx);
         self.draw_diagnostics(ctx);
+        self.draw_shortcuts_dialog(ctx);
         self.draw_toast(ctx);
 
         // Drag-feedback latency sample: the full frame cost while a box drag
@@ -1132,6 +1221,28 @@ impl eframe::App for BlurCueApp {
 // ---------------------------------------------------------------------------
 // Pure helpers (unit tested)
 // ---------------------------------------------------------------------------
+
+/// Load the persisted list of recently opened `.blurcue` projects, dropping
+/// any paths that no longer exist on disk.
+fn load_recent_projects() -> Vec<std::path::PathBuf> {
+    let path = blurcue_engine::resources::user_data_dir().join("recent.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(list) = serde_json::from_str::<Vec<std::path::PathBuf>>(&raw) else {
+        return Vec::new();
+    };
+    list.into_iter().filter(|p| p.is_file()).take(8).collect()
+}
+
+fn save_recent_projects(recent: &[std::path::PathBuf]) {
+    let dir = blurcue_engine::resources::user_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("recent.json");
+    if let Ok(json) = serde_json::to_string_pretty(recent) {
+        let _ = std::fs::write(path, json);
+    }
+}
 
 /// The Export dialog's default route: a completed analysis generation —
 /// even with edit revision ZERO (no manual edits) — preselects "Use

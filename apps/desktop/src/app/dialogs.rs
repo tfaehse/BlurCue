@@ -659,4 +659,93 @@ impl BlurCueApp {
             None => {}
         }
     }
+
+    /// Keyboard shortcuts cheatsheet modal (`?` or `Edit → Keyboard shortcuts…`).
+    pub(super) fn draw_shortcuts_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_shortcuts {
+            return;
+        }
+        let p = Palette::of(ctx);
+        let mut open = self.show_shortcuts;
+        let cmd = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        egui::Window::new("Keyboard shortcuts")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                let section = |ui: &mut egui::Ui, title: &str, rows: &[(&str, String)]| {
+                    kit::section_label(ui, &p, title);
+                    egui::Grid::new(format!("shortcuts-{title}"))
+                        .num_columns(2)
+                        .spacing([tokens::SPACE_L, tokens::SPACE_XS])
+                        .show(ui, |ui| {
+                            for (desc, keys) in rows {
+                                ui.label(tokens::meta(*desc, &p));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(tokens::mono(keys.clone()));
+                                    },
+                                );
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(tokens::SPACE_S);
+                };
+
+                section(
+                    ui,
+                    "Playback & navigation",
+                    &[
+                        ("Play / Pause", "Space".into()),
+                        ("Step 1 frame / 10 frames", "← / →  (⇧ + ← / →)".into()),
+                        ("Jump to start / end", "Home / End".into()),
+                        ("Previous / next keyframe", "[ / ]".into()),
+                        ("Next / previous issue or object", "N / ⇧N".into()),
+                        ("Cycle objects", "Tab / ⇧Tab".into()),
+                    ],
+                );
+                section(
+                    ui,
+                    "Selection & editing",
+                    &[
+                        ("Select / Draw box tool", "V / B".into()),
+                        ("Switch class (Face / Plate)", "1 / 2".into()),
+                        (
+                            "Nudge selected box 1 px / 5 px",
+                            "Alt+Arrows / ⇧Alt+Arrows".into(),
+                        ),
+                        ("Exclude object on current frame", "O".into()),
+                        ("Delete box on frame / whole object", "Del / ⇧Del".into()),
+                        ("Undo / Redo", format!("{cmd}Z / {cmd}⇧Z")),
+                    ],
+                );
+                section(
+                    ui,
+                    "Tracking, masks & view",
+                    &[
+                        (
+                            "Track forward / backward / both",
+                            format!("T / ⇧T / {cmd}T"),
+                        ),
+                        ("Refine selected box to mask", "M".into()),
+                        ("Toggle redaction preview", "R".into()),
+                        ("Hold to peek raw/redacted", "\\ (hold)".into()),
+                        ("Toggle box overlays", "H".into()),
+                        ("Reset canvas zoom", "0".into()),
+                        (
+                            "Export / Settings / Shortcuts",
+                            format!("{cmd}E / {cmd}, / ?"),
+                        ),
+                    ],
+                );
+            });
+        self.show_shortcuts = open;
+    }
 }

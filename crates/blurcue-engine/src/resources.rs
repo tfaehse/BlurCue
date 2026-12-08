@@ -529,3 +529,121 @@ mod tests {
         assert!(!user_data_dir().as_os_str().is_empty());
     }
 }
+
+/// Temp files a job leaves behind when the process dies mid-job (crash,
+/// force quit, power loss): analysis staging projects
+/// (`<project>.blurcue-staging-<pid>-<thread>`), staged export outputs
+/// (`<video>.tmp-<pid>`) and direct-export scratch projects
+/// (`.<stem>.auto-<pid>.blurcue`), each with SQLite `-wal`/`-shm`
+/// sidecars. Only files from OTHER processes that have not been touched for
+/// `min_age` are removed, so a second running instance is never disturbed.
+pub fn sweep_stale_job_files(dir: &Path, min_age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let own_pid = std::process::id();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = stale_job_file_pid(&name) else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        let old_enough = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if old_enough && std::fs::remove_file(entry.path()).is_ok() {
+            log::info!("removed stale job file {}", entry.path().display());
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The owning pid when `name` is one of BlurCue's job temp files.
+fn stale_job_file_pid(name: &str) -> Option<u32> {
+    let base = name
+        .strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-shm"))
+        .unwrap_or(name);
+    let digits = |s: &str| -> Option<u32> {
+        let d: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if d.is_empty() { None } else { d.parse().ok() }
+    };
+    if let Some((_, rest)) = base.split_once(".blurcue-staging-") {
+        return digits(rest);
+    }
+    if let Some((stem, pid)) = base.rsplit_once(".tmp-") {
+        let video = [".mp4", ".mov", ".m4v", ".mkv"]
+            .iter()
+            .any(|ext| stem.to_ascii_lowercase().ends_with(ext));
+        if video && !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+            return pid.parse().ok();
+        }
+        return None;
+    }
+    if base.starts_with('.')
+        && let Some(rest) = base.strip_suffix(".blurcue")
+        && let Some((_, pid)) = rest.rsplit_once(".auto-")
+        && !pid.is_empty()
+        && pid.chars().all(|c| c.is_ascii_digit())
+    {
+        return pid.parse().ok();
+    }
+    None
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_only_job_temp_files() {
+        assert_eq!(
+            stale_job_file_pid("trip.blurcue-staging-4242-ThreadId(7)"),
+            Some(4242)
+        );
+        assert_eq!(
+            stale_job_file_pid("trip.blurcue-staging-4242-ThreadId(7)-wal"),
+            Some(4242)
+        );
+        assert_eq!(stale_job_file_pid("out.mp4.tmp-99"), Some(99));
+        assert_eq!(stale_job_file_pid(".out.auto-123.blurcue-shm"), Some(123));
+        for keep in [
+            "trip.blurcue",
+            "notes.txt.tmp-12",
+            "out.mp4",
+            "out.mp4.tmp-abc",
+            "x.auto-12.blurcue",
+        ] {
+            assert_eq!(stale_job_file_pid(keep), None, "{keep}");
+        }
+    }
+
+    #[test]
+    fn sweep_spares_own_and_fresh_files() {
+        let dir = std::env::temp_dir().join(format!("blurcue-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("a.mp4.tmp-1");
+        let own = dir.join(format!("a.mp4.tmp-{}", std::process::id()));
+        let user = dir.join("a.mp4");
+        for p in [&other, &own, &user] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        // Fresh files survive a sweep with a minimum age.
+        assert_eq!(
+            sweep_stale_job_files(&dir, std::time::Duration::from_secs(3600)),
+            0
+        );
+        assert_eq!(sweep_stale_job_files(&dir, std::time::Duration::ZERO), 1);
+        assert!(!other.exists());
+        assert!(own.exists() && user.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

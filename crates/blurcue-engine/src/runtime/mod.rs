@@ -408,6 +408,20 @@ struct RealJob {
     progress: Option<ProgressSource>,
     last_progress: Option<(u64, Option<u64>, Option<String>)>,
     finished: bool,
+    /// The job's worker thread, joined on shutdown so a quit never cuts a
+    /// job off mid-write.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RealJob {
+    fn running(&self) -> bool {
+        match &self.thread {
+            Some(h) => !h.is_finished(),
+            // Jobs without an own thread run on the warm workers and are
+            // stopped through their cancel flag alone.
+            None => false,
+        }
+    }
 }
 
 /// App settings file: JSON at the user data dir (same root the model packs
@@ -633,7 +647,7 @@ impl EngineRuntime {
         let job_tx = self.jobs[&id].tx.clone();
         let cancel = self.jobs[&id].cancel.clone();
         let shared = self.times_shared.clone();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             // Real presentation times, one forward demux (container scan
             // fast path; decode fallback only when the container is not
             // trustworthy). Partial times grow into the shared buffer (the
@@ -691,6 +705,7 @@ impl EngineRuntime {
             let _ = frames; // carried on the receipt above
             let _ = result_tx.send(StoredIndexResult::Fresh(result));
         });
+        self.attach_thread(id, handle);
     }
 }
 
@@ -709,11 +724,8 @@ impl Default for EngineRuntime {
 
 impl Drop for EngineRuntime {
     fn drop(&mut self) {
-        for job in self.jobs.values() {
-            if !job.finished {
-                job.cancel.cancel();
-            }
-        }
+        // Cancelled jobs remove their own temp files; give them a moment.
+        self.shutdown(std::time::Duration::from_secs(5));
         if let Some(worker) = self.img_worker.take() {
             worker.stop_and_join();
         }
@@ -896,6 +908,22 @@ impl EngineRuntime {
     }
 }
 
+/// Remove job temp files left behind by an earlier BlurCue process that
+/// died mid-job, next to `path` (a project or output file).
+pub fn sweep_dir_of(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        crate::resources::sweep_stale_job_files(dir, STALE_JOB_FILE_AGE);
+    }
+}
+
+/// Job temp files untouched for this long, from another process, are stale.
+const STALE_JOB_FILE_AGE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 fn source_info_from_session(session: &EditorSession) -> BridgeResult<SourceInfo> {
     let binding = session.source().map_err(map_engine_err)?;
     let tf = blurcue_domain::DisplayTransform::new(
@@ -920,6 +948,7 @@ fn source_info_from_session(session: &EditorSession) -> BridgeResult<SourceInfo>
 
 impl EngineRuntime {
     pub fn open_project(&mut self, path: &Path) -> BridgeResult<ProjectInfo> {
+        sweep_dir_of(path);
         let session = EditorSession::open(path).map_err(map_engine_err)?;
         let head = session.head_revision().map_err(map_engine_err)?;
         let document_id = session.document_id().map_err(map_engine_err)?;
@@ -1206,6 +1235,7 @@ impl EngineRuntime {
     // ---- jobs -----------------------------------------------------------------
 
     pub fn start_direct_export(&mut self, opts: DirectExportUi) -> BridgeResult<u64> {
+        sweep_dir_of(&opts.output_video);
         let engine_opts = DirectExportOptions {
             source: opts.source_video.clone(),
             output_video: opts.output_video.clone(),
@@ -1253,7 +1283,7 @@ impl EngineRuntime {
                 total: (total > 0).then_some(total),
             },
         );
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let outcome = match run_direct_export(engine_opts, cancel, trace) {
                 Ok((receipt, _trace)) => JobOutcomeUi::Completed(receipt_to_ui(receipt)),
                 Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
@@ -1261,10 +1291,12 @@ impl EngineRuntime {
             };
             let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
         });
+        self.attach_thread(id, handle);
         Ok(id)
     }
 
     pub fn start_reviewed_export(&mut self, opts: ReviewedExportUi) -> BridgeResult<u64> {
+        sweep_dir_of(&opts.output_video);
         let engine_opts = RenderOptions {
             project_path: opts.project_path.clone(),
             output_video: opts.output_video.clone(),
@@ -1283,7 +1315,7 @@ impl EngineRuntime {
                 total,
             },
         );
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let outcome = match run_reviewed_export(engine_opts, cancel, trace) {
                 Ok(receipt) => JobOutcomeUi::Completed(receipt_to_ui(receipt)),
                 Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
@@ -1291,6 +1323,7 @@ impl EngineRuntime {
             };
             let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
         });
+        self.attach_thread(id, handle);
         Ok(id)
     }
 
@@ -1310,7 +1343,7 @@ impl EngineRuntime {
                 stage: "Refining masks",
             },
         );
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let frames_done_cb = Arc::clone(&frames_done);
             let frames_total_cb = Arc::clone(&frames_total);
             let progress = move |p: crate::pipeline::mask_batch::BatchMaskProgress| {
@@ -1342,6 +1375,7 @@ impl EngineRuntime {
             };
             let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
         });
+        self.attach_thread(id, handle);
         Ok(id)
     }
 
@@ -1396,7 +1430,7 @@ impl EngineRuntime {
                 total,
             },
         );
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let mut staged_ready: Option<(PathBuf, u64, u32)> = None;
             let outcome = match staged_pipeline::run_auto_annotate_staged(opts, cancel, trace) {
                 Ok(staged) => {
@@ -1434,6 +1468,7 @@ impl EngineRuntime {
             }
             let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
         });
+        self.attach_thread(id, handle);
         Ok(id)
     }
 
@@ -1598,7 +1633,7 @@ impl EngineRuntime {
                 total: progress_total,
             },
         );
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let run_one = |forward: bool,
                            max_frames: u32|
@@ -1716,6 +1751,7 @@ impl EngineRuntime {
                 }
             }
         });
+        self.attach_thread(id, handle);
         Ok(id)
     }
 
@@ -1737,7 +1773,7 @@ impl EngineRuntime {
         let tx = self.jobs[&id].tx.clone();
         let workers = self.workers.clone();
         let document_id = info.document_id.clone();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let rx = match workers.submit_snap(request, cancel.clone()) {
                 Ok(rx) => rx,
                 Err(e) => {
@@ -1800,6 +1836,7 @@ impl EngineRuntime {
                 }
             }
         });
+        self.attach_thread(id, handle);
         Ok(id)
     }
 
@@ -1820,7 +1857,7 @@ impl EngineRuntime {
         let tx = self.jobs[&id].tx.clone();
         let workers = self.workers.clone();
         let document_id = info.document_id.clone();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let rx = match workers.submit_refine(request, cancel.clone()) {
                 Ok(rx) => rx,
                 Err(e) => {
@@ -1886,6 +1923,7 @@ impl EngineRuntime {
                 }
             }
         });
+        self.attach_thread(id, handle);
         Ok(id)
     }
 
@@ -1941,6 +1979,48 @@ impl EngineRuntime {
             }
             other => Some(other),
         }
+    }
+
+    fn attach_thread(&mut self, job: u64, handle: std::thread::JoinHandle<()>) {
+        if let Some(entry) = self.jobs.get_mut(&job) {
+            entry.thread = Some(handle);
+        }
+    }
+
+    /// Jobs still running that the user started (the background frame-index
+    /// pass is not counted: it is safe to stop at any time).
+    pub fn running_user_jobs(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|(id, job)| Some(**id) != self.times_job && job.running())
+            .count()
+    }
+
+    /// Cancel every running job and wait (up to `timeout`) for their threads
+    /// to unwind, so staged outputs and staging projects are cleaned up by
+    /// the jobs themselves. Returns true when every job finished in time.
+    pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
+        for job in self.jobs.values() {
+            if job.running() {
+                job.cancel.cancel();
+            }
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if !self.jobs.values().any(RealJob::running) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for job in self.jobs.values_mut() {
+            if let Some(h) = job.thread.take() {
+                let _ = h.join();
+            }
+        }
+        true
     }
 
     pub fn cancel_job(&mut self, job: u64) {
@@ -2132,6 +2212,7 @@ impl EngineRuntime {
                 progress: None,
                 last_progress: None,
                 finished: false,
+                thread: None,
             },
         );
         id

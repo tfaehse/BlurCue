@@ -28,8 +28,11 @@ fn fixture_hlg(env: &TestEnv, dir: &Path) -> Option<PathBuf> {
             "color=c=0xBFBFBF:s=320x240:r=30:d=0.2,format=yuv420p10le",
             "-c:v",
             "libx265",
+            // Signal the colour in the HEVC VUI as well as the container:
+            // some ffmpeg builds (seen on Windows CI) only carry the matrix
+            // through the -color_* flags.
             "-x265-params",
-            "log-level=none",
+            "log-level=none:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited",
             "-pix_fmt",
             "yuv420p10le",
             "-color_primaries",
@@ -40,6 +43,8 @@ fn fixture_hlg(env: &TestEnv, dir: &Path) -> Option<PathBuf> {
             "bt2020nc",
             "-color_range",
             "tv",
+            "-movflags",
+            "+write_colr",
         ])
         .arg(&out)
         .status()

@@ -569,7 +569,8 @@ pub fn load_detector(
     // stay hard errors, never silent fallbacks.
     let env = crate::device::ort_environment();
     let builder = Session::builder(env)?;
-    let (mut builder, mut device_report) = apply_device(builder, device)?;
+    let (mut builder, mut device_report) =
+        crate::device::apply_device_for_model(builder, device, Some(model_path))?;
     let session = match builder.commit_from_file(model_path) {
         Ok(s) => s,
         Err(e) if device == DeviceChoice::Auto && device_report.accelerated => {

@@ -176,7 +176,8 @@ impl UeTrackGraph {
 
         let env = ort_environment();
         let builder = Session::builder(env)?;
-        let (mut builder, mut device_report) = apply_device(builder, device)?;
+        let (mut builder, mut device_report) =
+            crate::device::apply_device_for_model(builder, device, Some(&graph))?;
         let session = match builder.commit_from_file(&graph) {
             Ok(s) => s,
             Err(e) if device == DeviceChoice::Auto && device_report.accelerated => {

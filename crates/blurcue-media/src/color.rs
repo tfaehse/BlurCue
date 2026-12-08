@@ -148,6 +148,11 @@ const REFERENCE_WHITE_NITS: f32 = 203.0;
 /// Peak assumed for HLG (nominal 1000-nit display) and for PQ content
 /// without mastering metadata.
 const PEAK_NITS: f32 = 1000.0;
+/// Exposure (in units of reference white) applied before the roll-off.
+/// Calibrated against Apple's own HLG -> SDR rendering (AVFoundation, as in
+/// Photos/QuickTime) of iPhone footage: mid-tones and overcast skies land
+/// within a few 8-bit levels of it. Raise to brighten every HDR source.
+const EXPOSURE: f32 = 0.43;
 const LINEAR_LUT_BITS: u32 = 16;
 const OUT_LUT_SIZE: usize = 4096;
 
@@ -219,10 +224,9 @@ impl ToneMapper {
             [-0.124_550_5, 1.132_9, -0.008_349_42],
             [-0.018_150_76, -0.100_578_9, 1.118_729_7],
         ];
-        const KNEE: f32 = 0.75;
-        let white = PEAK_NITS / REFERENCE_WHITE_NITS;
-        let t_white = (white - KNEE) / (1.0 - KNEE);
-        let shoulder_norm = t_white / (1.0 + t_white);
+        // Peak in exposed units: the curve lands exactly here on SDR white.
+        let peak = EXPOSURE * PEAK_NITS / REFERENCE_WHITE_NITS;
+        let inv_peak_sq = 1.0 / (peak * peak);
         let lut_max = (OUT_LUT_SIZE - 1) as f32;
         for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(3)) {
             let r = self.to_linear[s[0] as usize];
@@ -245,20 +249,34 @@ impl ToneMapper {
             let r2 = (M[0][0] * r + M[0][1] * g + M[0][2] * b).max(0.0);
             let g2 = (M[1][0] * r + M[1][1] * g + M[1][2] * b).max(0.0);
             let b2 = (M[2][0] * r + M[2][1] * g + M[2][2] * b).max(0.0);
-            // Hue-preserving shoulder on max(RGB): linear up to the knee
-            // (everything up to ~reference white keeps its SDR look), then a
-            // soft rolloff that lands the assumed peak exactly on SDR white.
-            let m = r2.max(g2).max(b2);
-            let scale = if m > KNEE {
-                let t = (m - KNEE) / (1.0 - KNEE);
-                (KNEE + (1.0 - KNEE) * (t / (1.0 + t)) / shoulder_norm) / m
+            // Extended Reinhard on luminance: smooth from the shadows up,
+            // keeps local contrast in highlights (clouds, skies) and maps the
+            // assumed peak exactly onto SDR white. Scaling RGB by one factor
+            // keeps hue.
+            let y = 0.2126 * r2 + 0.7152 * g2 + 0.0722 * b2;
+            let (mut r3, mut g3, mut b3) = if y > 0.0 {
+                let ye = y * EXPOSURE;
+                let yd = (ye * (1.0 + ye * inv_peak_sq) / (1.0 + ye)).min(1.0);
+                let s = yd / y;
+                (r2 * s, g2 * s, b2 * s)
             } else {
-                1.0
+                (0.0, 0.0, 0.0)
             };
-            let q = |v: f32| self.to_display[((v * scale).min(1.0) * lut_max) as usize];
-            d[0] = q(r2);
-            d[1] = q(g2);
-            d[2] = q(b2);
+            // Gamut fit: a bright saturated colour that would clip a channel
+            // is pulled toward neutral at the same luminance instead, so
+            // highlights fade to white rather than shifting hue.
+            let m = r3.max(g3).max(b3);
+            if m > 1.0 {
+                let yd = 0.2126 * r3 + 0.7152 * g3 + 0.0722 * b3;
+                let t = ((m - 1.0) / (m - yd).max(f32::EPSILON)).clamp(0.0, 1.0);
+                r3 += (yd - r3) * t;
+                g3 += (yd - g3) * t;
+                b3 += (yd - b3) * t;
+            }
+            let q = |v: f32| self.to_display[(v.clamp(0.0, 1.0) * lut_max) as usize];
+            d[0] = q(r3);
+            d[1] = q(g3);
+            d[2] = q(b3);
         }
     }
 }
@@ -337,17 +355,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hlg_reference_white_maps_near_sdr_white() {
-        // HLG 75% signal is reference white (~203 nits).
-        let tm = ToneMapper::new(HdrTransfer::Hlg);
-        let c = (0.75 * 65535.0) as u16;
+    fn map_grey(tm: &ToneMapper, signal: f32) -> u8 {
+        let c = (signal * 65535.0) as u16;
         let mut out = [0u8; 3];
         tm.map(&[c, c, c], &mut out, 1, 1);
-        assert!(
-            (225..=250).contains(&out[0]),
-            "reference white -> {}",
-            out[0]
-        );
+        out[0]
+    }
+
+    #[test]
+    fn hlg_reference_white_leaves_highlight_headroom() {
+        // HLG 75% signal is reference white (~203 nits). Like Apple's SDR
+        // rendering it lands on a bright grey, leaving the top of the SDR
+        // range for skies and other highlights instead of clipping them.
+        let tm = ToneMapper::new(HdrTransfer::Hlg);
+        let v = map_grey(&tm, 0.75);
+        assert!((150..=175).contains(&v), "reference white -> {v}");
+    }
+
+    #[test]
+    fn highlights_keep_their_contrast() {
+        // An overcast sky spans roughly HLG 78%..88%. The old knee squeezed
+        // that into ~4 output levels and the clouds vanished; it must keep
+        // clearly visible gradation.
+        let tm = ToneMapper::new(HdrTransfer::Hlg);
+        let (lo, hi) = (map_grey(&tm, 0.78), map_grey(&tm, 0.88));
+        assert!(hi - lo >= 20, "sky gradation {lo}..{hi}");
+        assert!(hi < 230, "bright sky must not hit white ({hi})");
+    }
+
+    #[test]
+    fn bright_saturated_colours_fade_toward_white_without_hue_flip() {
+        // A very bright, saturated blue (HLG signal) must stay in gamut,
+        // stay bluish (blue the largest channel) and never wrap around.
+        let tm = ToneMapper::new(HdrTransfer::Hlg);
+        let mut out = [0u8; 3];
+        let px = [(0.55 * 65535.0) as u16, (0.70 * 65535.0) as u16, 65535];
+        tm.map(&px, &mut out, 1, 1);
+        let [r, g, b] = out;
+        assert!(b >= g && g >= r, "hue order lost: {out:?}");
+        assert!(b > 200, "bright blue too dark: {out:?}");
     }
 }

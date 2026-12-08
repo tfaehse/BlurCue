@@ -229,47 +229,43 @@ fn revision_pin_isolated_from_later_edits() {
     // Revision 2 (head): boxes at frames 20 and 30 only.
     assert_eq!(snap_a_frames.iter().filter(|&&n| n > 0).count(), 2);
 
-    // Pre-encode equality across the two RUNS of the same revision is
-    // covered by the deterministic compositor (unit tests); here we assert
-    // the first differing ENCODED frame is not before the first edited
-    // frame's lookahead window, and that every differing frame is within
-    // codec tolerance.
+    // The two revisions differ only by B's box at frame 30. Compare the
+    // exports inside that box's region: frame 30 must be blacked out in B
+    // only, and no other frame may show it. Frame-wide means are useless
+    // here: hardware encoders (VideoToolbox, NVENC) are not bit-exact across
+    // sessions and their rate control spreads small differences over every
+    // frame, while a misplaced 4%-of-frame box barely moves a global mean.
+    let b_box = NormalizedRect::new(0.5, 0.5, 0.2, 0.2).unwrap();
     let mut ra = SourceReader::open(&export_a).unwrap();
     let mut rb = SourceReader::open(&export_b).unwrap();
-    let mut differing = Vec::new();
+    let mut region_diffs = Vec::new();
     loop {
         let (fa, fb) = (ra.next_video().unwrap(), rb.next_video().unwrap());
         match (fa, fb) {
             (Some(a), Some(b)) => {
-                // Hardware encoders (VideoToolbox, NVENC) can vary by 1-2 LSB
-                // across independent encode sessions even on identical input;
-                // treat a frame as meaningfully different only when mean pixel
-                // delta exceeds codec-jitter noise.
-                let sum_diff: u64 = a
-                    .pixels
-                    .as_slice()
-                    .iter()
-                    .zip(b.pixels.as_slice())
-                    .map(|(&pa, &pb)| pa.abs_diff(pb) as u64)
-                    .sum();
-                let mean_diff = sum_diff as f64 / a.pixels.as_slice().len().max(1) as f64;
-                if mean_diff > 1.0 {
-                    differing.push(a.index.0);
-                }
+                region_diffs.push((a.index.0, region_mean_abs_diff(&a.pixels, &b.pixels, b_box)));
             }
             (None, None) => break,
             _ => panic!("frame count mismatch between exports"),
         }
     }
+    let edited = region_diffs
+        .iter()
+        .find(|(i, _)| *i == 30)
+        .map(|(_, d)| *d)
+        .expect("frame 30 exported");
     assert!(
-        !differing.is_empty(),
-        "the edited frame must change the output"
+        edited > 20.0,
+        "frame 30 (edited) must be blacked out in export B only (region diff {edited:.2})"
     );
+    let leaked: Vec<_> = region_diffs
+        .iter()
+        .filter(|(i, d)| *i != 30 && *d > 8.0)
+        .collect();
     assert!(
-        differing.iter().all(|&i| i >= 20),
-        "no difference may appear before the first edited frame (got {differing:?})"
+        leaked.is_empty(),
+        "revision B's box may appear on frame 30 only (frame, region diff): {leaked:?}"
     );
-    assert!(differing.contains(&30), "frame 30 (edited) must differ");
 
     // And every differing frame stays within codec tolerance.
     let mut ra = SourceReader::open(&export_a).unwrap();
@@ -356,4 +352,31 @@ fn zero_revision_export_writes_untouched_video() {
     }
     assert_eq!(compared, 90);
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Mean absolute RGB difference between two frames inside `rect`, inset by
+/// 2 px so the box's anti-aliased / feathered border does not count.
+fn region_mean_abs_diff(
+    a: &blurcue_media::FramePixels,
+    b: &blurcue_media::FramePixels,
+    rect: NormalizedRect,
+) -> f64 {
+    let (w, h) = (a.width() as f32, a.height() as f32);
+    let x0 = (rect.x * w) as usize + 2;
+    let y0 = (rect.y * h) as usize + 2;
+    let x1 = ((rect.x + rect.w) * w) as usize - 2;
+    let y1 = ((rect.y + rect.h) * h) as usize - 2;
+    let (sa, sb) = (a.stride() as usize, b.stride() as usize);
+    let (pa, pb) = (a.as_slice(), b.as_slice());
+    let mut sum = 0u64;
+    for y in y0..y1 {
+        let ra = &pa[y * sa + x0 * 3..y * sa + x1 * 3];
+        let rb = &pb[y * sb + x0 * 3..y * sb + x1 * 3];
+        sum += ra
+            .iter()
+            .zip(rb)
+            .map(|(&p, &q)| u64::from(p.abs_diff(q)))
+            .sum::<u64>();
+    }
+    sum as f64 / ((x1 - x0) * (y1 - y0) * 3) as f64
 }

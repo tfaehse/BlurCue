@@ -320,7 +320,7 @@ impl VideoEncoder {
                 config.width as c_int,
                 config.height as c_int,
                 ffi::AV_PIX_FMT_YUV420P,
-                ffi::SWS_BICUBIC | ffi::SWS_ACCURATE_RND | ffi::SWS_FULL_CHR_H_INP,
+                ffi::SWS_BICUBIC | ffi::SWS_FULL_CHR_H_INP,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null(),

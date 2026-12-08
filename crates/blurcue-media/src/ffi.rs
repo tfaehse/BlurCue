@@ -106,7 +106,6 @@ pub const SWS_BICUBIC: c_int = 4;
 pub const SWS_FULL_CHR_H_INT: c_int = 0x2000;
 /// Full horizontal chroma resolution read when converting from RGB.
 pub const SWS_FULL_CHR_H_INP: c_int = 0x4000;
-pub const SWS_ACCURATE_RND: c_int = 0x40000;
 
 // ---------------------------------------------------------------------------
 // Small shared types

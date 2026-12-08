@@ -734,7 +734,8 @@ impl SourceReader {
     /// Cached swscale context converting the coded frame to display RGB24.
     ///
     /// SDR sources convert with their signalled matrix and range (bicubic,
-    /// accurate rounding, full chroma interpolation). HDR sources convert to
+    /// full chroma interpolation; accurate rounding is skipped because it
+    /// halves throughput for no visible gain). HDR sources convert to
     /// 16-bit RGB with the BT.2020 matrix and are tone mapped to BT.709 SDR.
     fn convert_to_rgb(&mut self, w: c_int, h: c_int, format: c_int) -> MediaResult<Vec<u8>> {
         if w <= 0 || h <= 0 {
@@ -764,7 +765,7 @@ impl SourceReader {
                     w,
                     h,
                     dst_format,
-                    ffi::SWS_BICUBIC | ffi::SWS_ACCURATE_RND | ffi::SWS_FULL_CHR_H_INT,
+                    ffi::SWS_BICUBIC | ffi::SWS_FULL_CHR_H_INT,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null(),

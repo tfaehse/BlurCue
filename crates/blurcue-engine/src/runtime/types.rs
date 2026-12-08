@@ -328,8 +328,8 @@ pub struct SettingsUi {
 pub use crate::settings::{
     DetectorVariantChoice as DetectorVariantUi, EffectChoice as EffectUi,
     ExportSettings as ExportSettingsUi, RecoverySettings as RecoverySettingsUi,
-    TrackerVariantChoice as TrackerVariantUi, TrackingSettings as TrackingSettingsUi,
-    ViewSchedule as ViewScheduleUi,
+    ShapeChoice as ShapeUi, TrackerVariantChoice as TrackerVariantUi,
+    TrackingSettings as TrackingSettingsUi, ViewSchedule as ViewScheduleUi,
 };
 
 /// Offline reverse pass (analysis backfill stage; engine `BackfillOptions`).
@@ -429,6 +429,9 @@ impl DetectorSettingsUi {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RenderSettingsUi {
     pub effect: EffectUi,
+    /// Missing in settings saved by older versions: defaults to Auto.
+    #[serde(default)]
+    pub shape: ShapeUi,
     pub blur_radius_px: u32,
     pub pixelate_block_px: u32,
 }
@@ -483,6 +486,7 @@ impl Default for SettingsUi {
             device: DeviceChoiceUi::Auto,
             render: RenderSettingsUi {
                 effect: eng.render.effect,
+                shape: eng.render.shape,
                 blur_radius_px: eng.render.blur_radius_px,
                 pixelate_block_px: eng.render.pixelate_block_px,
             },

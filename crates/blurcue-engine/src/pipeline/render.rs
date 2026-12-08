@@ -15,7 +15,7 @@ use blurcue_domain::{FrameIndex, FrameKey};
 use blurcue_media::SourceReader;
 
 use crate::EngineError;
-use crate::compositor::{Compositor, RedactEffect, ResolvedShape};
+use crate::compositor::{Compositor, Outline, RedactEffect, ResolvedShape};
 use crate::pipeline::{
     AnalysisOut, AnalyzedFrame, AudioPacket, CancelFlag, FrameAnalyzer, FrameSink, PipelineTrace,
     QueueCaps, ShapeForRender, SinkStats, SourceFrame,
@@ -44,6 +44,45 @@ pub struct ResolvedFrameShapes {
 
 /// Fast frame shape resolver with pre-fetched suppressions and display size
 /// (hoisted once per export job instead of re-querying SQLite per frame).
+/// Which outline each track's boxes get, resolved once per snapshot.
+pub struct OutlinePolicy {
+    choice: crate::settings::ShapeChoice,
+    /// Tracks drawn as ellipses under `ShapeChoice::Auto` (faces).
+    auto_ellipses: std::collections::HashSet<blurcue_domain::TrackId>,
+}
+
+impl OutlinePolicy {
+    pub fn new(
+        snapshot: &blurcue_project::snapshot::Snapshot,
+        choice: crate::settings::ShapeChoice,
+    ) -> Result<Self, EngineError> {
+        let mut auto_ellipses = std::collections::HashSet::new();
+        if choice == crate::settings::ShapeChoice::Auto {
+            let classes = snapshot.class_map().map_err(EngineError::from)?;
+            let face = classes.id_of("face");
+            for track in snapshot.tracks().map_err(EngineError::from)? {
+                if Some(track.class) == face {
+                    auto_ellipses.insert(track.id);
+                }
+            }
+        }
+        Ok(Self {
+            choice,
+            auto_ellipses,
+        })
+    }
+
+    pub fn outline(&self, track: blurcue_domain::TrackId) -> Outline {
+        use crate::settings::ShapeChoice;
+        match self.choice {
+            ShapeChoice::Rectangle => Outline::Rect,
+            ShapeChoice::Ellipse => Outline::Ellipse,
+            ShapeChoice::Auto if self.auto_ellipses.contains(&track) => Outline::Ellipse,
+            ShapeChoice::Auto => Outline::Rect,
+        }
+    }
+}
+
 fn shapes_for_frame_cached(
     snapshot: &blurcue_project::snapshot::Snapshot,
     key: FrameKey,
@@ -51,6 +90,7 @@ fn shapes_for_frame_cached(
     margin: f32,
     suppressions: &[blurcue_domain::Suppression],
     (dw, dh): (u32, u32),
+    outlines: &OutlinePolicy,
 ) -> Result<Vec<ShapeForRender>, EngineError> {
     let observations = snapshot.observations_at(key).map_err(EngineError::from)?;
     let mut shapes = Vec::with_capacity(observations.len());
@@ -68,6 +108,7 @@ fn shapes_for_frame_cached(
             rect_px: rect.to_pixel(dw, dh).into_tuple(),
             mask: mask.map(|m| (m.bounds.into_tuple(), m.width, m.height, m.data)),
             effect,
+            outline: outlines.outline(obs.track),
         });
     }
     Ok(shapes)
@@ -80,11 +121,20 @@ pub fn shapes_for_frame(
     key: FrameKey,
     effect: crate::pipeline::EffectForRender,
     margin: f32,
+    shape: crate::settings::ShapeChoice,
 ) -> Result<ResolvedFrameShapes, EngineError> {
     let suppressions = snapshot.suppressions().map_err(EngineError::from)?;
     let display_size = snapshot_display_size(snapshot)?;
-    let shapes =
-        shapes_for_frame_cached(snapshot, key, effect, margin, &suppressions, display_size)?;
+    let outlines = OutlinePolicy::new(snapshot, shape)?;
+    let shapes = shapes_for_frame_cached(
+        snapshot,
+        key,
+        effect,
+        margin,
+        &suppressions,
+        display_size,
+        &outlines,
+    )?;
     let mut markers = Vec::new();
     // Stale coverage on this frame is advisory in previews (the export
     // itself refuses outright): surface it wherever the frame is inspected.
@@ -221,6 +271,7 @@ pub fn run_reviewed_export(
         effect: effect_for_display_height(&opts.settings.render, display_size.1),
         margin: opts.settings.detector.box_margin,
         display_size,
+        outlines: OutlinePolicy::new(&snapshot, opts.settings.render.shape)?,
         snapshot,
     };
     let sink = EncodeSink {
@@ -259,6 +310,7 @@ struct ReviewedShapes {
     effect: crate::pipeline::EffectForRender,
     margin: f32,
     display_size: (u32, u32),
+    outlines: OutlinePolicy,
 }
 
 impl FrameAnalyzer for ReviewedShapes {
@@ -271,6 +323,7 @@ impl FrameAnalyzer for ReviewedShapes {
             self.margin,
             &self.suppressions,
             self.display_size,
+            &self.outlines,
         )?;
         Ok(AnalysisOut {
             view_calls: 0,
@@ -359,6 +412,7 @@ pub(crate) fn resolve_shapes(shapes: Vec<ShapeForRender>) -> Vec<ResolvedShape> 
             };
             Some(ResolvedShape {
                 rect_px,
+                outline: s.outline,
                 mask,
                 effect: match s.effect {
                     crate::pipeline::EffectForRender::Blur { radius_px } => {

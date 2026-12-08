@@ -654,4 +654,40 @@ mod tests {
         Compositor::new().apply(&mut fb, &[]);
         assert_eq!(data, original);
     }
+
+    #[test]
+    fn blur_feathers_rect_boundary_smoothly() {
+        // Dark background with a bright stripe starting right at x = 16 so the
+        // blur spreads brightness inside the rect while feathering the edge.
+        let mut data = vec![0u8; 64 * 64 * 3];
+        for y in 16..48 {
+            for x in 20..44 {
+                let o = ((y * 64 + x) * 3) as usize;
+                data[o] = 240;
+                data[o + 1] = 240;
+                data[o + 2] = 240;
+            }
+        }
+        let original = data.clone();
+        let shapes = vec![ResolvedShape {
+            rect_px: PixelRect::new(16, 16, 32, 32).unwrap(),
+            mask: None,
+            effect: RedactEffect::Blur { radius_px: 12 },
+        }];
+        let mut fb = FrameBuf::new(&mut data, 64, 64);
+        Compositor::new().apply(&mut fb, &shapes);
+
+        // Outside the rect stays untouched.
+        assert_eq!(px(&data, 64, 15, 32), px(&original, 64, 15, 32));
+        // The feathered outer rim (dist=0 at x=16) is blended with the dark
+        // original pixel, so it is strictly darker than the unfeathered
+        // interior pixel at x=22.
+        let edge = px(&data, 64, 16, 32)[0];
+        let interior = px(&data, 64, 22, 32)[0];
+        assert!(edge > 0, "edge pixel should receive feathered blur energy");
+        assert!(
+            edge < interior,
+            "feathered edge ({edge}) should be softer than interior ({interior})"
+        );
+    }
 }

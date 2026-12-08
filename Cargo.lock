@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "blurcue-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blurcue-domain",
  "blurcue-engine",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "blurcue-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blurcue-domain",
  "blurcue-engine",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "blurcue-domain"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "blurcue-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blurcue-domain",
  "blurcue-inference",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "blurcue-inference"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blurcue-domain",
  "half",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "blurcue-media"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blurcue-domain",
  "hex",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "blurcue-project"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blurcue-domain",
  "log",

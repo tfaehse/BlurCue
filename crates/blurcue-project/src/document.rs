@@ -136,6 +136,9 @@ impl ProjectDocument {
         configure_conn(&conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(INITIAL_SQL)?;
+        for step in crate::schema::MIGRATIONS {
+            tx.execute_batch(step.sql)?;
+        }
         let now = now_ms();
         for (key, value) in [
             (store::META_SCHEMA_VERSION, SCHEMA_VERSION.to_string()),
@@ -641,6 +644,16 @@ impl ProjectDocument {
     /// with [`ProjectError::StaleEdit`] unless the head equals `expected_base`
     /// at start; otherwise each command advances the head revision and records
     /// its inverse in order.
+    /// Applies `cmds` in ONE transaction as ONE edit: one revision and one
+    /// undo step for the whole group (e.g. "Refine all boxes to masks").
+    pub fn apply_edits_grouped(
+        &mut self,
+        cmds: Vec<blurcue_domain::EditCommand>,
+        expected_base: RevisionId,
+    ) -> ProjectResult<EditOutcome> {
+        edits::apply_user_edits_grouped(&mut self.conn, cmds, expected_base)
+    }
+
     pub fn apply_edits_batch(
         &mut self,
         cmds: Vec<blurcue_domain::EditCommand>,
@@ -998,6 +1011,47 @@ mod tests {
         assert!(
             matches!(err, ProjectError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
         );
+    }
+
+    #[test]
+    fn v1_projects_migrate_to_v2_with_a_backup() {
+        let path = temp_path("v1-migrate");
+        let mut doc = ProjectDocument::create(&path, binding(), &ClassMap::application()).unwrap();
+        doc.close().unwrap();
+        // Turn it back into a v1 file.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE edit_mask_blobs;
+             UPDATE meta SET value = '1' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut doc = ProjectDocument::open(&path).unwrap();
+        let (version, has_table) = doc
+            .with_connection(|c| {
+                let v: String = c.query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let t: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'edit_mask_blobs'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((v, t))
+            })
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION.to_string());
+        assert_eq!(has_table, 1);
+        doc.close().unwrap();
+        let backup = path.with_file_name(format!(
+            "{}.v1.bak",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(backup.is_file(), "pre-migration backup written");
+        let _ = std::fs::remove_file(backup);
     }
 
     #[test]

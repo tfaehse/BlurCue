@@ -24,22 +24,28 @@ account is involved.
   (macOS), and CUDA (Windows/Linux) execution providers
   with automatic fallback.
 - ByteTrack with class isolation, deterministic assignment, bounded
-  UETrack-B / UETrack-S recovery of dropped tracks, automatic backward
-  backfill, and offline tracklet linking.
-- Manual editing: draw/move/resize boxes, exclude spans, split/merge/trim
-  tracks, propagate or interpolate geometry forward or backward, accept or
-  revert SAM masks, full undo/redo — all persisted in a portable `.blurcue`
-  project (SQLite).
+  UETrack-B / UETrack-S recovery of dropped tracks, offline tracklet linking
+  before automatic backward backfill, and zero-phase RTS Kalman smoothing.
+- Manual editing & fast review triage: draw/move/resize boxes, right-click
+  canvas context menu, 1-click "Keep unblurred" whole-track exclusion,
+  `Alt+Arrows` pixel nudging, `\` hold-to-peek raw/redacted preview,
+  `N`/`Shift+N` issue navigation, `Manual`/`Stale` dock filter chips,
+  split/merge/trim tracks, propagate or interpolate geometry, accept or
+  revert SAM masks, recent projects, `?` keyboard shortcuts cheatsheet, and
+  full undo/redo — all persisted in a portable `.blurcue` project (SQLite).
 - One-pass direct export (default: video only; "Also save editable
   project" is opt-in) and inference-free reviewed export pinned to a saved
-  revision.
-- Separable box blur, pixelation, and blackout with preview/export pixel
-  equality; source timing and supported audio streams preserved.
+  revision, with live fps/ETA progress, optional audio stripping for audio
+  privacy, and `+faststart` MP4/MOV output for instant web/mobile playback.
+- Two-pass feathered Gaussian-like blur, pixelation, and blackout with
+  preview/export pixel equality; source timing preserved and hardware
+  encoder bitrate scaled to effective frame rate (VideoToolbox, NVENC, QSV,
+  AMF, VAAPI, Media Foundation, with automatic software fallback).
 - Native installers per platform: macOS arm64 DMG, Windows x64 installer
   (with bundled CUDA 13 / cuDNN 9 runtime), and Linux x86-64 AppImage (with
   bundled CUDA 13 / cuDNN 9 runtime).
 
-## First launch & unsigned v0.1 releases
+## First launch & unsigned releases
 
 - **Download models in-app**: Launch BlurCue and use the first-launch
   **Set up offline AI models** card (or **Settings ▸ Models & device**) to
@@ -48,10 +54,10 @@ account is involved.
   (`EfficientViT-SAM-L0`) packs once over HTTPS from Hugging Face. All
   downloads are verified against the embedded Ed25519 signature and per-file
   SHA-256 digests; once installed, BlurCue runs 100% offline.
-- **macOS Gatekeeper (unsigned v0.1)**: Right-click `BlurCue.app` →
+- **macOS Gatekeeper (unsigned builds)**: Right-click `BlurCue.app` →
   **Open** (or allow via **System Settings ▸ Privacy & Security ▸ Open
   Anyway**, or run `xattr -cr /Applications/BlurCue.app`).
-- **Windows SmartScreen (unsigned v0.1)**: Click **More info → Run anyway**
+- **Windows SmartScreen (unsigned builds)**: Click **More info → Run anyway**
   on the SmartScreen prompt.
 - **NVIDIA GPU acceleration (Windows/Linux)**: The Windows installer and
   Linux AppImage both bundle the CUDA 13 / cuDNN 9 runtime out of the box

@@ -32,24 +32,29 @@ manual box editing, and reviewed exports are fully available offline.
    margin are in Model Settings. Manual boxes and masks drawn before the run
    are preserved, a rerun never resurrects a suppressed span, and an edit
    made while a run is pending keeps the prior result (rerun to refresh).
-3. **Review** — scrub the timeline; tracks are listed with human keyframes,
-   detector keyframes, and stale spans clearly distinguished.
-4. **Correct** — draw a manual box anywhere (even where the detector found
-   nothing), move/resize, exclude a false-positive span, split/merge/trim/delete
-   a track, track or propagate geometry forward/backward over a selected span.
-   While the box tool is active, a crosshair spanning the whole frame follows
-   the pointer. Undo and redo cover every edit, and the composited preview
-   re-resolves at the current revision (it can never disagree with the export).
-5. **Masks (optional, SAM pack required)** — with mask mode active, select a
-   box and request a mask: the box shows immediately, the candidate mask
-   appears when ready; accept, refine, cancel or revert to the box. The
-   mask inspector renders the committed mask on the canvas (the fallback
-   box stays visible underneath) and always states quality explicitly: a
-   validated model score reads "verified", anything else reads
-   "quality UNKNOWN (unverified)".
+3. **Review** — scrub the timeline or press `N` / `Shift+N` to jump through
+   stale spans and object entrances. Filter the object dock by `At playhead`,
+   `All`, `Manual`, or `Stale`, double-click any row to jump to its first
+   frame, or hold `\` to temporarily peek at the opposite raw/redacted view.
+4. **Correct** — draw a manual box anywhere (`B`), move/resize, nudge with
+   `Alt+Arrows` (1 px) / `Shift+Alt+Arrows` (5 px), right-click any box for a
+   quick context menu, exclude a frame (`O`) or click **Keep unblurred** to
+   exclude an object across the whole clip, split/merge/trim/delete a track,
+   or track/propagate geometry forward/backward. Press `?` anytime for the
+   full keyboard shortcuts cheatsheet. Undo and redo cover every edit, and
+   the composited preview re-resolves at the current revision (it can never
+   disagree with the export).
+5. **Masks (optional, SAM pack required)** — select a box and press `M` (or
+   click **Refine to mask**): the box shows immediately, the candidate mask
+   appears when ready; accept (`Enter`), cancel (`Esc`), or revert to the
+   box. The mask inspector renders the committed mask on the canvas (the
+   fallback box stays visible underneath) and always states quality
+   explicitly.
 6. **Export** — reviewed export writes the anonymized video from the saved
-   revision with zero inference. Preview and export use the same resolved
-   shapes, margins and effect (Gaussian blur, pixelation, blackout).
+   revision with zero inference, live fps/ETA progress, `+faststart` MP4/MOV
+   layout for instant web/mobile playback, and an optional **Mute / strip
+   audio** privacy toggle. Preview and export use the same resolved shapes,
+   margins, and effect (two-pass feathered blur, pixelation, blackout).
 
 ## Direct export (one pass)
 
@@ -68,12 +73,16 @@ never prevents the app from starting.
 ## Command line (optional)
 
 `blurcue-cli <inputs...>` loops ordinary direct-export jobs over independent
-input files (independent tracker state and output paths per file). It is a
-batch adapter, not a required desktop component.
+input files (independent tracker state and output paths per file), with
+`--strip-audio`, `--effect blur|pixelate|blackout`, `--crf`, `--device`,
+`--detector`, and `--tracker` overrides. It is a batch adapter, not a
+required desktop component.
 
 ## Project files
 
 - One source video per project, stored by reference; media stays external.
+- Recent projects are remembered automatically on the welcome screen and under
+  **File ▸ Open recent**.
 - Save As produces one portable file from a consistent snapshot.
 - Relinking moved media verifies the content fingerprint and asks before
   applying coordinates against a different file: a matching fingerprint

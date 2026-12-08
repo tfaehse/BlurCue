@@ -450,4 +450,27 @@ mod tests {
         let idle_units = row(0, None, 10.0, None);
         assert_eq!(job_counts_text(&idle_units), "Working…");
     }
+
+    #[test]
+    fn eta_formatting_handles_warmup_frames_and_tracks() {
+        assert_eq!(format_eta(0, Some(100), 10.0, "frames"), None);
+        assert_eq!(format_eta(10, Some(100), 1.0, "frames"), None);
+        assert_eq!(
+            format_eta(100, Some(200), 10.0, "frames"),
+            Some("10.0 fps · ~10s left".into())
+        );
+        assert_eq!(
+            format_eta(50, Some(350), 5.0, "frames"),
+            Some("10.0 fps · ~30s left".into())
+        );
+        assert_eq!(
+            format_eta(10, Some(100), 10.0, "frames"),
+            Some("1.0 fps · ~1m 30s left".into())
+        );
+        assert_eq!(format_eta(20, None, 4.0, "frames"), Some("5.0 fps".into()));
+        assert_eq!(
+            format_eta(5, Some(25), 5.0, "tracks"),
+            Some("~20s left".into())
+        );
+    }
 }

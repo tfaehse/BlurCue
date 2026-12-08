@@ -207,10 +207,17 @@ jobs:
       #   nvidia-cudnn-cu13   9.28.1.4  -> cudnn64_9.dll + cudnn_*64_9*.dll
       # Driver prerequisite for end users: NVIDIA driver supporting CUDA 13
       # (R580 branch or newer). License notices ship from the wheels' dist-info.
+      - name: Cache CUDA/cuDNN runtime DLLs
+        id: cuda-cache-win
+        uses: actions/cache@v4
+        with:
+          path: dist/cuda-runtime
+          key: cuda-runtime-win-x64-13.5.37-cublas13.10.0.20-cufft12.5.0.14-curand10.4.5.25-cudnn9.28.1.4
       - name: Fetch CUDA/cuDNN runtime DLLs (pinned wheels)
+        if: steps.cuda-cache-win.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check --no-deps --break-system-packages --target dist\cuda-wheels `
+          python -m pip install --retries 10 --timeout 120 --disable-pip-version-check --no-deps --break-system-packages --target dist\cuda-wheels `
             nvidia-cuda-runtime==13.5.37 `
             nvidia-cuda-nvrtc==13.5.37 `
             nvidia-nvjitlink==13.5.37 `
@@ -377,9 +384,16 @@ jobs:
       #   nvidia-nvjitlink 13.5.37, nvidia-cublas 13.10.0.20,
       #   nvidia-cufft 12.5.0.14, nvidia-cudnn-cu13 9.28.1.4
       # Host prerequisite: NVIDIA driver supporting CUDA 13 (R580+).
+      - name: Cache CUDA/cuDNN runtime libraries
+        id: cuda-cache-linux
+        uses: actions/cache@v4
+        with:
+          path: dist/cuda-runtime
+          key: cuda-runtime-linux-x86_64-13.5.37-cublas13.10.0.20-cufft12.5.0.14-curand10.4.5.25-cudnn9.28.1.4
       - name: Fetch CUDA/cuDNN runtime libraries (pinned wheels)
+        if: steps.cuda-cache-linux.outputs.cache-hit != 'true'
         run: |
-          python3 -m pip install --disable-pip-version-check --no-deps --break-system-packages --target dist/cuda-wheels \
+          python3 -m pip install --retries 10 --timeout 120 --disable-pip-version-check --no-deps --break-system-packages --target dist/cuda-wheels \
             nvidia-cuda-runtime==13.5.37 \
             nvidia-cuda-nvrtc==13.5.37 \
             nvidia-nvjitlink==13.5.37 \

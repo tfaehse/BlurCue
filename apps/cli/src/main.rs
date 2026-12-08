@@ -42,6 +42,15 @@ struct Args {
     /// Settings file (default: canonical config/desktop.toml or built-ins).
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Strip all source audio streams from the exported video(s).
+    #[arg(long)]
+    strip_audio: bool,
+    /// Redaction effect override: blur | pixelate | blackout.
+    #[arg(long)]
+    effect: Option<String>,
+    /// Video quality override (CRF 0–51; lower = higher quality).
+    #[arg(long)]
+    crf: Option<u32>,
 }
 
 fn main() {
@@ -99,6 +108,28 @@ fn main() {
             eprintln!("unknown tracker: {other} (expected auto|base|small)");
             std::process::exit(2);
         }
+    }
+
+    if args.strip_audio {
+        settings.export.strip_audio = true;
+    }
+    if let Some(effect) = args.effect.as_deref() {
+        settings.render.effect = match effect {
+            "blur" => blurcue_engine::settings::EffectChoice::Blur,
+            "pixelate" => blurcue_engine::settings::EffectChoice::Pixelate,
+            "blackout" => blurcue_engine::settings::EffectChoice::Blackout,
+            other => {
+                eprintln!("unknown effect: {other} (expected blur|pixelate|blackout)");
+                std::process::exit(2);
+            }
+        };
+    }
+    if let Some(crf) = args.crf {
+        if crf > 51 {
+            eprintln!("invalid crf: {crf} (expected 0..=51)");
+            std::process::exit(2);
+        }
+        settings.export.video_crf = crf;
     }
 
     let mut failures = 0usize;

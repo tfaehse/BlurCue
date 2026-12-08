@@ -45,6 +45,20 @@ pub struct VideoStreamInfo {
     /// Reported average frame rate; never used to derive edit positions.
     pub nominal_fps: Option<Rational>,
     pub codec: String,
+    /// Signalled colour description (matrix, range, primaries, transfer).
+    pub color: crate::color::SourceColor,
+}
+
+impl VideoStreamInfo {
+    /// The SDR colour decoded frames are rendered in and exports are tagged with.
+    pub fn output_color(&self) -> crate::color::OutputColor {
+        self.color.output(self.coded_height.min(self.coded_width))
+    }
+
+    /// True when the source is HDR and is tone mapped to SDR on decode.
+    pub fn is_hdr(&self) -> bool {
+        self.color.hdr().is_some()
+    }
 }
 
 /// Description of one audio stream.
@@ -268,6 +282,12 @@ pub(crate) unsafe fn probe_from_context(ctx: *mut ffi::AVFormatContext) -> Media
                     },
                     nominal_fps,
                     codec,
+                    color: crate::color::SourceColor {
+                        space: par.color_space,
+                        range: par.color_range,
+                        primaries: par.color_primaries,
+                        trc: par.color_trc,
+                    },
                 });
             }
             ffi::AVMEDIA_TYPE_AUDIO => {

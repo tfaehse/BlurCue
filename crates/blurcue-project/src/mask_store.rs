@@ -17,8 +17,14 @@ pub(crate) struct MaskRow {
     pub bounds: PixelRect,
     pub width: u32,
     pub height: u32,
+    /// Bitpacked mask. Empty in edit-log JSON when `blob` names it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data: Vec<u8>,
     pub revision: RevisionId,
+    /// Edit-log only: SHA-256 of `data` in `edit_mask_blobs`. Never set on a
+    /// row read from or written to the `masks` table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
 }
 
 impl MaskRow {
@@ -55,6 +61,7 @@ impl MaskRow {
             height: roi.height,
             data: roi.data.clone(),
             revision,
+            blob: None,
         })
     }
 }
@@ -73,6 +80,7 @@ pub(crate) fn read_mask_row(r: &Row<'_>) -> rusqlite::Result<MaskRow> {
         height: r.get::<_, i64>(7)? as u32,
         data: r.get(8)?,
         revision: RevisionId(r.get::<_, i64>(9)? as u64),
+        blob: None,
     })
 }
 
@@ -120,6 +128,30 @@ pub(crate) fn delete_mask(conn: &Connection, mask: MaskId) -> ProjectResult<()> 
         params![mask.0 as i64],
     )?;
     Ok(())
+}
+
+// ---- edit-log mask payloads -------------------------------------------------
+
+/// Store `data` once in `edit_mask_blobs`; returns its SHA-256 key.
+pub(crate) fn put_edit_blob(conn: &Connection, data: &[u8]) -> ProjectResult<String> {
+    use sha2::{Digest, Sha256};
+    let key = hex::encode(Sha256::digest(data));
+    conn.execute(
+        "INSERT OR IGNORE INTO edit_mask_blobs (sha256, data) VALUES (?1, ?2)",
+        params![key, data],
+    )?;
+    Ok(key)
+}
+
+/// Fetch an edit-log mask payload by key.
+pub(crate) fn get_edit_blob(conn: &Connection, key: &str) -> ProjectResult<Vec<u8>> {
+    conn.query_row(
+        "SELECT data FROM edit_mask_blobs WHERE sha256 = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| crate::ProjectError::Corrupt(format!("edit-log mask blob {key} missing")))
 }
 
 #[cfg(test)]

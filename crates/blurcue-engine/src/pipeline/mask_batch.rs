@@ -2,23 +2,28 @@
 //! frame to a SAM-refined mask, with progress.
 //!
 //! Enumerates all observations that do not carry a mask yet from the
-//! document's head revision, decodes the source exactly once (sequential,
-//! ascending presentation order — no seeks), refines each box through the
-//! EfficientViT-SAM probe, and commits one revision-checked `AcceptMask`
-//! edit per refined box. The observation's box stays as the fallback
-//! geometry (the mask wraps it; `RevertMaskToBox` undoes per row).
+//! document's head revision, decodes the needed frames once in ascending
+//! presentation order on a decode thread (overlapping SAM), refines each box
+//! through the EfficientViT-SAM probe, and commits every accepted mask as ONE
+//! grouped edit, so a single undo reverts the whole pass. When a track's box
+//! barely moved since the previous frame, the previous mask is shifted onto
+//! it instead of running SAM again (at most a few frames in a row). The
+//! observation's box stays as the fallback geometry (the mask wraps it;
+//! `RevertMaskToBox` undoes per row).
 //!
 //! Failure semantics mirror the single-refine path: an empty or failed
 //! candidate NEVER erases box redaction — the row simply keeps its box and
-//! is counted in the receipt. Cancellation is checked between frames;
-//! every committed frame is a consistent prior state, and the receipt
-//! reports how far the pass got.
+//! is counted in the receipt. Cancellation is checked between frames; a
+//! cancelled pass commits what it refined so far, and the receipt reports
+//! how far the pass got.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
-use blurcue_domain::{EditCommand, FrameIndex, FrameKey, NormalizedRect, SourceId, TrackId};
+use blurcue_domain::{
+    EditCommand, FrameIndex, FrameKey, NormalizedRect, PixelRect, RoiMask, SourceId, TrackId,
+};
 use blurcue_inference::segmentation::EfficientSam;
 use blurcue_inference::{DeviceChoice, PixelView};
 use blurcue_media::SourceReader;
@@ -67,7 +72,49 @@ pub struct BatchMaskReceipt {
     pub boxes_masked: u64,
     /// Rows whose candidate came back empty or failed: the box stays.
     pub boxes_kept_box: u64,
+    /// Of `boxes_masked`: masks carried over from the previous frame because
+    /// the box barely moved (no SAM run).
+    pub masks_reused: u64,
     pub total_ms: u64,
+}
+
+/// Frames decoded ahead of SAM.
+const DECODE_AHEAD: usize = 3;
+/// A mask is carried to the next frame only when the box overlaps the
+/// previous one at least this much...
+const REUSE_MIN_IOU: f32 = 0.97;
+/// ...and at most this many frames in a row before SAM runs again.
+const REUSE_MAX_CHAIN: u32 = 4;
+
+/// The last accepted mask of one track, for reuse on the next frame.
+struct ReusableMask {
+    frame: u32,
+    rect: NormalizedRect,
+    mask: RoiMask,
+    chain: u32,
+}
+
+impl ReusableMask {
+    /// The mask translated to `rect` on frame `index`, if the box on the
+    /// directly following frame barely moved and the shifted mask stays
+    /// inside the frame.
+    fn shifted_for(&self, index: u32, rect: NormalizedRect, fw: u32, fh: u32) -> Option<RoiMask> {
+        if index != self.frame + 1
+            || self.chain >= REUSE_MAX_CHAIN
+            || self.rect.iou(&rect) < REUSE_MIN_IOU
+        {
+            return None;
+        }
+        let dx = ((rect.x + rect.w / 2.0 - self.rect.x - self.rect.w / 2.0) * fw as f32).round();
+        let dy = ((rect.y + rect.h / 2.0 - self.rect.y - self.rect.h / 2.0) * fh as f32).round();
+        let b = self.mask.bounds;
+        let (x, y) = (b.x + dx as i32, b.y + dy as i32);
+        if x < 0 || y < 0 || x + b.w > fw as i32 || y + b.h > fh as i32 {
+            return None;
+        }
+        let bounds = PixelRect::new(x, y, b.w, b.h).ok()?;
+        RoiMask::new(bounds, self.mask.data.clone()).ok()
+    }
 }
 
 /// One pending refinement: a box observation without a mask.
@@ -77,8 +124,7 @@ struct PendingRow {
 }
 
 /// Refine every unmasked box observation in the document at its head
-/// revision. Commits `AcceptMask` edits as it goes; a cancelled pass leaves
-/// every already-committed frame intact.
+/// revision and commit the masks as one grouped edit (one undo step).
 pub fn run_batch_mask_refinement(
     project_path: &Path,
     device: DeviceChoice,
@@ -141,100 +187,135 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
         return Ok(receipt);
     }
 
-    let mut editor = EditorSession::open(project_path)?;
-    let mut reader = SourceReader::open(&binding.path)?;
-    let mut pending_frames: Vec<u32> = rows.keys().copied().collect();
-    pending_frames.sort_unstable();
-    let mut frames_iter = pending_frames.into_iter();
-    let mut next_frame = frames_iter.next().expect("non-empty rows");
+    // Decode on its own thread so the next frame is ready while SAM runs.
+    // Frames come in ascending presentation order; short gaps decode forward
+    // without converting the skipped frames, long gaps seek.
+    let needed: Vec<u32> = rows.keys().copied().collect();
+    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<
+        Result<blurcue_media::DecodedVideoFrame, EngineError>,
+    >(DECODE_AHEAD);
+    let decode_cancel = cancel.clone();
+    let source_path = binding.path.clone();
+    let decoder = std::thread::spawn(move || {
+        let mut reader = match SourceReader::open(&source_path) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = frame_tx.send(Err(e.into()));
+                return;
+            }
+        };
+        for index in needed {
+            if decode_cancel.is_cancelled() {
+                return;
+            }
+            let next = reader
+                .seek_presentation(FrameIndex(index))
+                .and_then(|()| reader.next_video());
+            let msg = match next {
+                Ok(Some(frame)) if frame.index.0 == index => Ok(frame),
+                // Media ended (or the timeline skipped the frame): stop; the
+                // receipt reports how far the pass got.
+                Ok(_) => return,
+                Err(e) => Err(e.into()),
+            };
+            let failed = msg.is_err();
+            if frame_tx.send(msg).is_err() || failed {
+                return;
+            }
+        }
+    });
 
-    // Sequential decode from the first needed frame: one pass, no seeks
-    // between frames (ascending presentation order).
-
-    loop {
+    let mut edits: Vec<(TrackId, FrameIndex, EditCommand)> = Vec::new();
+    let mut reuse: BTreeMap<TrackId, ReusableMask> = BTreeMap::new();
+    let mut failure: Option<EngineError> = None;
+    for msg in frame_rx.iter() {
         if cancel.is_cancelled() {
             break;
         }
-        // Decode up to the next needed frame.
-        let frame = loop {
-            match reader.next_video() {
-                Ok(Some(f)) => {
-                    if f.index.0 >= next_frame {
-                        break Some(f);
-                    }
-                    // A frame we do not refine on: keep streaming.
-                }
-                Ok(None) => break None,
-                Err(e) => return Err(EngineError::from(e)),
+        let frame = match msg {
+            Ok(f) => f,
+            Err(e) => {
+                failure = Some(e);
+                break;
             }
         };
-        let Some(frame) = frame else {
-            // Media ended before a needed frame: stop; the receipt reports
-            // how far the pass got.
-            break;
-        };
-        if frame.index.0 > next_frame {
-            // The presentation stream skipped past a needed frame (should
-            // not happen on a well-formed timeline): drop it, move on.
-            for nf in frames_iter.by_ref() {
-                next_frame = nf;
-                if nf > frame.index.0 {
-                    break;
-                }
+        let index = frame.index.0;
+        let (fw, fh) = (frame.pixels.width(), frame.pixels.height());
+        let view = PixelView::new(frame.pixels.as_slice(), fw, fh, fw * 3);
+        let frame_key = FrameKey::new(source_id, FrameIndex(index));
+        for row in rows.remove(&index).unwrap_or_default() {
+            // Reuse the previous frame's mask when the box barely moved.
+            if let Some(prev) = reuse.get(&row.track)
+                && let Some(mask) = prev.shifted_for(index, row.rect, fw, fh)
+            {
+                let chain = prev.chain + 1;
+                reuse.insert(
+                    row.track,
+                    ReusableMask {
+                        frame: index,
+                        rect: row.rect,
+                        mask: mask.clone(),
+                        chain,
+                    },
+                );
+                edits.push((
+                    row.track,
+                    FrameIndex(index),
+                    EditCommand::AcceptMask {
+                        track: row.track,
+                        frame: frame_key,
+                        mask,
+                    },
+                ));
+                receipt.boxes_masked += 1;
+                receipt.masks_reused += 1;
+                continue;
             }
-            continue;
-        }
-
-        let view = PixelView::new(
-            frame.pixels.as_slice(),
-            frame.pixels.width(),
-            frame.pixels.height(),
-            frame.pixels.width() * 3,
-        );
-        let frame_key = FrameKey::new(source_id, FrameIndex(next_frame));
-        let mut frame_edits: Vec<EditCommand> = Vec::new();
-        for row in rows.remove(&next_frame).expect("row for scheduled frame") {
             let request = MaskRefineRequest {
                 source: binding.path.clone(),
                 fingerprint: binding.fingerprint.clone(),
-                frame: FrameIndex(next_frame),
+                frame: FrameIndex(index),
                 rect: row.rect,
                 orientation: binding.orientation,
                 source_width: binding.coded_width,
                 source_height: binding.coded_height,
                 device,
             };
-            let candidate = match refiner.refine(&request, &view) {
-                Ok(c) => c,
+            let mask = match refiner.refine(&request, &view) {
+                Ok(candidate) if !candidate.is_empty() => candidate.to_roi_mask(),
+                Ok(_) => None,
                 Err(e) => {
                     log::info!(
-                        "batch mask: track {} frame {} probe failed ({e}) — box kept",
-                        row.track.0,
-                        next_frame
+                        "batch mask: track {} frame {index} probe failed ({e}) — box kept",
+                        row.track.0
                     );
-                    receipt.boxes_kept_box += 1;
-                    continue;
+                    None
                 }
             };
-            if candidate.is_empty() {
-                receipt.boxes_kept_box += 1;
-                continue;
-            }
-            let Some(mask) = candidate.to_roi_mask() else {
+            let Some(mask) = mask else {
+                reuse.remove(&row.track);
                 receipt.boxes_kept_box += 1;
                 continue;
             };
-            frame_edits.push(EditCommand::AcceptMask {
-                track: row.track,
-                frame: frame_key,
-                mask,
-            });
-        }
-        if !frame_edits.is_empty() {
-            let count = frame_edits.len() as u64;
-            let head = editor.head_revision()?;
-            editor.apply_edits_batch(frame_edits, head)?;
-            receipt.boxes_masked += count;
+            reuse.insert(
+                row.track,
+                ReusableMask {
+                    frame: index,
+                    rect: row.rect,
+                    mask: mask.clone(),
+                    chain: 0,
+                },
+            );
+            edits.push((
+                row.track,
+                FrameIndex(index),
+                EditCommand::AcceptMask {
+                    track: row.track,
+                    frame: frame_key,
+                    mask,
+                },
+            ));
+            receipt.boxes_masked += 1;
         }
         receipt.frames_processed += 1;
         if let Some(p) = progress {
@@ -245,11 +326,47 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
                 boxes_kept_box: receipt.boxes_kept_box,
             });
         }
+    }
+    drop(frame_rx);
+    let _ = decoder.join();
 
-        match frames_iter.next() {
-            Some(nf) => next_frame = nf,
-            None => break,
-        }
+    // ONE grouped edit: "Refine all" is a single undo step. Cancellation
+    // keeps what was refined so far. Rows the person changed meanwhile
+    // (observation gone, or a mask accepted by hand) are left alone.
+    let mut editor = EditorSession::open(project_path)?;
+    let mut still_open: BTreeMap<TrackId, std::collections::BTreeSet<u32>> = BTreeMap::new();
+    for track in edits
+        .iter()
+        .map(|(t, _, _)| *t)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let open = editor
+            .observations_for_track(track)?
+            .into_iter()
+            .filter(|o| o.mask.is_none())
+            .map(|o| o.frame.index.0)
+            .collect();
+        still_open.insert(track, open);
+    }
+    let cmds: Vec<EditCommand> = edits
+        .into_iter()
+        .filter_map(|(track, frame, cmd)| {
+            let open = still_open
+                .get(&track)
+                .is_some_and(|set| set.contains(&frame.0));
+            if !open {
+                receipt.boxes_masked -= 1;
+                receipt.boxes_kept_box += 1;
+            }
+            open.then_some(cmd)
+        })
+        .collect();
+    if !cmds.is_empty() {
+        let head = editor.head_revision()?;
+        editor.apply_edits_grouped(cmds, head)?;
+    }
+    if let Some(e) = failure {
+        return Err(e);
     }
 
     receipt.total_ms = started.elapsed().as_millis() as u64;

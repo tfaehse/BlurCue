@@ -278,8 +278,61 @@ fn load_edit_row(conn: &Connection, seq: i64) -> ProjectResult<EditLogRow> {
     .ok_or_else(|| corrupt(format!("edit log row {seq} missing")))
 }
 
-fn parse_stored(json: &str) -> ProjectResult<StoredCommand> {
-    serde_json::from_str(json).map_err(|e| corrupt(format!("bad stored command: {e}")))
+fn parse_stored(conn: &Connection, json: &str) -> ProjectResult<StoredCommand> {
+    let mut cmd: StoredCommand =
+        serde_json::from_str(json).map_err(|e| corrupt(format!("bad stored command: {e}")))?;
+    let mut missing: Option<ProjectError> = None;
+    for_each_mask_row(&mut cmd, &mut |row| {
+        if let Some(key) = row.blob.take() {
+            match mask_store::get_edit_blob(conn, &key) {
+                Ok(data) => row.data = data,
+                Err(e) => missing = Some(e),
+            }
+        }
+    });
+    match missing {
+        Some(e) => Err(e),
+        None => Ok(cmd),
+    }
+}
+
+/// Edit-log form of a command: every mask payload moves into
+/// `edit_mask_blobs` and the row names it by hash, so the JSON stays small.
+fn externalize_masks(conn: &Connection, cmd: &StoredCommand) -> ProjectResult<StoredCommand> {
+    let mut out = cmd.clone();
+    let mut failed: Option<ProjectError> = None;
+    for_each_mask_row(&mut out, &mut |row| {
+        if row.data.is_empty() || failed.is_some() {
+            return;
+        }
+        match mask_store::put_edit_blob(conn, &row.data) {
+            Ok(key) => {
+                row.blob = Some(key);
+                row.data = Vec::new();
+            }
+            Err(e) => failed = Some(e),
+        }
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
+}
+
+/// Visit every mask row a stored command carries.
+fn for_each_mask_row(cmd: &mut StoredCommand, f: &mut dyn FnMut(&mut MaskRow)) {
+    match cmd {
+        StoredCommand::AcceptMask { mask } => f(mask),
+        StoredCommand::RestoreMaskRow { row } => f(row),
+        StoredCommand::RestoreObservations { masks, .. }
+        | StoredCommand::RestoreTrack { masks, .. } => masks.iter_mut().for_each(&mut *f),
+        StoredCommand::Batch { parts } => {
+            for part in parts {
+                for_each_mask_row(part, f);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Appends the committed edit row, moves the head and the live-chain top, and
@@ -318,12 +371,12 @@ fn record_and_finish(
         &format!("INSERT INTO edits ({EDIT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
         params![
             seq,
-            serde_json::to_string(edit.forward)
+            serde_json::to_string(&externalize_masks(conn, edit.forward)?)
                 .map_err(|e| corrupt(format!("serialize forward: {e}")))?,
             edit.base.0 as i64,
             edit.resulting.0 as i64,
             now_ms,
-            serde_json::to_string(edit.inverse)
+            serde_json::to_string(&externalize_masks(conn, edit.inverse)?)
                 .map_err(|e| corrupt(format!("serialize inverse: {e}")))?,
             edit.prev_live_top,
         ],
@@ -415,6 +468,63 @@ pub(crate) fn apply_user_edits_batch(
     })
 }
 
+/// Applies `cmds` as ONE edit: one revision, one edit-log row, one undo
+/// step. Parts are materialized, inverted and executed in order against the
+/// state the previous parts left, and the stored inverse replays the part
+/// inverses in reverse order, so undo is exact even when parts touch the
+/// same rows.
+pub(crate) fn apply_user_edits_grouped(
+    conn: &mut Connection,
+    cmds: Vec<EditCommand>,
+    expected: RevisionId,
+) -> ProjectResult<EditOutcome> {
+    let tx = begin(conn)?;
+    let head = store::head_revision(&tx)?;
+    if head != expected {
+        return Err(stale(expected, head));
+    }
+    if cmds.is_empty() {
+        return Ok(EditOutcome {
+            revision: head,
+            created_tracks: Vec::new(),
+            created_suppressions: Vec::new(),
+        });
+    }
+    let rev = RevisionId(head.0 + 1);
+    let live_top_before = store::live_top(&tx)?;
+    let mut forwards = Vec::with_capacity(cmds.len());
+    let mut inverses = Vec::with_capacity(cmds.len());
+    let mut created_tracks = Vec::new();
+    let mut created_suppressions = Vec::new();
+    for cmd in cmds {
+        let materialized = materialize(&tx, cmd, rev)?;
+        inverses.push(compute_inverse(&tx, &materialized)?);
+        let effects = execute(&tx, &materialized, rev)?;
+        created_tracks.extend(effects.created_tracks);
+        created_suppressions.extend(effects.created_suppressions);
+        forwards.push(materialized);
+    }
+    inverses.reverse();
+    record_and_finish(
+        &tx,
+        &PendingEdit {
+            forward: &StoredCommand::Batch { parts: forwards },
+            inverse: &StoredCommand::Batch { parts: inverses },
+            base: head,
+            resulting: rev,
+            prev_live_top: live_top_before,
+            row_becomes_top: true,
+        },
+        true,
+    )?;
+    tx.commit()?;
+    Ok(EditOutcome {
+        revision: rev,
+        created_tracks,
+        created_suppressions,
+    })
+}
+
 pub(crate) fn undo(conn: &mut Connection, expected: RevisionId) -> ProjectResult<EditOutcome> {
     let tx = begin(conn)?;
     let head = store::head_revision(&tx)?;
@@ -430,8 +540,8 @@ pub(crate) fn undo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
     // counter of committed edits - undo/redo applications bump it too - so no
     // numeric relation to row.resulting_revision holds here.)
     let row = load_edit_row(&tx, top)?;
-    let forward = parse_stored(&row.inverse_json)?;
-    let inverse = parse_stored(&row.command_json)?;
+    let forward = parse_stored(&tx, &row.inverse_json)?;
+    let inverse = parse_stored(&tx, &row.command_json)?;
     let rev = RevisionId(head.0 + 1);
     let effects = execute(&tx, &forward, rev)?;
     record_and_finish(
@@ -481,8 +591,8 @@ pub(crate) fn redo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
         .optional()?
         .ok_or_else(|| invalid("nothing to redo"))?;
     let (entry_id, command_json, inverse_json, _original_base) = entry;
-    let forward = parse_stored(&command_json)?;
-    let inverse = parse_stored(&inverse_json)?;
+    let forward = parse_stored(&tx, &command_json)?;
+    let inverse = parse_stored(&tx, &inverse_json)?;
     let rev = RevisionId(head.0 + 1);
     let live_top_before = store::live_top(&tx)?;
     let effects = execute(&tx, &forward, rev)?;
@@ -914,5 +1024,70 @@ mod tests {
         let undone = state(doc);
         assert_eq!(undone.tracks.len(), 2);
         assert_eq!(undone.observations.len(), 5);
+    }
+
+    /// A grouped edit is ONE revision and ONE undo step, undo/redo are
+    /// exact, and the edit log names mask payloads by hash instead of
+    /// carrying them inline.
+    #[test]
+    fn grouped_masks_undo_in_one_step_and_log_masks_by_reference() {
+        let mut guard = make_doc("grouped");
+        let doc = &mut guard.doc;
+        let base = state(doc);
+        let cmds: Vec<EditCommand> = (0..5u32)
+            .map(|i| EditCommand::AcceptMask {
+                track: TrackId(1),
+                frame: key(i),
+                mask: test_mask(),
+            })
+            .collect();
+        let outcome = doc.apply_edits_grouped(cmds, base.head).unwrap();
+        assert_eq!(
+            outcome.revision,
+            RevisionId(base.head.0 + 1),
+            "one revision"
+        );
+        let after = state(doc);
+        assert_eq!(after.masks.len(), 5);
+
+        // The log row carries no inline mask bytes, only blob keys; the
+        // identical payload is stored once.
+        let (json, blobs): (String, i64) = doc
+            .with_connection(|c| {
+                let json: String = c.query_row(
+                    "SELECT command_json FROM edits ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let blobs: i64 =
+                    c.query_row("SELECT COUNT(*) FROM edit_mask_blobs", [], |r| r.get(0))?;
+                Ok((json, blobs))
+            })
+            .unwrap();
+        assert!(json.contains("\"blob\""), "{json}");
+        assert!(!json.contains("\"data\""), "inline mask data in {json}");
+        assert_eq!(blobs, 1, "identical payloads deduplicate");
+
+        doc.undo(doc.head_revision().unwrap()).unwrap();
+        assert_eq!(logical(&state(doc)), logical(&base), "one undo removes all");
+        doc.redo(doc.head_revision().unwrap()).unwrap();
+        assert_eq!(logical(&state(doc)), logical(&after), "redo restores all");
+    }
+
+    /// Edit-log rows written before schema v2 carry mask bytes inline and
+    /// must keep replaying.
+    #[test]
+    fn legacy_inline_mask_rows_still_parse() {
+        let guard = make_doc("legacy");
+        let row = MaskRow::from_roi(MaskId(7), 1, &test_mask(), RevisionId(1)).unwrap();
+        let mut legacy =
+            serde_json::to_value(StoredCommand::AcceptMask { mask: row.clone() }).unwrap();
+        // Old builds always wrote `data`, never `blob`.
+        legacy["mask"]["data"] = serde_json::to_value(&row.data).unwrap();
+        let parsed = guard
+            .doc
+            .with_connection(|c| Ok(parse_stored(c, &legacy.to_string()).unwrap()))
+            .unwrap();
+        assert_eq!(parsed, StoredCommand::AcceptMask { mask: row });
     }
 }

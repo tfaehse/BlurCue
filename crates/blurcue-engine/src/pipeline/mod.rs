@@ -268,7 +268,7 @@ pub trait FrameAnalyzer: Send {
 
 /// Render/encode side of the contract.
 pub trait FrameSink: Send {
-    fn write_frame(&mut self, frame: &AnalyzedFrame) -> Result<(), EngineError>;
+    fn write_frame(&mut self, frame: AnalyzedFrame) -> Result<(), EngineError>;
     fn write_audio(&mut self, packet: &AudioPacket) -> Result<(), EngineError>;
     /// Flush, close and validate (atomically publish for file sinks).
     fn finalize(self: Box<Self>) -> Result<SinkStats, EngineError>;
@@ -569,7 +569,7 @@ pub fn run_direct_pipeline(
                     }
                     {
                         let mut s = sink_render.lock().expect("sink lock");
-                        s.write_frame(&frame)?;
+                        s.write_frame(frame)?;
                     }
                     render_trace
                         .encoder_submissions

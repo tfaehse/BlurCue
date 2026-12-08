@@ -26,6 +26,7 @@
 //! positions. Encoders receive PTS in the configured `EncoderConfig`
 //! time base; the muxer rescales to the effective output stream time base.
 
+pub mod color;
 pub mod decode;
 pub mod encode;
 pub mod mux;
@@ -36,6 +37,7 @@ pub mod seek;
 pub(crate) mod demux;
 pub(crate) mod ffi;
 
+pub use color::{HdrTransfer, OutputColor, SourceColor};
 pub use decode::{
     DecodedVideoFrame, EncodedAudioPacket, SourceReader, VideoPacketScan, VideoScanEntry,
     scan_video_packets,

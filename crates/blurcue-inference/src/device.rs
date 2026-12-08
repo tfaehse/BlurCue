@@ -160,6 +160,56 @@ fn tensorrt_cache_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("blurcue-trt-cache")
 }
 
+/// CoreML model format: ML Program (the modern format: more operators, fp16
+/// on the GPU/Neural Engine) unless `BLURCUE_COREML_FORMAT=neuralnetwork`
+/// asks for the legacy one.
+#[cfg(feature = "coreml")]
+fn coreml_model_format() -> (ep::coreml::ModelFormat, &'static str) {
+    match std::env::var("BLURCUE_COREML_FORMAT") {
+        Ok(v) if v.eq_ignore_ascii_case("neuralnetwork") => (
+            ep::coreml::ModelFormat::NeuralNetwork,
+            "NeuralNetwork format",
+        ),
+        _ => (ep::coreml::ModelFormat::MLProgram, "MLProgram format"),
+    }
+}
+
+/// Per-model directory for CoreML's compiled-model cache. CoreML only
+/// invalidates its cache when the graph structure changes, not when weights
+/// change, so the directory is keyed by the model file's path, size and
+/// modification time: a re-installed or updated model never reuses a stale
+/// compilation.
+#[cfg(any(feature = "coreml", test))]
+fn coreml_cache_dir(model: &std::path::Path) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let meta = std::fs::metadata(model).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let canonical = model.canonicalize().unwrap_or_else(|_| model.to_path_buf());
+    let mut h = Sha256::new();
+    h.update(canonical.to_string_lossy().as_bytes());
+    h.update(meta.len().to_le_bytes());
+    h.update(mtime.to_le_bytes());
+    let key = hex::encode(&h.finalize()[..12]);
+    let root = match std::env::var_os("BLURCUE_COREML_CACHE_DIR") {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
+        _ => std::env::var_os("HOME")
+            .map(|h| {
+                std::path::PathBuf::from(h)
+                    .join("Library")
+                    .join("Caches")
+                    .join("BlurCue")
+                    .join("coreml")
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("blurcue-coreml-cache")),
+    };
+    Some(root.join(key))
+}
+
 /// Map a CoreML compute-unit cap to the provider's preset profiles.
 #[cfg(feature = "coreml")]
 fn coreml_compute_units(max: Option<u32>) -> (ep::coreml::ComputeUnits, String) {
@@ -190,6 +240,16 @@ pub(crate) fn apply_device(
     builder: SessionBuilder,
     choice: DeviceChoice,
 ) -> InferenceResult<(SessionBuilder, DeviceReport)> {
+    apply_device_for_model(builder, choice, None)
+}
+
+/// [`apply_device`] for a session about to load `model`: accelerators that
+/// compile the graph (CoreML) cache the compiled model per model file.
+pub(crate) fn apply_device_for_model(
+    builder: SessionBuilder,
+    choice: DeviceChoice,
+    model: Option<&std::path::Path>,
+) -> InferenceResult<(SessionBuilder, DeviceReport)> {
     // Profiling hook FIRST so every provider path below inherits it.
     let builder = match std::env::var_os("BLURCUE_ORT_PROFILE_DIR") {
         Some(dir) => {
@@ -209,13 +269,16 @@ pub(crate) fn apply_device(
         }
         None => builder,
     };
-    apply_device_provider(builder, choice)
+    apply_device_provider(builder, choice, model)
 }
 
 fn apply_device_provider(
     builder: SessionBuilder,
     choice: DeviceChoice,
+    model: Option<&std::path::Path>,
 ) -> InferenceResult<(SessionBuilder, DeviceReport)> {
+    #[cfg(not(feature = "coreml"))]
+    let _ = model;
     match choice {
         DeviceChoice::Cpu => Ok((
             builder,
@@ -354,10 +417,23 @@ fn apply_device_provider(
                     ));
                 }
                 let (units, units_detail) = coreml_compute_units(max_compute_units);
-                let coreml = ep::CoreML::default()
+                let (format, format_detail) = coreml_model_format();
+                let mut coreml = ep::CoreML::default()
                     .with_compute_units(units)
                     .with_static_input_shapes(true)
-                    .build();
+                    .with_model_format(format)
+                    .with_specialization_strategy(
+                        ep::coreml::SpecializationStrategy::FastPrediction,
+                    );
+                let mut cache_detail = String::from("no compiled-model cache");
+                if let Some(dir) = model.and_then(coreml_cache_dir) {
+                    let _ = std::fs::create_dir_all(&dir);
+                    cache_detail = format!("compiled-model cache {}", dir.display());
+                    coreml = coreml.with_model_cache_dir(dir.to_string_lossy());
+                }
+                let coreml = coreml.build();
+                let units_detail =
+                    format!("{units_detail}, {format_detail}, fast prediction, {cache_detail}");
                 let builder = builder
                     .with_execution_providers([coreml])
                     .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?;
@@ -469,7 +545,14 @@ fn apply_device_provider(
                 }
                 #[cfg(all(feature = "coreml", not(target_os = "macos")))]
                 if !accelerated && ep::CoreML::is_available().unwrap_or(false) {
-                    registered.push(ep::CoreML::default().build());
+                    registered.push(
+                        ep::CoreML::default()
+                            .with_model_format(coreml_model_format().0)
+                            .with_specialization_strategy(
+                                ep::coreml::SpecializationStrategy::FastPrediction,
+                            )
+                            .build(),
+                    );
                     actual_provider = "CoreMLExecutionProvider".to_string();
                     detail.push_str("CoreML preferred; ");
                     accelerated = true;
@@ -823,5 +906,20 @@ mod tests {
             Err(InferenceError::DeviceUnavailable(_)) => {}
             Err(other) => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn coreml_cache_dir_changes_when_the_model_changes() {
+        let dir = std::env::temp_dir().join(format!("blurcue-cmlc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("m.onnx");
+        std::fs::write(&model, b"one").unwrap();
+        let a = coreml_cache_dir(&model).unwrap();
+        assert_eq!(a, coreml_cache_dir(&model).unwrap(), "stable for one file");
+        std::fs::write(&model, b"two!").unwrap();
+        let b = coreml_cache_dir(&model).unwrap();
+        assert_ne!(a, b, "new weights, new cache");
+        assert!(coreml_cache_dir(&dir.join("missing.onnx")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

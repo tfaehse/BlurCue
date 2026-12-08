@@ -25,7 +25,12 @@ fn fixture_hlg(env: &TestEnv, dir: &Path) -> Option<PathBuf> {
             "lavfi",
             "-i",
             // 75% HLG signal (reference white), neutral chroma.
-            "color=c=0xBFBFBF:s=320x240:r=30:d=0.2,format=yuv420p10le",
+            // setparams tags the frames themselves: ffmpeg 8 takes colour
+            // metadata from the frames and ignores the -color_* flags below
+            // when the frames say "unspecified".
+            "color=c=0xBFBFBF:s=320x240:r=30:d=0.2,format=yuv420p10le,\
+             setparams=color_primaries=bt2020:color_trc=arib-std-b67:\
+             colorspace=bt2020nc:range=tv",
             "-c:v",
             "libx265",
             // Signal the colour in the HEVC VUI as well as the container:
@@ -97,7 +102,7 @@ fn first_frame_mean(path: &Path) -> f64 {
 }
 
 #[test]
-fn hlg_source_is_tone_mapped_not_washed_out() {
+fn hlg_source_is_tone_mapped() {
     let Some(env) = test_env() else { return };
     let dir = tempfile::tempdir().unwrap();
     let Some(path) = fixture_hlg(&env, dir.path()) else {
@@ -108,11 +113,12 @@ fn hlg_source_is_tone_mapped_not_washed_out() {
     let video = reader.probe().video.clone().unwrap();
     assert!(video.is_hdr(), "HLG transfer detected: {:?}", video.color);
     drop(reader);
-    // HLG 75% is reference white and must land near SDR white. Showing
-    // the raw signal as SDR (the old behaviour) gives a dull grey of ~191.
+    // HLG 75% is reference white. Tone mapped like Apple's SDR rendering it
+    // lands on a bright grey (~160) with headroom left for highlights;
+    // showing the raw signal as SDR instead (no tone mapping) gives ~191.
     let mean = first_frame_mean(&path);
     assert!(
-        (220.0..=252.0).contains(&mean),
+        (148.0..=175.0).contains(&mean),
         "tone-mapped HLG reference white mean {mean}"
     );
 }

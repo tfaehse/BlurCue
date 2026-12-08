@@ -130,6 +130,30 @@ pub(crate) fn delete_mask(conn: &Connection, mask: MaskId) -> ProjectResult<()> 
     Ok(())
 }
 
+// ---- edit-log mask payloads -------------------------------------------------
+
+/// Store `data` once in `edit_mask_blobs`; returns its SHA-256 key.
+pub(crate) fn put_edit_blob(conn: &Connection, data: &[u8]) -> ProjectResult<String> {
+    use sha2::{Digest, Sha256};
+    let key = hex::encode(Sha256::digest(data));
+    conn.execute(
+        "INSERT OR IGNORE INTO edit_mask_blobs (sha256, data) VALUES (?1, ?2)",
+        params![key, data],
+    )?;
+    Ok(key)
+}
+
+/// Fetch an edit-log mask payload by key.
+pub(crate) fn get_edit_blob(conn: &Connection, key: &str) -> ProjectResult<Vec<u8>> {
+    conn.query_row(
+        "SELECT data FROM edit_mask_blobs WHERE sha256 = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| crate::ProjectError::Corrupt(format!("edit-log mask blob {key} missing")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,28 +194,4 @@ mod tests {
         };
         assert!(MaskRow::from_roi(MaskId(1), 1, &empty, RevisionId(1)).is_err());
     }
-}
-
-// ---- edit-log mask payloads -------------------------------------------------
-
-/// Store `data` once in `edit_mask_blobs`; returns its SHA-256 key.
-pub(crate) fn put_edit_blob(conn: &Connection, data: &[u8]) -> ProjectResult<String> {
-    use sha2::{Digest, Sha256};
-    let key = hex::encode(Sha256::digest(data));
-    conn.execute(
-        "INSERT OR IGNORE INTO edit_mask_blobs (sha256, data) VALUES (?1, ?2)",
-        params![key, data],
-    )?;
-    Ok(key)
-}
-
-/// Fetch an edit-log mask payload by key.
-pub(crate) fn get_edit_blob(conn: &Connection, key: &str) -> ProjectResult<Vec<u8>> {
-    conn.query_row(
-        "SELECT data FROM edit_mask_blobs WHERE sha256 = ?1",
-        params![key],
-        |r| r.get(0),
-    )
-    .optional()?
-    .ok_or_else(|| crate::ProjectError::Corrupt(format!("edit-log mask blob {key} missing")))
 }

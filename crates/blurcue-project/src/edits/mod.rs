@@ -325,7 +325,7 @@ fn for_each_mask_row(cmd: &mut StoredCommand, f: &mut dyn FnMut(&mut MaskRow)) {
         StoredCommand::AcceptMask { mask } => f(mask),
         StoredCommand::RestoreMaskRow { row } => f(row),
         StoredCommand::RestoreObservations { masks, .. }
-        | StoredCommand::RestoreTrack { masks, .. } => masks.iter_mut().for_each(|m| f(m)),
+        | StoredCommand::RestoreTrack { masks, .. } => masks.iter_mut().for_each(&mut *f),
         StoredCommand::Batch { parts } => {
             for part in parts {
                 for_each_mask_row(part, f);

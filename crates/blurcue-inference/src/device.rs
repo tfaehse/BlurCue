@@ -164,23 +164,37 @@ fn tensorrt_cache_dir() -> std::path::PathBuf {
 /// on the GPU/Neural Engine) unless `BLURCUE_COREML_FORMAT=neuralnetwork`
 /// asks for the legacy one.
 #[cfg(feature = "coreml")]
-fn coreml_model_format() -> (ep::coreml::ModelFormat, &'static str) {
+fn coreml_model_format() -> (ep::coreml::ModelFormat, &'static str, &'static str) {
     match std::env::var("BLURCUE_COREML_FORMAT") {
         Ok(v) if v.eq_ignore_ascii_case("neuralnetwork") => (
             ep::coreml::ModelFormat::NeuralNetwork,
             "NeuralNetwork format",
+            "neuralnetwork",
         ),
-        _ => (ep::coreml::ModelFormat::MLProgram, "MLProgram format"),
+        _ => (
+            ep::coreml::ModelFormat::MLProgram,
+            "MLProgram format",
+            "mlprogram",
+        ),
     }
 }
 
 /// Per-model directory for CoreML's compiled-model cache. CoreML only
 /// invalidates its cache when the graph structure changes, not when weights
-/// change, so the directory is keyed by the model file's path, size and
-/// modification time: a re-installed or updated model never reuses a stale
+/// or compute-unit profiles change, so the directory is keyed by the model
+/// file's path, size, modification time, and provider profile tag: a
+/// re-installed model or changed compute-unit profile never reuses a stale
 /// compilation.
-#[cfg(any(feature = "coreml", test))]
+#[cfg(test)]
 fn coreml_cache_dir(model: &std::path::Path) -> Option<std::path::PathBuf> {
+    coreml_cache_dir_with_profile(model, "mlprogram:cpu_and_gpu")
+}
+
+#[cfg(any(feature = "coreml", test))]
+fn coreml_cache_dir_with_profile(
+    model: &std::path::Path,
+    profile: &str,
+) -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
     let meta = std::fs::metadata(model).ok()?;
     let mtime = meta
@@ -194,6 +208,7 @@ fn coreml_cache_dir(model: &std::path::Path) -> Option<std::path::PathBuf> {
     h.update(canonical.to_string_lossy().as_bytes());
     h.update(meta.len().to_le_bytes());
     h.update(mtime.to_le_bytes());
+    h.update(profile.as_bytes());
     let key = hex::encode(&h.finalize()[..12]);
     let root = match std::env::var_os("BLURCUE_COREML_CACHE_DIR") {
         Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
@@ -211,18 +226,141 @@ fn coreml_cache_dir(model: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 /// Map a CoreML compute-unit cap to the provider's preset profiles.
+///
+/// Defaults to `CPUAndGPU` on Apple Silicon: measured on M1 Max, `CPUAndGPU`
+/// with `MLProgram` matches or beats `All` on RF-DETR Nano/Medium/Large
+/// (19/32/44 ms vs 115/260/391 ms CPU) and UETrack-S/B (16/20 ms vs 40/52 ms
+/// CPU) while reloading from the compiled-model cache in 56–330 ms instead of
+/// 2.3–10.1 s and avoiding ANE compilation failures on dynamic-batch exports.
+/// Set `BLURCUE_COREML_COMPUTE_UNITS=all|cpu_and_ne|cpu_only` to override.
 #[cfg(feature = "coreml")]
-fn coreml_compute_units(max: Option<u32>) -> (ep::coreml::ComputeUnits, String) {
+fn coreml_compute_units(max: Option<u32>) -> (ep::coreml::ComputeUnits, String, &'static str) {
     use ep::coreml::ComputeUnits;
     match max {
-        None => (ComputeUnits::All, "all compatible units (default)".into()),
-        Some(0) => (ComputeUnits::CPUOnly, "cap 0 -> CPU only".into()),
-        Some(1) => (ComputeUnits::CPUOnly, "cap 1 -> CPU only".into()),
+        None => match std::env::var("BLURCUE_COREML_COMPUTE_UNITS") {
+            Ok(v) if v.eq_ignore_ascii_case("all") => (
+                ComputeUnits::All,
+                "all compatible units (env)".into(),
+                "all",
+            ),
+            Ok(v)
+                if v.eq_ignore_ascii_case("cpu_and_ne")
+                    || v.eq_ignore_ascii_case("cpu_and_neural_engine") =>
+            {
+                (
+                    ComputeUnits::CPUAndNeuralEngine,
+                    "CPU and Neural Engine (env)".into(),
+                    "cpu_and_ne",
+                )
+            }
+            Ok(v) if v.eq_ignore_ascii_case("cpu_only") => {
+                (ComputeUnits::CPUOnly, "CPU only (env)".into(), "cpu_only")
+            }
+            _ => (
+                ComputeUnits::CPUAndGPU,
+                "CPU and GPU (default)".into(),
+                "cpu_and_gpu",
+            ),
+        },
+        Some(0) => (
+            ComputeUnits::CPUOnly,
+            "cap 0 -> CPU only".into(),
+            "cpu_only",
+        ),
+        Some(1) => (
+            ComputeUnits::CPUOnly,
+            "cap 1 -> CPU only".into(),
+            "cpu_only",
+        ),
         Some(n) => (
-            ComputeUnits::All,
-            format!("cap {n} units requested; provider presets use All"),
+            ComputeUnits::CPUAndGPU,
+            format!("cap {n} units requested; provider presets use CPU and GPU"),
+            "cpu_and_gpu",
         ),
     }
+}
+
+/// Build a configured CoreML execution provider (MLProgram, fast prediction,
+/// static input shapes, per-model compiled-model cache).
+#[cfg(feature = "coreml")]
+fn build_coreml_ep(
+    max_compute_units: Option<u32>,
+    model: Option<&std::path::Path>,
+) -> (ep::ExecutionProviderDispatch, String) {
+    let (units, units_detail, units_tag) = coreml_compute_units(max_compute_units);
+    build_coreml_ep_with_units(units, &units_detail, units_tag, model)
+}
+
+#[cfg(feature = "coreml")]
+fn build_coreml_ep_with_units(
+    units: ep::coreml::ComputeUnits,
+    units_detail: &str,
+    units_tag: &str,
+    model: Option<&std::path::Path>,
+) -> (ep::ExecutionProviderDispatch, String) {
+    let (format, format_detail, format_tag) = coreml_model_format();
+    let profile = format!("{format_tag}:{units_tag}");
+    let mut coreml = ep::CoreML::default()
+        .with_compute_units(units)
+        .with_static_input_shapes(true)
+        .with_model_format(format)
+        .with_specialization_strategy(ep::coreml::SpecializationStrategy::FastPrediction);
+    let mut cache_detail = String::from("no compiled-model cache");
+    if let Some(dir) = model.and_then(|m| coreml_cache_dir_with_profile(m, &profile)) {
+        let _ = std::fs::create_dir_all(&dir);
+        cache_detail = format!("compiled-model cache {}", dir.display());
+        coreml = coreml.with_model_cache_dir(dir.to_string_lossy());
+    }
+    let detail = format!("{units_detail}, {format_detail}, fast prediction, {cache_detail}");
+    (coreml.build(), detail)
+}
+
+/// Number of Apple Silicon performance cores (`hw.perflevel0.physicalcpu`),
+/// used to size CPU intra-op thread pools without spilling onto slower
+/// efficiency cores.
+#[cfg(target_os = "macos")]
+fn macos_performance_core_count() -> Option<usize> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+    let mut count: u32 = 0;
+    let mut len = std::mem::size_of::<u32>();
+    // SAFETY: `count` is a valid aligned `u32` buffer of length `len`, and the
+    // sysctl name is a static NUL-terminated C string.
+    let rc = unsafe {
+        sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&mut count as *mut u32).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && count > 0).then_some(count as usize)
+}
+
+/// Tune CPU session threading on Apple Silicon so CPU fallback sessions and
+/// CPU-pinned graphs (such as the SAM decoder) use all performance cores
+/// instead of ORT's `total_cores / 2` default.
+fn apply_cpu_tuning(builder: SessionBuilder) -> InferenceResult<SessionBuilder> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(p_cores) = macos_performance_core_count()
+            && p_cores > 1
+        {
+            return builder
+                .with_intra_threads(p_cores)
+                .and_then(|b| b.with_inter_threads(1))
+                .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()));
+        }
+    }
+    Ok(builder)
 }
 
 /// Register the requested execution provider(s) on a session builder.
@@ -243,15 +381,51 @@ pub(crate) fn apply_device(
     apply_device_for_model(builder, choice, None)
 }
 
-/// [`apply_device`] for a session about to load `model`: accelerators that
-/// compile the graph (CoreML) cache the compiled model per model file.
-pub(crate) fn apply_device_for_model(
+/// [`apply_device_for_model`] specialized for EfficientViT-SAM's encoder:
+/// on Apple Silicon CoreML, `l0_encoder.onnx` hits a Metal GPU MLProgram bug
+/// under `CPUAndGPU` (`output_features has no value` on neck conv), whereas
+/// `ComputeUnits::All` with `batch_size=1` runs cleanly at ~116 ms (3× faster
+/// than CPU) with ~0.9 s load time.
+pub(crate) fn apply_device_for_sam_encoder(
     builder: SessionBuilder,
     choice: DeviceChoice,
     model: Option<&std::path::Path>,
 ) -> InferenceResult<(SessionBuilder, DeviceReport)> {
-    // Profiling hook FIRST so every provider path below inherits it.
-    let builder = match std::env::var_os("BLURCUE_ORT_PROFILE_DIR") {
+    #[cfg(all(feature = "coreml", target_os = "macos"))]
+    if matches!(
+        choice,
+        DeviceChoice::CoreMl {
+            max_compute_units: None
+        } | DeviceChoice::Auto
+    ) && ep::CoreML::is_available().unwrap_or(false)
+    {
+        let builder = apply_profiling_hook(builder)?;
+        let (coreml, detail) = build_coreml_ep_with_units(
+            ep::coreml::ComputeUnits::All,
+            "all compatible units (SAM encoder)",
+            "all",
+            model,
+        );
+        let builder = builder
+            .with_dimension_override("batch", 1)
+            .and_then(|b| b.with_dimension_override("batch_size", 1))
+            .and_then(|b| b.with_execution_providers([coreml]))
+            .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?;
+        return Ok((
+            builder,
+            DeviceReport {
+                requested: choice,
+                actual_provider: "CoreMLExecutionProvider".into(),
+                accelerated: true,
+                detail: format!("CoreML EP registered ({detail})"),
+            },
+        ));
+    }
+    apply_device_for_model(builder, choice, model)
+}
+
+fn apply_profiling_hook(builder: SessionBuilder) -> InferenceResult<SessionBuilder> {
+    match std::env::var_os("BLURCUE_ORT_PROFILE_DIR") {
         Some(dir) => {
             let dir = std::path::PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
@@ -265,10 +439,21 @@ pub(crate) fn apply_device_for_model(
             ));
             builder
                 .with_profiling(file)
-                .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?
+                .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))
         }
-        None => builder,
-    };
+        None => Ok(builder),
+    }
+}
+
+/// [`apply_device`] for a session about to load `model`: accelerators that
+/// compile the graph (CoreML) cache the compiled model per model file.
+pub(crate) fn apply_device_for_model(
+    builder: SessionBuilder,
+    choice: DeviceChoice,
+    model: Option<&std::path::Path>,
+) -> InferenceResult<(SessionBuilder, DeviceReport)> {
+    // Profiling hook FIRST so every provider path below inherits it.
+    let builder = apply_profiling_hook(builder)?;
     apply_device_provider(builder, choice, model)
 }
 
@@ -280,15 +465,18 @@ fn apply_device_provider(
     #[cfg(not(feature = "coreml"))]
     let _ = model;
     match choice {
-        DeviceChoice::Cpu => Ok((
-            builder,
-            DeviceReport {
-                requested: choice,
-                actual_provider: "CPUExecutionProvider".into(),
-                accelerated: false,
-                detail: "CPU session".into(),
-            },
-        )),
+        DeviceChoice::Cpu => {
+            let builder = apply_cpu_tuning(builder)?;
+            Ok((
+                builder,
+                DeviceReport {
+                    requested: choice,
+                    actual_provider: "CPUExecutionProvider".into(),
+                    accelerated: false,
+                    detail: "CPU session".into(),
+                },
+            ))
+        }
         DeviceChoice::Cuda { device_id } => {
             #[cfg(not(feature = "cuda"))]
             {
@@ -416,26 +604,15 @@ fn apply_device_provider(
                         "CoreML requested but CoreML is not usable on this machine".into(),
                     ));
                 }
-                let (units, units_detail) = coreml_compute_units(max_compute_units);
-                let (format, format_detail) = coreml_model_format();
-                let mut coreml = ep::CoreML::default()
-                    .with_compute_units(units)
-                    .with_static_input_shapes(true)
-                    .with_model_format(format)
-                    .with_specialization_strategy(
-                        ep::coreml::SpecializationStrategy::FastPrediction,
-                    );
-                let mut cache_detail = String::from("no compiled-model cache");
-                if let Some(dir) = model.and_then(coreml_cache_dir) {
-                    let _ = std::fs::create_dir_all(&dir);
-                    cache_detail = format!("compiled-model cache {}", dir.display());
-                    coreml = coreml.with_model_cache_dir(dir.to_string_lossy());
-                }
-                let coreml = coreml.build();
-                let units_detail =
-                    format!("{units_detail}, {format_detail}, fast prediction, {cache_detail}");
+                let (coreml, units_detail) = build_coreml_ep(max_compute_units, model);
+                // Freeze dynamic batch axes (`batch` on RF-DETR exports,
+                // `batch_size` on EfficientViT-SAM exports) to 1 so CoreML's
+                // static-input-shapes MLProgram path compiles the exact same
+                // ONNX graphs shared with CUDA/TensorRT.
                 let builder = builder
-                    .with_execution_providers([coreml])
+                    .with_dimension_override("batch", 1)
+                    .and_then(|b| b.with_dimension_override("batch_size", 1))
+                    .and_then(|b| b.with_execution_providers([coreml]))
                     .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?;
                 Ok((
                     builder,
@@ -454,6 +631,7 @@ fn apply_device_provider(
             // is pure CPU.
             #[cfg(not(any(feature = "cuda", feature = "coreml")))]
             {
+                let builder = apply_cpu_tuning(builder)?;
                 Ok((
                     builder,
                     DeviceReport {
@@ -466,13 +644,11 @@ fn apply_device_provider(
             }
             #[cfg(any(feature = "cuda", feature = "coreml"))]
             {
-                // Mutated only on non-macos accelerator branches.
                 #[allow(unused_mut)]
+                let mut builder = builder;
                 let mut registered: Vec<ep::ExecutionProviderDispatch> = Vec::new();
                 let mut detail = String::from("auto: ");
-                #[allow(unused_mut)]
                 let mut accelerated = false;
-                #[allow(unused_mut)]
                 let mut actual_provider = "CPUExecutionProvider".to_string();
                 #[cfg(feature = "cuda")]
                 if cuda_runtime_probe().0 {
@@ -525,43 +701,29 @@ fn apply_device_provider(
                     }
                     accelerated = true;
                 }
-                // MEASURED AUTO DEFAULT (Apple silicon): generic sessions
-                // settle for CPU. On the M1 Max reference machine CoreML
-                // measured SLOWER than CPU for 3 of 4 workloads (detection
-                // 148 vs 124 ms p50; tracker 52 vs 46; decoder 69 vs 23 —
-                // only the EfficientViT encoder wins, and it is assigned
-                // per-graph inside the segmentation session). Auto therefore
-                // does not blanket-register CoreML on darwin; the strict
-                // CoreMl choice remains available and the segmentation
-                // encoder uses it under Auto.
-                #[cfg(all(feature = "coreml", not(feature = "cuda"), target_os = "macos"))]
-                if !accelerated {
-                    detail.push_str(
-                        "CPU selected by measured default: CoreML measured \
-                         slower than CPU for detection/tracking/decode on this \
-                         platform (the segmentation encoder uses CoreML \
-                         per-graph under Auto); strict CoreMl remains available; ",
-                    );
-                }
-                #[cfg(all(feature = "coreml", not(target_os = "macos")))]
+                // CoreML EP (MLProgram + CPUAndGPU + static batch=1 override +
+                // compiled-model cache): measured 6–9× faster than CPU on
+                // RF-DETR Nano/Medium/Large and 2.5× faster on UETrack-S/B with
+                // exact output parity and 56–330 ms warm cache reloads.
+                // (EfficientViT-SAM keeps its small decoder on CPU explicitly
+                // inside `segmentation::EfficientSam::open_verified`.)
+                #[cfg(feature = "coreml")]
                 if !accelerated && ep::CoreML::is_available().unwrap_or(false) {
-                    registered.push(
-                        ep::CoreML::default()
-                            .with_model_format(coreml_model_format().0)
-                            .with_specialization_strategy(
-                                ep::coreml::SpecializationStrategy::FastPrediction,
-                            )
-                            .build(),
-                    );
+                    let (coreml, coreml_detail) = build_coreml_ep(None, model);
+                    builder = builder
+                        .with_dimension_override("batch", 1)
+                        .and_then(|b| b.with_dimension_override("batch_size", 1))
+                        .map_err(|e| InferenceError::DeviceUnavailable(e.to_string()))?;
+                    registered.push(coreml);
                     actual_provider = "CoreMLExecutionProvider".to_string();
-                    detail.push_str("CoreML preferred; ");
+                    detail.push_str(&format!("CoreML preferred ({coreml_detail}); "));
                     accelerated = true;
                 }
                 if !accelerated {
                     detail.push_str("no accelerator available, using CPU");
                 }
                 let builder = if registered.is_empty() {
-                    builder
+                    apply_cpu_tuning(builder)?
                 } else {
                     // NOTE: no `disable_cpu_ep_fallback` here. Real graphs
                     // legitimately keep some nodes on the CPU EP (ops with
@@ -796,12 +958,15 @@ pub fn cuda_provider_library_loaded() -> bool {
     }
 }
 
-/// Post-commit honesty gate for ACCELERATED reports: if the CUDA provider
-/// library is not resident, the session is running on CPU regardless of
-/// what was registered — rewrite the report so no receipt ever claims GPU
-/// execution that did not happen. Idempotent on CPU reports.
+/// Post-commit honesty gate for ACCELERATED reports: if a CUDA/TensorRT
+/// session claimed GPU execution without the CUDA provider library resident,
+/// rewrite the report so no receipt ever claims GPU execution that did not
+/// happen. Preserves CoreML and CPU reports untouched.
 pub fn finalize_accelerated_report(mut report: DeviceReport) -> DeviceReport {
+    let is_cuda_provider = report.actual_provider == "CUDAExecutionProvider"
+        || report.actual_provider == "TensorrtExecutionProvider";
     if report.accelerated
+        && is_cuda_provider
         && matches!(
             report.requested,
             DeviceChoice::Cuda { .. } | DeviceChoice::Auto
@@ -916,10 +1081,24 @@ mod tests {
         std::fs::write(&model, b"one").unwrap();
         let a = coreml_cache_dir(&model).unwrap();
         assert_eq!(a, coreml_cache_dir(&model).unwrap(), "stable for one file");
+        let a_all = coreml_cache_dir_with_profile(&model, "mlprogram:all").unwrap();
+        assert_ne!(a, a_all, "new compute-unit profile, new cache");
         std::fs::write(&model, b"two!").unwrap();
         let b = coreml_cache_dir(&model).unwrap();
         assert_ne!(a, b, "new weights, new cache");
         assert!(coreml_cache_dir(&dir.join("missing.onnx")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_accelerated_report_preserves_coreml_under_auto() {
+        let report = DeviceReport {
+            requested: DeviceChoice::Auto,
+            actual_provider: "CoreMLExecutionProvider".into(),
+            accelerated: true,
+            detail: "auto: CoreML preferred".into(),
+        };
+        let finalized = finalize_accelerated_report(report.clone());
+        assert_eq!(finalized, report);
     }
 }

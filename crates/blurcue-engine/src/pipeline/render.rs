@@ -363,3 +363,93 @@ pub fn preview_frame(
     composite_frame_in_place(&compositor, &mut frame.pixels, &resolved.shapes);
     Ok(frame.pixels)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn reviewed_export_respects_strip_audio() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/clips/cfr59_94_one_audio.mp4");
+        assert!(fixture.is_file(), "fixture missing: {}", fixture.display());
+
+        let dir = std::env::temp_dir().join(format!("blurcue-strip-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tempdir");
+        let project_path = dir.join("audio.blurcue");
+        let probe = blurcue_media::SourceReader::open(&fixture)
+            .expect("open fixture")
+            .probe()
+            .clone();
+        assert!(
+            !probe.audio_streams.is_empty(),
+            "fixture must contain an audio stream"
+        );
+        let video = probe.video.expect("video stream");
+        let source = blurcue_project::SourceBinding {
+            path: fixture.clone(),
+            stream_index: video.stream_index,
+            fingerprint: probe.fingerprint.content,
+            bytes: probe.fingerprint.bytes,
+            duration_seconds: probe.duration_seconds,
+            coded_width: video.coded_width,
+            coded_height: video.coded_height,
+            orientation: video.orientation,
+            time_base: video.time_base,
+            start_pts: video.start_pts,
+        };
+        blurcue_project::ProjectDocument::create(
+            &project_path,
+            source,
+            &blurcue_domain::ClassMap::application(),
+        )
+        .expect("create project");
+
+        // 1. Default (strip_audio = false) copies the source audio stream.
+        let with_audio = dir.join("with_audio.mp4");
+        let mut settings = Settings::default();
+        settings.export.strip_audio = false;
+        let receipt_keep = run_reviewed_export(
+            RenderOptions {
+                project_path: project_path.clone(),
+                output_video: with_audio.clone(),
+                settings: settings.clone(),
+                caps: QueueCaps::default(),
+            },
+            CancelFlag::new(),
+            Arc::new(PipelineTrace::default()),
+        )
+        .expect("export with audio");
+        assert!(receipt_keep.audio_packets_written > 0);
+        let kept_probe = blurcue_media::SourceReader::open(&with_audio)
+            .expect("open kept")
+            .probe()
+            .clone();
+        assert_eq!(kept_probe.audio_streams.len(), 1);
+
+        // 2. strip_audio = true drops all audio streams and packets.
+        let muted = dir.join("muted.mp4");
+        settings.export.strip_audio = true;
+        let receipt_muted = run_reviewed_export(
+            RenderOptions {
+                project_path,
+                output_video: muted.clone(),
+                settings,
+                caps: QueueCaps::default(),
+            },
+            CancelFlag::new(),
+            Arc::new(PipelineTrace::default()),
+        )
+        .expect("export stripped audio");
+        assert_eq!(receipt_muted.audio_packets_written, 0);
+        assert_eq!(receipt_muted.frames_written, receipt_keep.frames_written);
+        let muted_probe = blurcue_media::SourceReader::open(&muted)
+            .expect("open muted")
+            .probe()
+            .clone();
+        assert!(muted_probe.audio_streams.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

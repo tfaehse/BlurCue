@@ -332,3 +332,26 @@ fn create_rejects_bad_configs() {
     let missing = dir.path().join("missing.mp4");
     assert!(blurcue_media::validate_output(&missing).is_err());
 }
+
+#[test]
+fn mp4_export_places_moov_before_mdat_faststart() {
+    let Some(env) = test_env() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let src = fixture_cfr30(&env, dir.path());
+    let dest = dir.path().join("faststart.mp4");
+    encode_frames(&src, &dest, AudioMuxPlan::None).expect("encode");
+
+    let bytes = std::fs::read(&dest).expect("read mp4");
+    let moov = bytes
+        .windows(4)
+        .position(|w| w == b"moov")
+        .expect("moov atom present");
+    let mdat = bytes
+        .windows(4)
+        .position(|w| w == b"mdat")
+        .expect("mdat atom present");
+    assert!(
+        moov < mdat,
+        "expected +faststart (moov at {moov} before mdat at {mdat})"
+    );
+}

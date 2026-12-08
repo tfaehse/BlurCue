@@ -219,6 +219,7 @@ fn revision_pin_isolated_from_later_edits() {
                     FrameKey::new(SourceId(1), FrameIndex(i)),
                     effect,
                     0.0,
+                    blurcue_engine::settings::ShapeChoice::Auto,
                 )
                 .unwrap()
                 .shapes
@@ -379,4 +380,73 @@ fn region_mean_abs_diff(
             .sum::<u64>();
     }
     sum as f64 / ((x1 - x0) * (y1 - y0) * 3) as f64
+}
+
+#[test]
+fn box_shape_setting_picks_ellipses_for_faces() {
+    use blurcue_engine::compositor::Outline;
+    use blurcue_engine::settings::ShapeChoice;
+
+    let video = fixture();
+    let work = std::env::temp_dir().join(format!("blurcue-box-shape-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let project_path = work.join("shapes.blurcue");
+    let _ = std::fs::remove_file(&project_path);
+    let mut session = EditorSession::create(&project_path, source_binding(&video)).unwrap();
+    let key = FrameKey::new(SourceId(1), FrameIndex(10));
+    // ClassId(1) = face, ClassId(3) = plate (application class order).
+    let base = session.head_revision().unwrap();
+    session
+        .draw_manual_box(
+            key,
+            ClassId(1),
+            NormalizedRect::new(0.1, 0.1, 0.2, 0.3).unwrap(),
+            base,
+        )
+        .unwrap();
+    let base = session.head_revision().unwrap();
+    session
+        .draw_manual_box(
+            key,
+            ClassId(3),
+            NormalizedRect::new(0.6, 0.6, 0.2, 0.1).unwrap(),
+            base,
+        )
+        .unwrap();
+    drop(session);
+
+    let doc = blurcue_project::ProjectDocument::open(&project_path).unwrap();
+    let snap = doc.snapshot().unwrap();
+    let outlines = |choice| {
+        let mut v: Vec<_> = blurcue_engine::pipeline::render::shapes_for_frame(
+            &snap,
+            key,
+            blurcue_engine::pipeline::EffectForRender::Blur { radius_px: 8 },
+            0.0,
+            choice,
+        )
+        .unwrap()
+        .shapes
+        .into_iter()
+        // Sort by x so the face (left) comes first.
+        .map(|s| (s.rect_px.0, s.outline))
+        .collect();
+        v.sort_by_key(|(x, _)| *x);
+        v.into_iter().map(|(_, o)| o).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        outlines(ShapeChoice::Auto),
+        [Outline::Ellipse, Outline::Rect]
+    );
+    assert_eq!(
+        outlines(ShapeChoice::Rectangle),
+        [Outline::Rect, Outline::Rect]
+    );
+    assert_eq!(
+        outlines(ShapeChoice::Ellipse),
+        [Outline::Ellipse, Outline::Ellipse]
+    );
+    drop(snap);
+    drop(doc);
+    let _ = std::fs::remove_dir_all(&work);
 }

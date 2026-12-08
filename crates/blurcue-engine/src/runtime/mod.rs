@@ -842,6 +842,7 @@ fn settings_to_engine(s: &SettingsUi) -> Settings {
         },
         render: RenderSettings {
             effect: s.render.effect,
+            shape: s.render.shape,
             blur_radius_px: s.render.blur_radius_px,
             pixelate_block_px: s.render.pixelate_block_px,
             review_overlays_default: s.editor.show_review_overlays,
@@ -2755,5 +2756,16 @@ mod in_app_flow {
         }
         assert!(saw_latest, "latest request was never serviced");
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn settings_saved_before_box_shapes_still_load() {
+        // settings.json written by older versions has no render.shape.
+        let mut json = serde_json::to_value(SettingsUi::default()).unwrap();
+        json["render"].as_object_mut().unwrap().remove("shape");
+        json["render"]["blur_radius_px"] = serde_json::json!(31);
+        let loaded: SettingsUi = serde_json::from_value(json).expect("old settings parse");
+        assert_eq!(loaded.render.shape, self::types::ShapeUi::Auto);
+        assert_eq!(loaded.render.blur_radius_px, 31, "other values survive");
     }
 }

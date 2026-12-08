@@ -32,7 +32,7 @@ use super::models::DETECTOR_OPTIONS;
 use super::tokens::{self, Palette};
 use blurcue_engine::runtime::{
     CapabilitiesUi, DeliveryPhaseUi, DetectorVariantUi, DeviceChoiceUi, EffectUi,
-    PackDeliveryStatusUi, ScheduleModeUi, SettingsUi, TrackerVariantUi,
+    PackDeliveryStatusUi, ScheduleModeUi, SettingsUi, ShapeUi, TrackerVariantUi,
 };
 
 /// Actual libx264 presets (encoding-speed / compression trade-off), fastest

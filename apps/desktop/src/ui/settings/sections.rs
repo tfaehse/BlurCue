@@ -575,6 +575,33 @@ pub(super) fn export_section(
         if changed {
             edited = true;
         }
+        let changed = form_row(
+            ui,
+            p,
+            "Box shape",
+            "Auto: ovals for faces, rectangles for plates and everything else. Masks keep their own outline",
+            |ui| {
+                let current = d.render.shape;
+                egui::ComboBox::from_id_salt("f-shape")
+                    .selected_text(current.as_str())
+                    .width(132.0)
+                    .show_ui(ui, |ui| {
+                        let mut changed = false;
+                        for v in [ShapeUi::Auto, ShapeUi::Ellipse, ShapeUi::Rectangle] {
+                            if ui.selectable_label(current == v, v.as_str()).clicked() {
+                                d.render.shape = v;
+                                changed = true;
+                            }
+                        }
+                        changed
+                    })
+                    .inner
+                    .unwrap_or(false)
+            },
+        );
+        if changed {
+            edited = true;
+        }
         // Dependent fields stay VISIBLE but disabled when their effect is
         // not active (the plan's dependent-control rule; the value
         // persists so a switch back re-enables the previous number).

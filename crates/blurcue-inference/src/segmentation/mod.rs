@@ -218,8 +218,11 @@ impl EfficientSam {
         let (encoder_device, decoder_device) = (device, device);
 
         let builder = Session::builder(env)?;
-        let (mut builder, mut device_report) =
-            crate::device::apply_device_for_model(builder, encoder_device, Some(&encoder_path))?;
+        let (mut builder, mut device_report) = crate::device::apply_device_for_sam_encoder(
+            builder,
+            encoder_device,
+            Some(&encoder_path),
+        )?;
         let encoder = match builder.commit_from_file(&encoder_path) {
             Ok(s) => s,
             Err(e) if device == DeviceChoice::Auto && device_report.accelerated => {

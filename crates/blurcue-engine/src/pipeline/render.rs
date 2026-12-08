@@ -10,14 +10,16 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use blurcue_domain::{FrameIndex, FrameKey};
 use blurcue_media::SourceReader;
 
 use crate::EngineError;
 use crate::compositor::{Compositor, RedactEffect, ResolvedShape};
-use crate::pipeline::{CancelFlag, PipelineTrace, QueueCaps, ShapeForRender};
+use crate::pipeline::{
+    AnalysisOut, AnalyzedFrame, AudioPacket, CancelFlag, FrameAnalyzer, FrameSink, PipelineTrace,
+    QueueCaps, ShapeForRender, SinkStats, SourceFrame,
+};
 use crate::settings::Settings;
 
 /// Options for a reviewed export, frozen at submission.
@@ -64,7 +66,7 @@ fn shapes_for_frame_cached(
         let mask = obs.mask.and_then(|id| snapshot.mask(id).ok().flatten());
         shapes.push(ShapeForRender {
             rect_px: rect.to_pixel(dw, dh).into_tuple(),
-            mask: mask.map(|m| (m.bounds.into_tuple(), m.width, m.height, m.data.clone())),
+            mask: mask.map(|m| (m.bounds.into_tuple(), m.width, m.height, m.data)),
             effect,
         });
     }
@@ -156,9 +158,9 @@ pub fn format_stale_ranges(ranges: &[blurcue_domain::StaleSpan]) -> String {
         .join(", ")
 }
 
-/// Reviewed export runner. Performs zero inference; every source frame is
-/// decoded in one forward pass, its accepted shapes composited, and the
-/// result encoded with source timing and audio.
+/// Reviewed export: renders the pinned revision through the threaded
+/// decode -> shapes -> composite+encode pipeline (one forward decode,
+/// presentation order preserved, audio copied alongside).
 pub fn run_reviewed_export(
     opts: RenderOptions,
     cancel: CancelFlag,
@@ -179,7 +181,7 @@ pub fn run_reviewed_export(
     }
     let source = snapshot.source().map_err(EngineError::from)?;
 
-    let mut reader = SourceReader::open(&source.path)?;
+    let reader = SourceReader::open(&source.path)?;
     let video = reader.probe().video.clone().ok_or_else(|| {
         EngineError::Media(blurcue_media::MediaError::UnsupportedInput(
             "no video stream".into(),
@@ -191,7 +193,7 @@ pub fn run_reviewed_export(
         .nominal_fps
         .filter(|r| r.num > 0 && r.den > 0)
         .map(|r| r.num as f32 / r.den as f32);
-    let mut writer = blurcue_media::OutputWriter::create(
+    let writer = blurcue_media::OutputWriter::create(
         &opts.output_video,
         blurcue_media::EncoderConfig {
             width: video.display_width,
@@ -213,121 +215,151 @@ pub fn run_reviewed_export(
         },
     )?;
 
-    let compositor = Compositor::new();
-    let suppressions = snapshot.suppressions().map_err(EngineError::from)?;
     let display_size = snapshot_display_size(&snapshot)?;
-    let effect = effect_for_display_height(&opts.settings.render, display_size.1);
-    let mut frames_written = 0u64;
-    let mut audio_written = 0u64;
-
-    // One forward decode per export; presentation order preserved.
-    let result = loop {
-        if cancel.is_cancelled() {
-            break Err(EngineError::Cancelled);
-        }
-        for pkt in reader.take_audio_packets() {
-            if !strip_audio {
-                writer
-                    .write_audio_packet(&pkt, pkt.pts)
-                    .map_err(EngineError::from)?;
-                audio_written += 1;
-            }
-        }
-        match reader.next_video() {
-            Ok(Some(frame)) => {
-                trace.decode_deliveries.fetch_add(1, Ordering::SeqCst);
-                let shapes = shapes_for_frame_cached(
-                    &snapshot,
-                    frame.key,
-                    effect,
-                    opts.settings.detector.box_margin,
-                    &suppressions,
-                    display_size,
-                )?;
-                trace.analysis_completions.fetch_add(1, Ordering::SeqCst);
-                let mut frame = frame;
-                composite_frame_in_place(&compositor, &mut frame.pixels, &shapes);
-                writer
-                    .write_video(&frame.pixels, frame.time.pts)
-                    .map_err(EngineError::from)?;
-                trace.encoder_submissions.fetch_add(1, Ordering::SeqCst);
-                if !trace.encode_started.swap(true, Ordering::SeqCst) {
-                    trace
-                        .first_encoded_frame
-                        .store(frame.index.0 as u64, Ordering::SeqCst);
-                }
-                frames_written += 1;
-            }
-            Ok(None) => {
-                // Drain any trailing audio packets buffered while demuxing to
-                // video EOF so the tail of the audio track is never truncated.
-                if !strip_audio {
-                    for pkt in reader.take_audio_packets() {
-                        writer
-                            .write_audio_packet(&pkt, pkt.pts)
-                            .map_err(EngineError::from)?;
-                        audio_written += 1;
-                    }
-                }
-                break Ok(());
-            }
-            Err(e) => break Err(EngineError::Media(e)),
-        }
+    let analyzer = ReviewedShapes {
+        suppressions: snapshot.suppressions().map_err(EngineError::from)?,
+        effect: effect_for_display_height(&opts.settings.render, display_size.1),
+        margin: opts.settings.detector.box_margin,
+        display_size,
+        snapshot,
     };
+    let sink = EncodeSink {
+        writer: Some(writer),
+        compositor: Compositor::new(),
+        strip_audio,
+        frames: 0,
+        audio: 0,
+    };
+    let stats = super::run_direct_pipeline(
+        Box::new(super::direct::MediaFrameSource { reader }),
+        Box::new(analyzer),
+        Box::new(sink),
+        opts.caps,
+        cancel,
+        trace,
+    )?;
+    let hash = super::direct::sha256_of(&opts.output_video)?;
+    Ok(crate::jobs::JobReceipt {
+        kind: crate::jobs::JobKind::Render,
+        outputs: vec![opts.output_video.clone()],
+        output_sha256: vec![hash],
+        frames_written: stats.frames_written,
+        audio_packets_written: stats.audio_packets_written,
+        revision: Some(revision.0),
+        job_tag: format!("render-rev{}", revision.0),
+        detector_schedule: None, // zero inference: pure render
+    })
+}
 
-    match result {
-        Ok(()) => {
-            writer.finalize().map_err(EngineError::from)?;
-            let hash = super::direct::sha256_of(&opts.output_video)?;
-            Ok(crate::jobs::JobReceipt {
-                kind: crate::jobs::JobKind::Render,
-                outputs: vec![opts.output_video.clone()],
-                output_sha256: vec![hash],
-                frames_written,
-                audio_packets_written: audio_written,
-                revision: Some(revision.0),
-                job_tag: format!("render-rev{}", revision.0),
-                detector_schedule: None, // zero inference: pure render
-            })
-        }
-        Err(e) => {
-            drop(writer); // Drop discards the staged temp file (no rename on drop).
-            Err(e)
-        }
+/// "Analysis" stage of a reviewed export: zero inference, it looks up the
+/// pinned revision's accepted shapes for each frame.
+struct ReviewedShapes {
+    snapshot: blurcue_project::snapshot::Snapshot,
+    suppressions: Vec<blurcue_domain::Suppression>,
+    effect: crate::pipeline::EffectForRender,
+    margin: f32,
+    display_size: (u32, u32),
+}
+
+impl FrameAnalyzer for ReviewedShapes {
+    fn analyze(&mut self, frame: &SourceFrame) -> Result<AnalysisOut, EngineError> {
+        let key = FrameKey::new(blurcue_media::SOURCE_ID, FrameIndex(frame.index));
+        let shapes = shapes_for_frame_cached(
+            &self.snapshot,
+            key,
+            self.effect,
+            self.margin,
+            &self.suppressions,
+            self.display_size,
+        )?;
+        Ok(AnalysisOut {
+            view_calls: 0,
+            tracker_ticks: 0,
+            detection_count: shapes.len(),
+            shapes,
+        })
     }
 }
 
-/// Composite one decoded frame in place with resolved shapes; the shared CPU
-/// reference compositor guarantees preview/export equality without a redundant
-/// full-frame allocation/copy.
-fn composite_frame_in_place(
-    compositor: &Compositor,
-    pixels: &mut blurcue_media::FramePixels,
-    shapes: &[ShapeForRender],
-) {
-    if shapes.is_empty() {
-        return;
+/// Render stage: composites each frame and hands it to the encoder/muxer.
+struct EncodeSink {
+    writer: Option<blurcue_media::OutputWriter>,
+    compositor: Compositor,
+    strip_audio: bool,
+    frames: u64,
+    audio: u64,
+}
+
+impl EncodeSink {
+    fn writer(&mut self) -> &mut blurcue_media::OutputWriter {
+        self.writer.as_mut().expect("writer lives until finalize")
     }
-    let resolved: Vec<ResolvedShape> = shapes
-        .iter()
+}
+
+impl FrameSink for EncodeSink {
+    fn write_frame(&mut self, frame: AnalyzedFrame) -> Result<(), EngineError> {
+        let mut pixels = blurcue_media::FramePixels::new(
+            frame.pixels,
+            frame.width,
+            frame.height,
+            frame.width * 3,
+        )?;
+        composite_frame_in_place(&self.compositor, &mut pixels, frame.shapes);
+        self.writer().write_video(&pixels, frame.pts)?;
+        self.frames += 1;
+        Ok(())
+    }
+
+    fn write_audio(&mut self, packet: &AudioPacket) -> Result<(), EngineError> {
+        if !self.strip_audio {
+            self.writer()
+                .write_audio_packet(&packet.media, packet.pts_out)?;
+            self.audio += 1;
+        }
+        Ok(())
+    }
+
+    fn finalize(mut self: Box<Self>) -> Result<SinkStats, EngineError> {
+        if let Some(writer) = self.writer.take() {
+            writer.finalize()?;
+        }
+        Ok(SinkStats {
+            frames_written: self.frames,
+            audio_packets_written: self.audio,
+        })
+    }
+
+    fn discard(self: Box<Self>) {
+        // Dropping the writer discards the staged temp file (no rename).
+    }
+}
+
+/// Convert render-handoff shapes into compositor shapes (moves mask data;
+/// invalid geometry is skipped and logged instead of panicking).
+pub(crate) fn resolve_shapes(shapes: Vec<ShapeForRender>) -> Vec<ResolvedShape> {
+    shapes
+        .into_iter()
         .filter_map(|s| {
+            let rect_px =
+                blurcue_domain::PixelRect::new(s.rect_px.0, s.rect_px.1, s.rect_px.2, s.rect_px.3)
+                    .ok()?;
+            let mask = match s.mask {
+                None => None,
+                Some((b, _w, _h, data)) => {
+                    let bounds = blurcue_domain::PixelRect::new(b.0, b.1, b.2, b.3).ok();
+                    match bounds.and_then(|b| blurcue_domain::RoiMask::new(b, data).ok()) {
+                        Some(mask) => Some(mask),
+                        None => {
+                            // Fall back to the box: never less redaction.
+                            log::warn!("invalid stored mask; redacting the box instead");
+                            None
+                        }
+                    }
+                }
+            };
             Some(ResolvedShape {
-                rect_px: blurcue_domain::PixelRect::new(
-                    s.rect_px.0,
-                    s.rect_px.1,
-                    s.rect_px.2,
-                    s.rect_px.3,
-                )
-                .ok()?,
-                mask: s.mask.as_ref().and_then(|(b, _w, _h, data)| {
-                    Some(
-                        blurcue_domain::RoiMask::new(
-                            blurcue_domain::PixelRect::new(b.0, b.1, b.2, b.3).ok()?,
-                            data.clone(),
-                        )
-                        .expect("validated mask from project store"),
-                    )
-                }),
+                rect_px,
+                mask,
                 effect: match s.effect {
                     crate::pipeline::EffectForRender::Blur { radius_px } => {
                         RedactEffect::Blur { radius_px }
@@ -339,30 +371,23 @@ fn composite_frame_in_place(
                 },
             })
         })
-        .collect();
+        .collect()
+}
+
+/// Composite one decoded frame in place with resolved shapes; the shared CPU
+/// reference compositor guarantees preview/export equality.
+pub(crate) fn composite_frame_in_place(
+    compositor: &Compositor,
+    pixels: &mut blurcue_media::FramePixels,
+    shapes: Vec<ShapeForRender>,
+) {
+    if shapes.is_empty() {
+        return;
+    }
+    let resolved = resolve_shapes(shapes);
     let (w, h) = (pixels.width(), pixels.height());
     let mut buf = crate::compositor::FrameBuf::new(pixels.as_mut_slice(), w, h);
     compositor.apply(&mut buf, &resolved);
-}
-
-/// Preview: composited pixels for ONE frame at the pinned snapshot (review
-/// overlays off). Uses the same resolved-shape path as export.
-pub fn preview_frame(
-    snapshot: &blurcue_project::snapshot::Snapshot,
-    reader: &mut SourceReader,
-    key: FrameKey,
-    settings: &Settings,
-) -> Result<blurcue_media::FramePixels, EngineError> {
-    let display_size = snapshot_display_size(snapshot)?;
-    let effect = effect_for_display_height(&settings.render, display_size.1);
-    let resolved = shapes_for_frame(snapshot, key, effect, settings.detector.box_margin)?;
-    reader.seek_presentation(key.index)?;
-    let mut frame = reader
-        .next_video()?
-        .ok_or_else(|| EngineError::Job(format!("frame {} beyond EOF", key.index.0)))?;
-    let compositor = Compositor::new();
-    composite_frame_in_place(&compositor, &mut frame.pixels, &resolved.shapes);
-    Ok(frame.pixels)
 }
 
 #[cfg(test)]

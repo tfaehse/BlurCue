@@ -177,6 +177,17 @@ impl EditorSession {
             .map_err(to_engine_error)
     }
 
+    /// One undoable edit for the whole command group.
+    pub fn apply_edits_grouped(
+        &mut self,
+        cmds: Vec<EditCommand>,
+        expected_base: RevisionId,
+    ) -> Result<ProjectEditOutcome, EngineError> {
+        self.doc
+            .apply_edits_grouped(cmds, expected_base)
+            .map_err(to_engine_error)
+    }
+
     pub fn apply_edits_batch(
         &mut self,
         cmds: Vec<EditCommand>,

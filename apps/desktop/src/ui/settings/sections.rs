@@ -584,7 +584,7 @@ pub(super) fn export_section(
             ui,
             p,
             "Blur radius",
-            "Measured at a reference image height of 1080 px",
+            "Minimum at 1080 px height; large boxes blur harder automatically",
             blur_on,
             |ui| {
                 ui.add_sized(
@@ -606,7 +606,7 @@ pub(super) fn export_section(
             ui,
             p,
             "Pixel block size",
-            "Larger blocks hide more detail",
+            "Minimum size; large boxes never show more than 8 blocks across",
             pixel_on,
             |ui| {
                 ui.add_sized(

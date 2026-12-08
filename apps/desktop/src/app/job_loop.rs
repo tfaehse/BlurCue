@@ -908,9 +908,21 @@ impl BlurCueApp {
             Ok(info) => {
                 self.record_recent_project(path);
                 self.reset_view_state();
+                let hdr = info.source.hdr_tone_mapped;
                 self.project = Some(info);
                 self.refresh();
-                self.toast(format!("Opened {}", path.display()), ToastKind::Info);
+                if hdr {
+                    self.toast(
+                        format!(
+                            "Opened {}. {}",
+                            path.display(),
+                            crate::ui::export::HDR_NOTICE
+                        ),
+                        ToastKind::Warn,
+                    );
+                } else {
+                    self.toast(format!("Opened {}", path.display()), ToastKind::Info);
+                }
                 self.check_source_fingerprint();
             }
             Err(e) => self.toast(format!("Could not open: {e}"), ToastKind::Error),
@@ -1492,15 +1504,27 @@ impl BlurCueApp {
         match self.bridge.create_project_for_video(&video, &project_path) {
             Ok(info) => {
                 self.reset_view_state();
+                let hdr = info.source.hdr_tone_mapped;
                 self.project = Some(info);
                 self.refresh();
-                self.toast(
-                    format!(
-                        "Project created for {}. Draw boxes or run Auto-annotate",
-                        video.display()
-                    ),
-                    ToastKind::Info,
-                );
+                if hdr {
+                    self.toast(
+                        format!(
+                            "Project created for {}. {}",
+                            video.display(),
+                            crate::ui::export::HDR_NOTICE
+                        ),
+                        ToastKind::Warn,
+                    );
+                } else {
+                    self.toast(
+                        format!(
+                            "Project created for {}. Draw boxes or run Auto-annotate",
+                            video.display()
+                        ),
+                        ToastKind::Info,
+                    );
+                }
             }
             Err(e) => self.toast(
                 format!("Could not create the project: {e}"),

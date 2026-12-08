@@ -816,7 +816,7 @@ pub fn bind_recovery(settings: &Settings, device: DeviceChoice) -> Option<TrackR
 pub(crate) struct NullSink;
 
 impl FrameSink for NullSink {
-    fn write_frame(&mut self, _frame: &AnalyzedFrame) -> Result<(), EngineError> {
+    fn write_frame(&mut self, _frame: AnalyzedFrame) -> Result<(), EngineError> {
         Ok(())
     }
 
@@ -865,7 +865,7 @@ impl FrameSource for MediaFrameSource {
                 time_base: (f.time.time_base.num, f.time.time_base.den),
                 width: f.pixels.width(),
                 height: f.pixels.height(),
-                pixels: f.pixels.as_slice().to_vec(),
+                pixels: f.pixels.into_vec(),
             })),
             None => Ok(None),
         }

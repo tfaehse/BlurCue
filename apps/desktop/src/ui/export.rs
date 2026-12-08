@@ -150,6 +150,9 @@ pub struct ExclusionLine {
 }
 
 /// Pluralize a count the plain way: "1 box", "2 boxes".
+/// Shown wherever an HDR source is opened or exported.
+pub const HDR_NOTICE: &str = "HDR source: shown and exported as SDR (BT.709, tone mapped)";
+
 pub fn count(n: impl std::fmt::Display, one: &str, many: &str) -> String {
     let singular = n.to_string() == "1";
     format!("{n} {}", if singular { one } else { many })
@@ -294,6 +297,9 @@ pub fn show(
                             // blocker itself is explained once, below.
                             if cx.stale.is_empty() {
                                 kit::status(ui, "No stale coverage", p.ok);
+                            }
+                            if project.source.hdr_tone_mapped {
+                                kit::status(ui, crate::ui::export::HDR_NOTICE, p.review);
                             }
                             // Actual exclusions, named: object, range, reason.
                             if !cx.exclusions.is_empty() {
@@ -744,6 +750,7 @@ mod tests {
             start_pts: 0,
             fingerprint: "fp".into(),
             duration_seconds: 10.0,
+            hdr_tone_mapped: false,
         }
     }
 

@@ -38,6 +38,9 @@ pub struct SourceInfo {
     pub start_pts: i64,
     pub fingerprint: String,
     pub duration_seconds: f64,
+    /// The source is HDR (PQ/HLG): preview, analysis and export see it tone
+    /// mapped to SDR BT.709.
+    pub hdr_tone_mapped: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

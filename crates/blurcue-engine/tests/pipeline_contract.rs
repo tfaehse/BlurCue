@@ -89,7 +89,7 @@ struct FakeSink {
 }
 
 impl FrameSink for FakeSink {
-    fn write_frame(&mut self, frame: &AnalyzedFrame) -> Result<(), EngineError> {
+    fn write_frame(&mut self, frame: AnalyzedFrame) -> Result<(), EngineError> {
         if self.write_delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(self.write_delay_ms));
         }

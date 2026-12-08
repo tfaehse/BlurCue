@@ -15,6 +15,10 @@ import), and all manual box editing and reviewed exports work completely
 offline without any model weights — no Python, Node, Docker, server, or
 account is involved.
 
+<p align="center">
+  <img src="docs/assets/blurcue-0.4.0-editor.webp" alt="BlurCue 0.4.0 review editor: a dashcam clip from a racetrack with two redacted license plates, the object list and track inspector on the right, and the timeline below" width="900" />
+</p>
+
 ## Features
 
 - Lean native install across macOS, Windows, and Linux with first-launch

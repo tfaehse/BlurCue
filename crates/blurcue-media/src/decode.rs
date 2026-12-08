@@ -82,6 +82,9 @@ pub struct SourceReader {
     /// Cached RGB conversion context, keyed by (width, height, src format).
     sws: *mut ffi::SwsContext,
     sws_key: (c_int, c_int, c_int),
+    /// HDR sources: tone mapper and the 16-bit intermediate buffer.
+    tone_mapper: Option<crate::color::ToneMapper>,
+    hdr_scratch: Vec<u16>,
 
     audio_packets: Vec<EncodedAudioPacket>,
     /// Presentation index of every frame decoded during this open.
@@ -203,6 +206,10 @@ impl SourceReader {
             ));
         }
 
+        let tone_mapper = video
+            .as_ref()
+            .and_then(|v| v.color.hdr())
+            .map(crate::color::ToneMapper::new);
         Ok(Self {
             demuxer,
             probe,
@@ -213,6 +220,8 @@ impl SourceReader {
             packet,
             sws: std::ptr::null_mut(),
             sws_key: (0, 0, 0),
+            tone_mapper,
+            hdr_scratch: Vec::new(),
             audio_packets: Vec::new(),
             index: PresentationIndex::new(),
             cursor: DecodeCursor::Normal { next: 0 },
@@ -722,13 +731,22 @@ impl SourceReader {
         Ok(())
     }
 
-    /// Cached swscale context converting the coded frame to RGB24.
+    /// Cached swscale context converting the coded frame to display RGB24.
+    ///
+    /// SDR sources convert with their signalled matrix and range (bicubic,
+    /// accurate rounding, full chroma interpolation). HDR sources convert to
+    /// 16-bit RGB with the BT.2020 matrix and are tone mapped to BT.709 SDR.
     fn convert_to_rgb(&mut self, w: c_int, h: c_int, format: c_int) -> MediaResult<Vec<u8>> {
         if w <= 0 || h <= 0 {
             return Err(MediaError::Decode(format!(
                 "decoded frame with invalid dimensions {w}x{h}"
             )));
         }
+        let color = self.video.as_ref().map(|v| v.color).unwrap_or_default();
+        let hdr = self.tone_mapper.is_some();
+        // SAFETY: static NUL-terminated name.
+        let rgb48 = unsafe { ffi::av_get_pix_fmt(c"rgb48".as_ptr()) };
+        let dst_format = if hdr { rgb48 } else { ffi::AV_PIX_FMT_RGB24 };
         let key = (w, h, format);
         if self.sws.is_null() || self.sws_key != key {
             if !self.sws.is_null() {
@@ -745,27 +763,43 @@ impl SourceReader {
                     format,
                     w,
                     h,
-                    ffi::AV_PIX_FMT_RGB24,
-                    ffi::SWS_FAST_BILINEAR,
+                    dst_format,
+                    ffi::SWS_BICUBIC | ffi::SWS_ACCURATE_RND | ffi::SWS_FULL_CHR_H_INT,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null(),
                 )
             };
             if self.sws.is_null() {
+                self.sws_key = (0, 0, 0);
                 return Err(MediaError::Decode(format!(
                     "sws_getContext failed for {w}x{h} format {format}"
                 )));
             }
+            // SAFETY: live context created above.
+            unsafe {
+                ffi::sws_set_colorspace(
+                    self.sws,
+                    color.matrix(h.min(w) as u32),
+                    color.is_full_range(format),
+                    true,
+                )
+            };
             self.sws_key = key;
         }
 
-        let mut dst = vec![0u8; w as usize * h as usize * 3];
-        let dst_stride: [c_int; 4] = [w * 3, 0, 0, 0];
+        let (wu, hu) = (w as usize, h as usize);
+        let mut dst = vec![0u8; wu * hu * 3];
+        let (dst_ptr, dst_stride): (*mut u8, c_int) = if hdr {
+            self.hdr_scratch.resize(wu * hu * 3, 0);
+            (self.hdr_scratch.as_mut_ptr().cast(), w * 6)
+        } else {
+            (dst.as_mut_ptr(), w * 3)
+        };
         // SAFETY: frame is valid (pump just received it); src pointers point
-        // at frame planes with frame linesizes; dst points at our buffer with
-        // stride w*3. sws_scale reads/writes exactly h rows and does not
-        // retain the pointers.
+        // at frame planes with frame linesizes; dst points at a buffer of
+        // h rows of `dst_stride` bytes. sws_scale reads/writes exactly h rows
+        // and does not retain the pointers.
         unsafe {
             let frame = &*self.frame;
             let src: [*const u8; 4] = [
@@ -776,24 +810,28 @@ impl SourceReader {
             ];
             let src_stride: [c_int; 4] =
                 [frame.linesize[0], frame.linesize[1], frame.linesize[2], 0];
-            let mut dst_planes: [*mut u8; 4] = [
-                dst.as_mut_ptr(),
+            let dst_planes: [*mut u8; 4] = [
+                dst_ptr,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             ];
+            let dst_strides: [c_int; 4] = [dst_stride, 0, 0, 0];
             let rc = ffi::sws_scale(
                 self.sws,
                 src.as_ptr(),
                 src_stride.as_ptr(),
                 0,
                 h,
-                dst_planes.as_mut_ptr(),
-                dst_stride.as_ptr(),
+                dst_planes.as_ptr(),
+                dst_strides.as_ptr(),
             );
             if rc < 0 {
                 return Err(ffi::ff_err(rc));
             }
+        }
+        if let Some(tm) = &self.tone_mapper {
+            tm.map(&self.hdr_scratch, &mut dst, wu, hu);
         }
         Ok(dst)
     }

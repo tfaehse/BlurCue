@@ -26,6 +26,7 @@ fn video_config(
         crf: 20,
         preset: "veryfast".to_string(),
         audio,
+        color: Default::default(),
     }
 }
 

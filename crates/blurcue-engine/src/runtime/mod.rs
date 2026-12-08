@@ -904,6 +904,7 @@ fn source_info_from_session(session: &EditorSession) -> BridgeResult<SourceInfo>
         binding.coded_height,
     );
     let (display_width, display_height) = tf.display_size();
+    let hdr_tone_mapped = crate::resources::source_is_hdr(&binding.path);
     Ok(SourceInfo {
         path: binding.path,
         display_width,
@@ -913,6 +914,7 @@ fn source_info_from_session(session: &EditorSession) -> BridgeResult<SourceInfo>
         start_pts: binding.start_pts,
         fingerprint: binding.fingerprint,
         duration_seconds: binding.duration_seconds,
+        hdr_tone_mapped,
     })
 }
 

@@ -101,8 +101,12 @@ pub const AV_LOG_ERROR: c_int = 16;
 /// identical dimensions (pixel format / chroma conversion without resampling);
 /// keep `SWS_BICUBIC` declared in case scaled resampling is added later.
 pub const SWS_FAST_BILINEAR: c_int = 1;
-#[allow(dead_code)]
 pub const SWS_BICUBIC: c_int = 4;
+/// Full horizontal chroma interpolation when converting to RGB.
+pub const SWS_FULL_CHR_H_INT: c_int = 0x2000;
+/// Full horizontal chroma resolution read when converting from RGB.
+pub const SWS_FULL_CHR_H_INP: c_int = 0x4000;
+pub const SWS_ACCURATE_RND: c_int = 0x40000;
 
 // ---------------------------------------------------------------------------
 // Small shared types
@@ -677,6 +681,47 @@ unsafe extern "C" {
         dst_stride: *const c_int,
     ) -> c_int;
     pub fn sws_freeContext(context: *mut SwsContext);
+    pub fn sws_getCoefficients(colorspace: c_int) -> *const c_int;
+    pub fn sws_setColorspaceDetails(
+        context: *mut SwsContext,
+        inv_table: *const c_int,
+        src_range: c_int,
+        table: *const c_int,
+        dst_range: c_int,
+        brightness: c_int,
+        contrast: c_int,
+        saturation: c_int,
+    ) -> c_int;
+
+    // libavutil (pixel format lookup by name)
+    pub fn av_get_pix_fmt(name: *const c_char) -> c_int;
+}
+
+/// Configure a swscale context's YUV matrix and ranges. `yuv_space` is an
+/// `AVColorSpace` value; RGB sides are always full range.
+///
+/// # Safety
+/// `ctx` must be a live context from `sws_getContext`.
+pub unsafe fn sws_set_colorspace(
+    ctx: *mut SwsContext,
+    yuv_space: c_int,
+    src_full_range: bool,
+    dst_full_range: bool,
+) {
+    // SAFETY: sws_getCoefficients returns a pointer into a static table.
+    unsafe {
+        let coeffs = sws_getCoefficients(yuv_space);
+        sws_setColorspaceDetails(
+            ctx,
+            coeffs,
+            src_full_range as c_int,
+            coeffs,
+            dst_full_range as c_int,
+            0,
+            1 << 16,
+            1 << 16,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

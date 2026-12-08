@@ -28,6 +28,9 @@ pub struct EncoderConfig {
     pub crf: u32,
     pub preset: String,
     pub audio: AudioMuxPlan,
+    /// Colour of the RGB frames handed to the writer; selects the RGB->YUV
+    /// matrix and is tagged on the output stream (limited range).
+    pub color: crate::color::OutputColor,
 }
 
 /// Which audio streams the output carries.
@@ -165,6 +168,21 @@ fn open_h264_context(
                 0,
             );
         }
+        // Colour tags (AVCodecContext options; copied into the stream's
+        // codec parameters by the muxer).
+        for (key, value) in [
+            (c"colorspace", config.color.space),
+            (c"color_primaries", config.color.primaries),
+            (c"color_trc", config.color.trc),
+        ] {
+            ffi::av_dict_set(
+                &mut opts,
+                key.as_ptr(),
+                format!("{value}\0").as_ptr().cast(),
+                0,
+            );
+        }
+        ffi::av_dict_set(&mut opts, c"color_range".as_ptr(), c"tv".as_ptr(), 0);
         let rc = ffi::avcodec_open2(ctx, codec, &mut opts);
         ffi::av_dict_free(&mut opts);
         if rc < 0 {
@@ -302,12 +320,16 @@ impl VideoEncoder {
                 config.width as c_int,
                 config.height as c_int,
                 ffi::AV_PIX_FMT_YUV420P,
-                ffi::SWS_FAST_BILINEAR,
+                ffi::SWS_BICUBIC | ffi::SWS_ACCURATE_RND | ffi::SWS_FULL_CHR_H_INP,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null(),
             )
         };
+        if !sws.is_null() {
+            // SAFETY: live context created above.
+            unsafe { ffi::sws_set_colorspace(sws, config.color.space, true, false) };
+        }
         if sws.is_null() {
             // SAFETY: objects we own; full release on the error path.
             unsafe {

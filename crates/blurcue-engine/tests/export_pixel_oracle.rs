@@ -59,6 +59,7 @@ fn encode_clip(dest: &Path) {
             crf: 18,
             preset: "veryfast".to_string(),
             audio: AudioMuxPlan::None,
+            color: Default::default(),
         },
     )
     .expect("writer");

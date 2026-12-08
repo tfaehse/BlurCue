@@ -486,6 +486,15 @@ pub fn installed_detector() -> Option<(PathBuf, PathBuf)> {
 
 /// Content fingerprint of an arbitrary file (media probe), for the relink
 /// dialog. Engine-side facade: the desktop never names blurcue-media.
+/// True when the video at `path` is HDR (PQ / HLG) and therefore tone
+/// mapped to SDR on decode. A missing or unreadable file is not HDR.
+pub fn source_is_hdr(path: &Path) -> bool {
+    blurcue_media::SourceReader::open(path)
+        .ok()
+        .and_then(|r| r.probe().video.as_ref().map(|v| v.is_hdr()))
+        .unwrap_or(false)
+}
+
 pub fn probe_file_fingerprint(path: &Path) -> Result<String, String> {
     blurcue_media::probe::fingerprint(path)
         .map(|fp| fp.content)

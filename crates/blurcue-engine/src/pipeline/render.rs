@@ -200,6 +200,7 @@ pub fn run_reviewed_export(
             nominal_fps,
             crf: opts.settings.export.video_crf,
             preset: opts.settings.export.video_preset.clone(),
+            color: video.output_color(),
             audio: if strip_audio || reader.probe().audio_streams.is_empty() {
                 blurcue_media::AudioMuxPlan::None
             } else {

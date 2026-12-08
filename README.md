@@ -37,8 +37,10 @@ account is involved.
   project" is opt-in) and inference-free reviewed export pinned to a saved
   revision, with live fps/ETA progress, optional audio stripping for audio
   privacy, and `+faststart` MP4/MOV output for instant web/mobile playback.
-- Two-pass feathered Gaussian-like blur, pixelation, and blackout with
-  preview/export pixel equality; source timing preserved and hardware
+- Gaussian blur (three-pass), pixelation, and blackout as ellipses or
+  rectangles (Auto: ovals for faces, rectangles for plates), full strength
+  inside the shape with a soft edge outside it, and preview/export pixel
+  equality; source timing preserved and hardware
   encoder bitrate scaled to effective frame rate (VideoToolbox, NVENC, QSV,
   AMF, VAAPI, Media Foundation, with automatic software fallback).
 - Native installers per platform: macOS arm64 DMG, Windows x64 installer

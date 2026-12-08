@@ -238,6 +238,7 @@ fn run_inner(req: &SelfcheckRequest, checks: &mut Vec<String>) -> Result<Selfche
                 .to_pixel(frame.pixels.width(), frame.pixels.height()),
             mask: None,
             effect: crate::compositor::RedactEffect::Blackout,
+            outline: crate::compositor::Outline::Rect,
         })
         .collect::<Vec<_>>();
     {

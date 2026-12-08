@@ -158,7 +158,13 @@ impl PreviewSession {
             let snap = Snapshot::open_read_only(&self.project_path)?;
             let display_size = snapshot_display_size(&snap)?;
             let effect = effect_for_display_height(&settings.render, display_size.1);
-            shapes_for_frame(&snap, key, effect, settings.detector.box_margin)?
+            shapes_for_frame(
+                &snap,
+                key,
+                effect,
+                settings.detector.box_margin,
+                settings.render.shape,
+            )?
         };
         let mut raw = self.decode_raw_cached(key)?;
         if resolved.shapes.is_empty() {

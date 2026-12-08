@@ -253,9 +253,42 @@ pub struct MaskSettings {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderSettings {
     pub effect: EffectChoice,
+    /// Outline of box redactions (masks always follow the mask).
+    pub shape: ShapeChoice,
     pub blur_radius_px: u32,
     pub pixelate_block_px: u32,
     pub review_overlays_default: bool,
+}
+
+/// Outline used to redact a box (accepted masks override it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShapeChoice {
+    /// Ellipses for faces, rectangles for everything else (plates,
+    /// vehicles, people, bicycles are rectangular in frame).
+    #[default]
+    Auto,
+    Rectangle,
+    Ellipse,
+}
+
+impl ShapeChoice {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ShapeChoice::Auto => "Auto",
+            ShapeChoice::Rectangle => "Rectangle",
+            ShapeChoice::Ellipse => "Ellipse",
+        }
+    }
+
+    /// Parse the config/CLI spelling (`auto | rectangle | ellipse`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Some(ShapeChoice::Auto),
+            "rectangle" | "rect" | "box" => Some(ShapeChoice::Rectangle),
+            "ellipse" | "oval" => Some(ShapeChoice::Ellipse),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +359,7 @@ impl Default for Settings {
             masks: MaskSettings { enabled: true },
             render: RenderSettings {
                 effect: EffectChoice::Blur,
+                shape: ShapeChoice::Auto,
                 blur_radius_px: 24,
                 pixelate_block_px: 24,
                 review_overlays_default: true,
@@ -472,6 +506,7 @@ impl Default for MasksFile {
 #[serde(default, deny_unknown_fields)]
 struct RenderFile {
     effect: String,
+    shape: String,
     blur_radius_px: u32,
     pixelate_block_px: u32,
     review_overlays_default: bool,
@@ -482,6 +517,7 @@ impl Default for RenderFile {
         let r = Settings::default().render;
         Self {
             effect: "blur".into(),
+            shape: "auto".into(),
             blur_radius_px: r.blur_radius_px,
             pixelate_block_px: r.pixelate_block_px,
             review_overlays_default: r.review_overlays_default,
@@ -592,6 +628,12 @@ impl Settings {
                     )));
                 }
             };
+            s.render.shape = ShapeChoice::parse(&r.shape).ok_or_else(|| {
+                crate::EngineError::Config(format!(
+                    "unknown shape: {} (expected auto|rectangle|ellipse)",
+                    r.shape
+                ))
+            })?;
             s.render.blur_radius_px = r.blur_radius_px;
             s.render.pixelate_block_px = r.pixelate_block_px;
             s.render.review_overlays_default = r.review_overlays_default;
@@ -641,6 +683,26 @@ mod tests {
         assert!(!s.export.also_save_project);
         assert!(s.recovery.enabled);
         assert!(s.masks.enabled);
+    }
+
+    #[test]
+    fn render_shape_parses_from_config() {
+        let shipped = Settings::parse(include_str!("../../../config/desktop.toml")).unwrap();
+        assert_eq!(shipped.render.shape, ShapeChoice::Auto);
+        for (raw, want) in [
+            ("ellipse", ShapeChoice::Ellipse),
+            ("Rectangle", ShapeChoice::Rectangle),
+            ("auto", ShapeChoice::Auto),
+        ] {
+            let s = Settings::parse(&format!("[render]\nshape = \"{raw}\"\n")).unwrap();
+            assert_eq!(s.render.shape, want, "{raw}");
+        }
+        // Omitted keeps the default; nonsense is an error, not a silent box.
+        assert_eq!(
+            Settings::parse("[render]\n").unwrap().render.shape,
+            ShapeChoice::Auto
+        );
+        assert!(Settings::parse("[render]\nshape = \"star\"\n").is_err());
     }
 
     #[test]

@@ -45,6 +45,9 @@ struct Args {
     /// Strip all source audio streams from the exported video(s).
     #[arg(long)]
     strip_audio: bool,
+    /// Box outline override: auto (ellipses for faces) | rectangle | ellipse.
+    #[arg(long)]
+    shape: Option<String>,
     /// Redaction effect override: blur | pixelate | blackout.
     #[arg(long)]
     effect: Option<String>,
@@ -112,6 +115,15 @@ fn main() {
 
     if args.strip_audio {
         settings.export.strip_audio = true;
+    }
+    if let Some(shape) = args.shape.as_deref() {
+        settings.render.shape = match blurcue_engine::settings::ShapeChoice::parse(shape) {
+            Some(v) => v,
+            None => {
+                eprintln!("unknown shape: {shape} (expected auto|rectangle|ellipse)");
+                std::process::exit(2);
+            }
+        };
     }
     if let Some(effect) = args.effect.as_deref() {
         settings.render.effect = match effect {

@@ -224,3 +224,96 @@ fn batch_mask_with_no_pending_rows_is_a_no_op() {
 
     std::fs::remove_dir_all(&work).ok();
 }
+
+/// Counts SAM calls so the reuse path can be observed.
+struct CountingRefiner {
+    inner: FakeRefiner,
+    calls: usize,
+}
+
+impl BatchBoxRefiner for CountingRefiner {
+    fn refine(
+        &mut self,
+        request: &MaskRefineRequest,
+        view: &PixelView<'_>,
+    ) -> Result<MaskCandidate, EngineError> {
+        self.calls += 1;
+        self.inner.refine(request, view)
+    }
+}
+
+#[test]
+fn batch_mask_is_one_undo_step_and_reuses_masks_for_still_boxes() {
+    let video = fixture();
+    let work = std::env::temp_dir().join(format!(
+        "blurcue-mask-batch-reuse-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&work).unwrap();
+    let project_path = work.join("reuse.blurcue");
+    let _ = std::fs::remove_file(&project_path);
+
+    // One track, a still box on frames 0..=9 (10 consecutive frames).
+    let rect = NormalizedRect::new(0.3, 0.3, 0.2, 0.2).unwrap();
+    let mut session = EditorSession::create(&project_path, source_binding(&video)).unwrap();
+    let head = session.head_revision().unwrap();
+    let outcome = session
+        .draw_manual_box(
+            FrameKey::new(SourceId(1), FrameIndex(0)),
+            ClassId(3),
+            rect,
+            head,
+        )
+        .unwrap();
+    let track = outcome.created_tracks[0];
+    for i in 1..10u32 {
+        let head = session.head_revision().unwrap();
+        session
+            .apply_edit(
+                blurcue_domain::EditCommand::AddObservation {
+                    track,
+                    frame: FrameKey::new(SourceId(1), FrameIndex(i)),
+                    rect,
+                    origin: blurcue_domain::ObservationOrigin::Manual,
+                },
+                head,
+            )
+            .unwrap();
+    }
+    let before = session.head_revision().unwrap();
+    drop(session);
+
+    let mut refiner = CountingRefiner {
+        inner: FakeRefiner { empty_for: None },
+        calls: 0,
+    };
+    let receipt = run_batch_mask_refinement_with(
+        &mut refiner,
+        &project_path,
+        DeviceChoice::Cpu,
+        CancelFlag::new(),
+        None,
+    )
+    .expect("batch refinement");
+    assert_eq!(receipt.boxes_masked, 10);
+    // SAM on frame 0, reuse on 1..=4, SAM on 5, reuse on 6..=9.
+    assert_eq!(refiner.calls, 2, "still box: SAM runs once per reuse chain");
+    assert_eq!(receipt.masks_reused, 8);
+
+    let mut session = EditorSession::open(&project_path).unwrap();
+    let after = session.head_revision().unwrap();
+    assert_eq!(after.0, before.0 + 1, "the whole pass is one revision");
+    let masked = |s: &EditorSession| {
+        s.observations_for_track(track)
+            .unwrap()
+            .iter()
+            .filter(|o| o.mask.is_some())
+            .count()
+    };
+    assert_eq!(masked(&session), 10);
+    session.undo(after).unwrap();
+    assert_eq!(masked(&session), 0, "one undo reverts every mask");
+    drop(session);
+    std::fs::remove_dir_all(&work).ok();
+}

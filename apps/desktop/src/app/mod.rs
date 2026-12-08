@@ -176,6 +176,11 @@ pub struct BlurCueApp {
     export_dialog: ExportDialogState,
     show_diagnostics: bool,
     show_shortcuts: bool,
+    /// The window was asked to close while jobs were running: the confirm
+    /// dialog is up (`Some(running jobs)`).
+    quit_confirm: Option<usize>,
+    /// The user confirmed quitting: the next close request goes through.
+    quit_confirmed: bool,
     /// Recently opened `.blurcue` project paths (newest first, persisted to
     /// `user_data_dir/recent.json`).
     recent_projects: Vec<std::path::PathBuf>,
@@ -439,6 +444,8 @@ impl BlurCueApp {
             export_dialog: ExportDialogState::default(),
             show_diagnostics: false,
             show_shortcuts: false,
+            quit_confirm: None,
+            quit_confirmed: false,
             recent_projects: load_recent_projects(),
             result_mode: false,
             analysis_result: None,
@@ -452,6 +459,11 @@ impl BlurCueApp {
             toast: None,
         };
         app.refresh_capabilities();
+        // Temp files of jobs a crashed or force-quit session left next to
+        // recent projects.
+        for project in &app.recent_projects {
+            blurcue_engine::runtime::sweep_dir_of(project);
+        }
         // Opening the demo/mock document eagerly gives an immediately usable
         // window when the bridge starts with a document already open.
         app.refresh();
@@ -1125,6 +1137,7 @@ impl eframe::App for BlurCueApp {
         if let Some(video) = self.pending_open_video.take() {
             self.open_video_at(&video);
         }
+        self.handle_close_request(ctx);
         self.handle_shortcuts(ctx);
         self.advance_playback();
         self.pump_jobs();
@@ -1196,6 +1209,7 @@ impl eframe::App for BlurCueApp {
         self.draw_settings_page(ctx);
         self.draw_diagnostics(ctx);
         self.draw_shortcuts_dialog(ctx);
+        self.draw_quit_confirm(ctx);
         self.draw_toast(ctx);
 
         // Drag-feedback latency sample: the full frame cost while a box drag

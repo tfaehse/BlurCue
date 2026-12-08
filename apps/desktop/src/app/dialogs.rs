@@ -748,4 +748,75 @@ impl BlurCueApp {
             });
         self.show_shortcuts = open;
     }
+
+    /// Quitting while jobs run: ask first, then cancel the jobs and wait for
+    /// them to clean up their staged files before the window closes.
+    pub(super) fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.quit_confirmed {
+            self.bridge.shutdown(std::time::Duration::from_secs(10));
+            return;
+        }
+        let running = self.bridge.running_user_jobs();
+        if running == 0 {
+            self.bridge.shutdown(std::time::Duration::from_secs(10));
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.quit_confirm = Some(running);
+    }
+
+    pub(super) fn draw_quit_confirm(&mut self, ctx: &egui::Context) {
+        let Some(running) = self.quit_confirm else {
+            return;
+        };
+        let p = Palette::of(ctx);
+        let mut decision: Option<bool> = None;
+        egui::Window::new("Quit BlurCue?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                let jobs = if running == 1 {
+                    "A job is still running".to_owned()
+                } else {
+                    format!("{running} jobs are still running")
+                };
+                ui.label(tokens::medium(jobs));
+                ui.label(tokens::meta(
+                    "Quitting cancels them. Unfinished exports are not written and \
+                     the project keeps its last saved state.",
+                    &p,
+                ));
+                ui.add_space(tokens::SPACE_S);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new("Cancel jobs and quit").color(p.error),
+                        ))
+                        .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                    if ui.button("Keep working").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                self.quit_confirm = None;
+                self.quit_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(false) => self.quit_confirm = None,
+            None => {}
+        }
+    }
 }

@@ -20,6 +20,31 @@ pub enum RedactEffect {
     Blackout,
 }
 
+/// Blur radius floor as a fraction of the shape's shorter side: the
+/// configured radius alone (fixed per video) leaves a large close-up face
+/// recognizable, so big shapes blur proportionally harder.
+pub const BLUR_RADIUS_PER_SIDE: f32 = 0.2;
+/// Pixelation never leaves more than this many blocks across the shape's
+/// shorter side.
+pub const PIXELATE_MAX_BLOCKS_ACROSS: u32 = 8;
+
+impl RedactEffect {
+    /// The effect strength actually applied to `rect`: the configured
+    /// strength, raised for large shapes so identity never survives.
+    pub fn scaled_for(self, rect: PixelRect) -> RedactEffect {
+        let side = rect.w.min(rect.h).max(0) as u32;
+        match self {
+            RedactEffect::Blur { radius_px } => RedactEffect::Blur {
+                radius_px: radius_px.max((side as f32 * BLUR_RADIUS_PER_SIDE).round() as u32),
+            },
+            RedactEffect::Pixelate { block_px } => RedactEffect::Pixelate {
+                block_px: block_px.max(side.div_ceil(PIXELATE_MAX_BLOCKS_ACROSS)),
+            },
+            RedactEffect::Blackout => RedactEffect::Blackout,
+        }
+    }
+}
+
 /// One resolved redaction region for a frame, in display pixel space.
 #[derive(Clone, Debug)]
 pub struct ResolvedShape {
@@ -122,7 +147,7 @@ fn shape_snapshot_bounds(
     let ry0 = rect.y.max(0) as u32;
     let rx1 = rect.right().min(width as i32).max(0) as u32;
     let ry1 = rect.bottom().min(height as i32).max(0) as u32;
-    match shape.effect {
+    match shape.effect.scaled_for(shape.rect_px) {
         RedactEffect::Blackout => None,
         RedactEffect::Pixelate { block_px } => {
             let b = block_px.max(1);
@@ -177,7 +202,7 @@ impl Compositor {
                 continue;
             };
             let mask = shape.mask.as_ref();
-            match shape.effect {
+            match shape.effect.scaled_for(shape.rect_px) {
                 RedactEffect::Blackout => {
                     apply_blackout(frame, effective, mask, coverage.as_mut());
                 }
@@ -688,6 +713,65 @@ mod tests {
         assert!(
             edge < interior,
             "feathered edge ({edge}) should be softer than interior ({interior})"
+        );
+    }
+
+    #[test]
+    fn effect_strength_scales_with_shape_size() {
+        let small = PixelRect::new(0, 0, 40, 60).unwrap();
+        let big = PixelRect::new(0, 0, 400, 500).unwrap();
+        let blur = RedactEffect::Blur { radius_px: 24 };
+        assert_eq!(blur.scaled_for(small), blur, "small shapes keep the base");
+        assert_eq!(
+            blur.scaled_for(big),
+            RedactEffect::Blur { radius_px: 80 },
+            "big shapes blur in proportion"
+        );
+        let pix = RedactEffect::Pixelate { block_px: 24 };
+        assert_eq!(pix.scaled_for(small), pix);
+        assert_eq!(
+            pix.scaled_for(big),
+            RedactEffect::Pixelate { block_px: 50 },
+            "at most 8 blocks across"
+        );
+        assert_eq!(
+            RedactEffect::Blackout.scaled_for(big),
+            RedactEffect::Blackout
+        );
+    }
+
+    #[test]
+    fn large_face_is_blurred_beyond_recognition() {
+        // A 400x400 high-frequency pattern (stand-in for facial detail):
+        // after redaction almost no local contrast may remain.
+        let (w, h) = (500u32, 500u32);
+        let mut data = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x / 6 + y / 6) % 2 == 0 { 230 } else { 20 };
+                let o = ((y * w + x) * 3) as usize;
+                data[o..o + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        let shape = ResolvedShape {
+            rect_px: PixelRect::new(50, 50, 400, 400).unwrap(),
+            mask: None,
+            effect: RedactEffect::Blur { radius_px: 24 },
+        };
+        let mut buf = FrameBuf::new(&mut data, w, h);
+        Compositor::new().apply(&mut buf, &[shape]);
+        let (mut lo, mut hi) = (255u8, 0u8);
+        for y in 150..350u32 {
+            for x in 150..350u32 {
+                let v = data[((y * w + x) * 3) as usize];
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        assert!(
+            hi - lo < 8,
+            "residual contrast {} inside the shape",
+            hi - lo
         );
     }
 }

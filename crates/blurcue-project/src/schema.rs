@@ -17,7 +17,7 @@ use crate::{ProjectError, ProjectResult};
 pub const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 1;
 
 /// Current on-disk schema version written by `create` and targeted by `open`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Schema DDL, embedded at compile time.
 pub(crate) const INITIAL_SQL: &str = include_str!(concat!(
@@ -35,7 +35,14 @@ pub(crate) struct Migration {
 
 /// Ordered forward migrations from `MIN_SUPPORTED_SCHEMA_VERSION` to
 /// `SCHEMA_VERSION`. Append new steps here when bumping `SCHEMA_VERSION`.
-pub(crate) const MIGRATIONS: &[Migration] = &[];
+pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
+    from: 1,
+    to: 2,
+    sql: include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/schema/002_edit_mask_blobs.sql"
+    )),
+}];
 
 /// Path for the pre-migration backup copy written before upgrading a document.
 fn backup_path_for(path: &Path, from_version: i64) -> PathBuf {

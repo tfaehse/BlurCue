@@ -20,7 +20,7 @@ use blurcue_media::SourceReader;
 use blurcue_project::snapshot::Snapshot;
 
 use crate::EngineError;
-use crate::compositor::{Compositor, RedactEffect};
+use crate::compositor::Compositor;
 use crate::pipeline::render::{effect_for_display_height, shapes_for_frame, snapshot_display_size};
 use crate::settings::Settings;
 
@@ -164,39 +164,7 @@ impl PreviewSession {
         if resolved.shapes.is_empty() {
             return Ok(raw);
         }
-        let resolved_shapes: Vec<crate::compositor::ResolvedShape> = resolved
-            .shapes
-            .iter()
-            .filter_map(|s| {
-                Some(crate::compositor::ResolvedShape {
-                    rect_px: blurcue_domain::PixelRect::new(
-                        s.rect_px.0,
-                        s.rect_px.1,
-                        s.rect_px.2,
-                        s.rect_px.3,
-                    )
-                    .ok()?,
-                    mask: s.mask.as_ref().and_then(|(b, _w, _h, data)| {
-                        Some(
-                            blurcue_domain::RoiMask::new(
-                                blurcue_domain::PixelRect::new(b.0, b.1, b.2, b.3).ok()?,
-                                data.clone(),
-                            )
-                            .expect("validated mask from project store"),
-                        )
-                    }),
-                    effect: match s.effect {
-                        crate::pipeline::EffectForRender::Blur { radius_px } => {
-                            RedactEffect::Blur { radius_px }
-                        }
-                        crate::pipeline::EffectForRender::Pixelate { block_px } => {
-                            RedactEffect::Pixelate { block_px }
-                        }
-                        crate::pipeline::EffectForRender::Blackout => RedactEffect::Blackout,
-                    },
-                })
-            })
-            .collect();
+        let resolved_shapes = crate::pipeline::render::resolve_shapes(resolved.shapes);
         {
             let mut buf = crate::compositor::FrameBuf::new(&mut raw.pixels, raw.width, raw.height);
             self.compositor.apply(&mut buf, &resolved_shapes);

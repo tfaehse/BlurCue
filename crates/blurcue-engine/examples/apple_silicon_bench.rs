@@ -701,6 +701,7 @@ fn combined_memory_workload(
                 rect_px: d.rect.grow(0.05).to_pixel(frame.0, frame.1),
                 mask: None,
                 effect: blurcue_engine::compositor::RedactEffect::Blackout,
+                outline: blurcue_engine::compositor::Outline::Rect,
             })
             .collect::<Vec<_>>();
         let mut buf = blurcue_engine::compositor::FrameBuf::new(&mut pixels, frame.0, frame.1);

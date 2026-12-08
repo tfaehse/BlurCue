@@ -86,6 +86,7 @@ enabled = true
 
 [render]
 effect = "blur"           # blur | pixelate | blackout
+shape = "auto"            # auto (ellipses for faces, rectangles otherwise) | rectangle | ellipse
 blur_radius_px = 24       # at 1080p reference height, scaled by display height
 pixelate_block_px = 24
 review_overlays_default = true

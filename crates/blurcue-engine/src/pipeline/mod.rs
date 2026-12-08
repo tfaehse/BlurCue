@@ -193,6 +193,8 @@ pub struct ShapeForRender {
     /// Optional accepted mask for this frame.
     pub mask: Option<MaskPayload>,
     pub effect: EffectForRender,
+    /// Box outline (rectangle or ellipse); ignored when `mask` is set.
+    pub outline: crate::compositor::Outline,
 }
 
 /// Serializable effect choice for the render handoff.

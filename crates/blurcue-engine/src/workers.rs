@@ -229,7 +229,13 @@ fn mask_worker(
                     continue;
                 }
                 let started = Instant::now();
-                let result = probe_with_warm_session(&mut session, &mut frames, &request, device);
+                let result = probe_with_warm_session(&mut session, &mut frames, &request, device)
+                    .and_then(|candidate| {
+                        candidate
+                            .check_centre(&request)
+                            .map(|()| candidate)
+                            .map_err(EngineError::Job)
+                    });
                 let out = result.and_then(|candidate| match candidate.tight_snap_box() {
                     Some(rect) if plausible_snap(&request.rect, &rect) => Ok(SnapBox {
                         rect,
@@ -260,7 +266,13 @@ fn mask_worker(
                     let _ = respond.send(Err(EngineError::Cancelled));
                     continue;
                 }
-                let result = probe_with_warm_session(&mut session, &mut frames, &request, device);
+                let result = probe_with_warm_session(&mut session, &mut frames, &request, device)
+                    .and_then(|candidate| {
+                        candidate
+                            .check_centre(&request)
+                            .map(|()| candidate)
+                            .map_err(EngineError::Job)
+                    });
                 let _ = respond.send(result);
             }
         }

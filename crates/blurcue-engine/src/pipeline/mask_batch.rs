@@ -121,6 +121,8 @@ impl ReusableMask {
 struct PendingRow {
     track: TrackId,
     rect: NormalizedRect,
+    /// Face/plate: box + centre prompt and the centre-coverage check.
+    centre_point: bool,
 }
 
 /// Refine every unmasked box observation in the document at its head
@@ -163,7 +165,11 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
     let source_id = SourceId(1);
     let mut rows: BTreeMap<u32, Vec<PendingRow>> = BTreeMap::new();
     let mut boxes_total = 0u64;
+    let classes = doc_session.class_map()?;
     for track in doc_session.tracks()? {
+        let centre_point = classes
+            .name(track.class)
+            .is_some_and(crate::pipeline::mask::centre_point_for_class);
         for obs in doc_session.observations_for_track(track.id)? {
             if obs.mask.is_some() {
                 continue;
@@ -171,6 +177,7 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
             rows.entry(obs.frame.index.0).or_default().push(PendingRow {
                 track: track.id,
                 rect: obs.rect,
+                centre_point,
             });
             boxes_total += 1;
         }
@@ -285,9 +292,18 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
                 source_height: binding.coded_height,
                 device,
                 project: Some(project_path.to_path_buf()),
+                centre_point: row.centre_point,
             };
             let mask = match refiner.refine(&request, &view) {
-                Ok(candidate) if !candidate.is_empty() => candidate.to_roi_mask(),
+                Ok(candidate) if !candidate.is_empty() => match candidate.check_centre(&request) {
+                    Ok(()) => candidate.to_roi_mask(),
+                    Err(why) => {
+                        // An applied mask REPLACES box redaction: a mask that
+                        // misses the face (hair only) would leave it visible.
+                        log::info!("batch mask: track {} frame {index}: {why}", row.track.0);
+                        None
+                    }
+                },
                 Ok(_) => None,
                 Err(e) => {
                     log::info!(

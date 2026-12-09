@@ -33,6 +33,19 @@ pub const SEGMENTATION_PACK_REVISION: &str = "efficientvit-sam-l0-onnx-v1";
 /// a seek or geometry change can never reuse a stale embedding.
 pub type EmbeddingKey = u64;
 
+/// How a box is posed to the decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxPrompt {
+    /// The box alone (two corner points).
+    Box,
+    /// The box plus a positive point at its centre. On low-contrast objects
+    /// a box alone is ambiguous — on a blurry face the decoder can segment
+    /// the darker, sharper hair around it and leave the face uncovered. The
+    /// point says the middle belongs to the object; use it where that holds
+    /// (faces, plates), not where the centre may be background (bicycles).
+    BoxWithCentre,
+}
+
 /// One frame's encoder output (`1 × 256 × 64 × 64` float32).
 pub struct FrameEmbedding {
     pub data: Vec<f32>,
@@ -319,12 +332,32 @@ impl EfficientSam {
         view: &PixelView,
         box_px: &PixelBox,
     ) -> InferenceResult<MaskOutput> {
+        self.mask_for_prompt(key, view, box_px, BoxPrompt::Box)
+    }
+
+    /// Decode a box prompt (optionally with a positive point at the box
+    /// centre, see [`BoxPrompt`]) into mask logits.
+    pub fn mask_for_prompt(
+        &mut self,
+        key: EmbeddingKey,
+        view: &PixelView,
+        box_px: &PixelBox,
+        prompt: BoxPrompt,
+    ) -> InferenceResult<MaskOutput> {
         let embedding = self.embed(key, view)?;
         let (prepadded_w, prepadded_h) = prepadded_extent(view.width, view.height);
         let (coords, labels) =
             box_prompt_points(box_px, prepadded_w, prepadded_h, view.width, view.height);
-        let coords_t = Tensor::from_array(([1usize, 2usize, 2usize], coords.to_vec()))?;
-        let labels_t = Tensor::from_array(([1usize, 2usize], labels.to_vec()))?;
+        let mut coords = coords.to_vec();
+        let mut labels = labels.to_vec();
+        if prompt == BoxPrompt::BoxWithCentre {
+            coords
+                .extend_from_slice(&[(coords[0] + coords[2]) * 0.5, (coords[1] + coords[3]) * 0.5]);
+            labels.push(1.0);
+        }
+        let n = labels.len();
+        let coords_t = Tensor::from_array(([1usize, n, 2usize], coords))?;
+        let labels_t = Tensor::from_array(([1usize, n], labels))?;
         let emb_t = ort::value::TensorRef::from_array_view((
             [1usize, 256, EMBED_GRID as usize, EMBED_GRID as usize],
             embedding.data.as_slice(),

@@ -497,6 +497,22 @@ impl EngineRuntime {
         }
     }
 
+    /// Whether mask probes for `track` pose a centre point (faces and plates;
+    /// see `centre_point_for_class`).
+    fn track_takes_centre_point(&self, track: TrackId) -> BridgeResult<bool> {
+        let session = self.session()?;
+        let classes = session.class_map().map_err(map_engine_err)?;
+        let class = session
+            .tracks()
+            .map_err(map_engine_err)?
+            .into_iter()
+            .find(|t| t.id == track)
+            .map(|t| t.class);
+        Ok(class
+            .and_then(|c| classes.name(c))
+            .is_some_and(crate::pipeline::mask::centre_point_for_class))
+    }
+
     fn session(&self) -> BridgeResult<&EditorSession> {
         self.session.as_ref().ok_or(BridgeError::NoProject)
     }
@@ -760,6 +776,7 @@ fn snap_request(
     info: &ProjectInfo,
     frame: FrameKey,
     rect: NormalizedRect,
+    centre_point: bool,
 ) -> crate::pipeline::mask::MaskRefineRequest {
     crate::pipeline::mask::MaskRefineRequest {
         source: info.source.path.clone(),
@@ -771,6 +788,7 @@ fn snap_request(
         source_height: info.source.display_height,
         device: crate::DeviceChoice::Auto,
         project: Some(info.path.clone()),
+        centre_point,
     }
 }
 
@@ -1779,7 +1797,7 @@ impl EngineRuntime {
     ) -> BridgeResult<u64> {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let base = self.session()?.head_revision().map_err(map_engine_err)?;
-        let request = snap_request(&info, frame, rect);
+        let request = snap_request(&info, frame, rect, self.track_takes_centre_point(track)?);
         let id = self.allocate_job();
         let cancel = self.jobs[&id].cancel.clone();
         let tx = self.jobs[&id].tx.clone();
@@ -1863,7 +1881,7 @@ impl EngineRuntime {
     ) -> BridgeResult<u64> {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let base = self.session()?.head_revision().map_err(map_engine_err)?;
-        let request = snap_request(&info, frame, rect);
+        let request = snap_request(&info, frame, rect, self.track_takes_centre_point(track)?);
         let id = self.allocate_job();
         let cancel = self.jobs[&id].cancel.clone();
         let tx = self.jobs[&id].tx.clone();

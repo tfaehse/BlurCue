@@ -45,7 +45,22 @@ pub struct MaskRefineRequest {
     /// lets the frame fetch seek straight to the right keyframe. `None`
     /// still works, but seeks deep into a clip then decode from the start.
     pub project: Option<std::path::PathBuf>,
+    /// Pose the box with a positive point at its centre (see
+    /// [`centre_point_for_class`]); also enables the centre-coverage check.
+    pub centre_point: bool,
 }
+
+/// Classes whose box centre lies on the object itself, so a prompt point
+/// there is safe (and fixes hair-only masks on blurry faces). Not bicycles
+/// or similar, whose box centre can be background.
+pub fn centre_point_for_class(class: &str) -> bool {
+    matches!(class, "face" | "plate")
+}
+
+/// A face or plate mask must cover at least this much of the middle of its
+/// box (the central half in each dimension); less means the mask found
+/// something around the object (hair around a face) and the box is kept.
+pub const MIN_CENTRE_COVERAGE: f32 = 0.5;
 
 /// A decoded, thresholded mask candidate in frame pixel space.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +121,53 @@ impl MaskCandidate {
 
     /// The snap result: the mask's tight bounds in normalized display space
     /// (a tighter box — never a mask). None when the mask is empty.
+    /// Fraction of the central half of `rect` (normalized display space)
+    /// that the mask covers.
+    pub fn centre_coverage(&self, rect: &NormalizedRect) -> f32 {
+        let (fw, fh) = (self.frame_width as f32, self.frame_height as f32);
+        let x0 = ((rect.x + rect.w * 0.25) * fw).floor().max(0.0) as i64;
+        let y0 = ((rect.y + rect.h * 0.25) * fh).floor().max(0.0) as i64;
+        let x1 = ((rect.x + rect.w * 0.75) * fw).ceil().min(fw) as i64;
+        let y1 = ((rect.y + rect.h * 0.75) * fh).ceil().min(fh) as i64;
+        let (mut total, mut set) = (0u64, 0u64);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                total += 1;
+                let (mx, my) = (x - self.roi_x as i64, y - self.roi_y as i64);
+                if mx >= 0
+                    && my >= 0
+                    && (mx as u32) < self.width
+                    && (my as u32) < self.height
+                    && self.data[(my as u32 * self.width + mx as u32) as usize]
+                {
+                    set += 1;
+                }
+            }
+        }
+        if total == 0 {
+            1.0
+        } else {
+            set as f32 / total as f32
+        }
+    }
+
+    /// Whether this candidate is acceptable for `request`: a centre-point
+    /// (face/plate) mask must cover the middle of its box. Err explains why
+    /// the box is kept instead.
+    pub fn check_centre(&self, request: &MaskRefineRequest) -> Result<(), String> {
+        if !request.centre_point {
+            return Ok(());
+        }
+        let cov = self.centre_coverage(&request.rect);
+        if cov < MIN_CENTRE_COVERAGE {
+            return Err(format!(
+                "mask leaves the middle of the box uncovered ({:.0}% covered) — keeping the box",
+                cov * 100.0
+            ));
+        }
+        Ok(())
+    }
+
     pub fn tight_snap_box(&self) -> Option<NormalizedRect> {
         if self.is_empty() || self.frame_width == 0 || self.frame_height == 0 {
             return None;
@@ -343,7 +405,16 @@ pub fn probe_mask_in_view(
         crop_key,
     );
     let out = session
-        .mask_for_box(key, &encode_view, &prompt_box)
+        .mask_for_prompt(
+            key,
+            &encode_view,
+            &prompt_box,
+            if request.centre_point {
+                blurcue_inference::segmentation::BoxPrompt::BoxWithCentre
+            } else {
+                blurcue_inference::segmentation::BoxPrompt::Box
+            },
+        )
         .map_err(EngineError::from)?;
 
     // ROI: the box grown slightly so the mask's soft edge is represented,
@@ -575,5 +646,47 @@ mod tests {
         // A candidate that drifted a full prompt-size away: rejected.
         let moved = NormalizedRect::new(0.525, 0.5, 0.02, 0.01).unwrap();
         assert!(!plausible_snap(&drawn, &moved));
+    }
+
+    fn request_for(rect: NormalizedRect, centre_point: bool) -> MaskRefineRequest {
+        MaskRefineRequest {
+            source: "clip.mp4".into(),
+            fingerprint: "fp".into(),
+            frame: blurcue_domain::FrameIndex(0),
+            rect,
+            orientation: Orientation::Deg0,
+            source_width: 60,
+            source_height: 50,
+            device: DeviceChoice::Cpu,
+            project: None,
+            centre_point,
+        }
+    }
+
+    #[test]
+    fn centre_point_classes() {
+        assert!(centre_point_for_class("face"));
+        assert!(centre_point_for_class("plate"));
+        for other in ["bicycle", "person", "vehicle", ""] {
+            assert!(!centre_point_for_class(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_mask_around_the_middle_of_a_face_box_is_rejected() {
+        // ROI (40,30) 20x20 in a 60x50 frame; the box is exactly the ROI.
+        let rect = NormalizedRect::new(40.0 / 60.0, 30.0 / 50.0, 20.0 / 60.0, 20.0 / 50.0).unwrap();
+        let ring = candidate(20, 20, |x, y| {
+            !(4..16).contains(&x) || !(4..16).contains(&y)
+        });
+        let full = candidate(20, 20, |_, _| true);
+        assert!(ring.centre_coverage(&rect) < 0.05);
+        assert!((full.centre_coverage(&rect) - 1.0).abs() < 1e-6);
+        // Faces/plates: hair-only masks keep the box; good masks pass.
+        let why = ring.check_centre(&request_for(rect, true)).unwrap_err();
+        assert!(why.contains("keeping the box"), "{why}");
+        assert!(full.check_centre(&request_for(rect, true)).is_ok());
+        // Other classes are not judged by their centre.
+        assert!(ring.check_centre(&request_for(rect, false)).is_ok());
     }
 }

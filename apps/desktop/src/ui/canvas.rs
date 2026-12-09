@@ -356,6 +356,8 @@ pub struct CanvasData<'a> {
     /// SAM snap preview: the mask-tight rectangle drawn as a dashed overlay
     /// while the user decides to accept or discard the adjustment.
     pub snap_preview: Option<NormalizedRect>,
+    /// Suggested burned-in text regions, outlined while the user decides.
+    pub overlay_suggestions: &'a [NormalizedRect],
     /// Refine-to-mask preview: the ACTUAL candidate silhouette rendered over
     /// the video while the user decides (texture carries the alpha).
     pub mask_overlay: Option<MaskSilhouette<'a>>,
@@ -381,6 +383,7 @@ impl Default for CanvasData<'static> {
             texture: None,
             preview_unavailable: false,
             snap_preview: None,
+            overlay_suggestions: &[],
             mask_overlay: None,
         }
     }
@@ -588,14 +591,15 @@ pub fn show(
     }
     if let Some(ctx_track) = state.context_track {
         response.context_menu(|ui| {
-            let label = data
+            let class_name = data
                 .observations
                 .iter()
                 .find(|(t, ..)| *t == ctx_track)
-                .map(|(_, cid, ..)| {
-                    format_track_label(data.class_map.name(*cid).unwrap_or("object"), ctx_track)
-                })
+                .map(|(_, cid, ..)| data.class_map.name(*cid).unwrap_or("object"));
+            let label = class_name
+                .map(|name| format_track_label(name, ctx_track))
                 .unwrap_or_else(|| format!("Object #{}", ctx_track.0));
+            let takes_masks = class_name.is_none_or(blurcue_engine::overlay::class_takes_masks);
             ui.label(tokens::medium_at(label, tokens::TEXT_META));
             ui.separator();
             let mut pick =
@@ -621,7 +625,9 @@ pub fn show(
                 CanvasContextCmd::KeepUnblurred,
             );
             ui.separator();
-            pick(ui, "Refine to mask", "M", CanvasContextCmd::RefineMask);
+            if takes_masks {
+                pick(ui, "Refine to mask", "M", CanvasContextCmd::RefineMask);
+            }
             pick(ui, "Track forward", "T", CanvasContextCmd::TrackForward);
             pick(ui, "Track backward", "⇧T", CanvasContextCmd::TrackBackward);
             ui.separator();
@@ -843,6 +849,29 @@ pub fn show(
             &painter,
             chip_pos,
             "Mask snap: accept or discard",
+            tokens::ORIGIN_RECOVERED,
+        );
+    }
+
+    // Burned-in text suggestions: dashed outlines with a numbered chip.
+    for (i, region) in data.overlay_suggestions.iter().enumerate() {
+        let screen = norm_rect_to_screen(*region, draw_rect);
+        draw_dashed_rect(&painter, screen, tokens::ORIGIN_RECOVERED, 2.0);
+        let chip_pos = Pos2::new(
+            screen.left().clamp(
+                available.left() + 8.0,
+                (available.right() - 184.0).max(available.left() + 8.0),
+            ),
+            if screen.top() > available.top() + 32.0 {
+                screen.top() - 24.0
+            } else {
+                screen.bottom() + 4.0
+            },
+        );
+        draw_chip(
+            &painter,
+            chip_pos,
+            &format!("Burned-in text {}", i + 1),
             tokens::ORIGIN_RECOVERED,
         );
     }

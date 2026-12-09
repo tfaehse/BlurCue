@@ -83,6 +83,16 @@ impl EditorSession {
         Ok(self.doc.head_revision()?)
     }
 
+    /// See [`ProjectDocument::ensure_class`].
+    pub fn ensure_class(&mut self, name: &str) -> Result<blurcue_domain::ClassId, EngineError> {
+        Ok(self.doc.ensure_class(name)?)
+    }
+
+    /// See [`ProjectDocument::next_track_id`].
+    pub fn next_track_id(&self) -> Result<blurcue_domain::TrackId, EngineError> {
+        Ok(self.doc.next_track_id()?)
+    }
+
     pub fn class_map(&self) -> Result<ClassMap, EngineError> {
         Ok(self.doc.class_map()?)
     }

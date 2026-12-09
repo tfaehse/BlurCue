@@ -43,6 +43,12 @@ fn main() {
         // struct layouts (see module docs above).
         emit_cfgs(None, None, None);
         write_empty_abi_check();
+        // Headers: an explicit include dir, else the `include` sibling of the
+        // lib dir (the vcpkg `installed/<triplet>` layout).
+        let include = std::env::var("BLURCUE_FFMPEG_INCLUDE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::Path::new(&dir).join("..").join("include"));
+        compile_hwdec_shim(&[include]);
         return;
     }
 
@@ -95,6 +101,7 @@ fn main() {
             versions.get("libavformat").copied(),
         );
         generate_abi_check(&include_paths);
+        compile_hwdec_shim(&include_paths);
         return;
     }
 
@@ -104,6 +111,21 @@ fn main() {
     // Unversioned fallback: assume the newest layouts (see module docs).
     emit_cfgs(None, None, None);
     write_empty_abi_check();
+    compile_hwdec_shim(&[]);
+}
+
+/// Compile `src/hwdec.c`, the hardware-decode shim that touches libav struct
+/// fields the hand-written FFI does not mirror. A missing FFmpeg header is a
+/// hard build error: the decoder depends on it.
+fn compile_hwdec_shim(include_paths: &[std::path::PathBuf]) {
+    println!("cargo:rerun-if-changed=src/hwdec.c");
+    println!("cargo:rerun-if-env-changed=BLURCUE_FFMPEG_INCLUDE_DIR");
+    let mut build = cc::Build::new();
+    build.file("src/hwdec.c").warnings(true);
+    for inc in include_paths {
+        build.include(inc);
+    }
+    build.compile("blurcue_hwdec");
 }
 
 fn write_empty_abi_check() {
@@ -200,6 +222,7 @@ int main(void) {
     CHECK_CONST(AVERROR_EOF, AVERROR_EOF);
     CHECK_CONST(AVERROR_EAGAIN, AVERROR(EAGAIN));
     CHECK_CONST(AV_CODEC_ID_H264, AV_CODEC_ID_H264);
+    CHECK_CONST(AV_CODEC_ID_HEVC, AV_CODEC_ID_HEVC);
     CHECK_CONST(AV_PKT_DATA_DISPLAYMATRIX, AV_PKT_DATA_DISPLAYMATRIX);
     CHECK_CONST(AV_DISPOSITION_ATTACHED_PIC, AV_DISPOSITION_ATTACHED_PIC);
     return 0;

@@ -17,6 +17,8 @@ hex = { workspace = true }
 
 [build-dependencies]
 pkg-config = "0.3"
+# Compiles src/hwdec.c (hardware-decode shim) against the FFmpeg headers.
+cc = "1"
 
 [dev-dependencies]
 # Integration tests synthesize fixtures with the ffmpeg CLI when available.

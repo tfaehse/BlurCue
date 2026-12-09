@@ -687,6 +687,7 @@ name = "blurcue-media"
 version = "0.5.0"
 dependencies = [
  "blurcue-domain",
+ "cc",
  "hex",
  "log",
  "pkg-config",

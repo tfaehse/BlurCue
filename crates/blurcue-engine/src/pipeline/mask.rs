@@ -41,6 +41,10 @@ pub struct MaskRefineRequest {
     pub source_width: u32,
     pub source_height: u32,
     pub device: DeviceChoice,
+    /// The project the request belongs to: its stored presentation index
+    /// lets the frame fetch seek straight to the right keyframe. `None`
+    /// still works, but seeks deep into a clip then decode from the start.
+    pub project: Option<std::path::PathBuf>,
 }
 
 /// A decoded, thresholded mask candidate in frame pixel space.
@@ -142,38 +146,149 @@ impl MaskCandidate {
     }
 }
 
+/// A frame for a mask probe: shared from the canvas preview, or decoded.
+pub enum MaskFrame {
+    Shared(std::sync::Arc<crate::preview::PreviewPixels>),
+    Decoded(blurcue_media::DecodedVideoFrame),
+}
+
+impl MaskFrame {
+    pub fn view(&self) -> PixelView<'_> {
+        match self {
+            MaskFrame::Shared(px) => PixelView::new(&px.pixels, px.width, px.height, px.stride),
+            MaskFrame::Decoded(f) => PixelView::new(
+                f.pixels.as_slice(),
+                f.pixels.width(),
+                f.pixels.height(),
+                f.pixels.stride(),
+            ),
+        }
+    }
+}
+
+/// Where mask probes get their frames, kept warm across requests (one per
+/// mask worker):
+/// 1. the frame the canvas preview just decoded, when the request targets
+///    it (the common case: masking the frame on screen) — no decode at all;
+/// 2. otherwise a reader kept open per source with the project's stored
+///    presentation index preloaded, so a seek lands on the right keyframe
+///    instead of decoding forward from the start of the video.
+#[derive(Default)]
+pub struct MaskFrameSource {
+    shared: Option<crate::frame_share::RecentRawFrame>,
+    reader: Option<WarmReader>,
+}
+
+struct WarmReader {
+    source: std::path::PathBuf,
+    project: Option<std::path::PathBuf>,
+    reader: SourceReader,
+    /// Frames of the stored index preloaded into `reader`.
+    preloaded: usize,
+}
+
+impl MaskFrameSource {
+    pub fn new(shared: Option<crate::frame_share::RecentRawFrame>) -> Self {
+        Self {
+            shared,
+            reader: None,
+        }
+    }
+
+    /// Drop the open reader (project switch).
+    pub fn reset(&mut self) {
+        self.reader = None;
+    }
+
+    pub fn fetch(&mut self, request: &MaskRefineRequest) -> Result<MaskFrame, EngineError> {
+        if let Some(px) = self
+            .shared
+            .as_ref()
+            .and_then(|s| s.get(&request.fingerprint, request.frame.0))
+            .filter(|px| px.width == request.source_width && px.height == request.source_height)
+        {
+            return Ok(MaskFrame::Shared(px));
+        }
+        let stale = self
+            .reader
+            .as_ref()
+            .is_none_or(|w| w.source != request.source || w.project != request.project);
+        if stale {
+            let mut reader = SourceReader::open(&request.source)?;
+            let preloaded = request.project.as_deref().map_or(0, |p| {
+                crate::media_index::preload_stored_index(p, &mut reader)
+            });
+            self.reader = Some(WarmReader {
+                source: request.source.clone(),
+                project: request.project.clone(),
+                reader,
+                preloaded,
+            });
+        }
+        let warm = self.reader.as_mut().expect("opened above");
+        // The index is persisted shortly after a video is opened: pick it up
+        // once it exists (or grows) instead of decoding from the start.
+        if warm.preloaded <= request.frame.0 as usize
+            && let Some(project) = &warm.project
+        {
+            warm.preloaded = crate::media_index::preload_stored_index(project, &mut warm.reader);
+        }
+        warm.reader.seek_presentation(request.frame)?;
+        match warm.reader.next_video()? {
+            Some(frame) if frame.index == request.frame => Ok(MaskFrame::Decoded(frame)),
+            _ => {
+                // Never probe a different frame than requested.
+                self.reader = None;
+                Err(EngineError::Media(
+                    blurcue_media::MediaError::UnsupportedInput("frame missing".into()),
+                ))
+            }
+        }
+    }
+}
+
 /// Probe the mask for the box with a caller-owned session (a warm worker's
-/// session: the embedding cache persists across prompts). The embedding is
-/// keyed by source identity + frame + transform + ACTUAL CROP, so repeated
-/// prompts on the same frame — including different boxes on the same crop —
-/// reuse it.
+/// session: the embedding cache persists across prompts) and frame source.
+/// The embedding is keyed by source identity + frame + transform + ACTUAL
+/// CROP, so repeated prompts on the same frame — including different boxes
+/// on the same crop — reuse it.
 ///
 /// Small box prompts crop the ORIGINAL frame with context BEFORE encoding:
 /// a 26-pixel plate inside a full 2560-wide frame is a few pixels in the
 /// encoder's 512-grid (nothing to segment), while the same plate inside a
 /// 192-pixel crop fills a healthy fraction of the grid. Large prompts keep
 /// the full-frame embedding (one encode reused across boxes).
-pub fn probe_mask(
+pub fn probe_mask_with(
     session: &mut EfficientSam,
+    frames: &mut MaskFrameSource,
     request: &MaskRefineRequest,
 ) -> Result<MaskCandidate, EngineError> {
     let started = Instant::now();
-    let mut reader = SourceReader::open(&request.source)?;
-    reader.seek_presentation(request.frame)?;
-    let Some(frame) = reader.next_video()? else {
-        return Err(EngineError::Media(
-            blurcue_media::MediaError::UnsupportedInput("frame missing".into()),
-        ));
-    };
-    let width = frame.pixels.width();
-    let height = frame.pixels.height();
-    let stride = frame.pixels.width() * 3;
-    let view = PixelView::new(frame.pixels.as_slice(), width, height, stride);
-    let candidate = probe_mask_in_view(session, request, &view)?;
+    let frame = frames.fetch(request)?;
+    let fetch_ms = started.elapsed().as_millis();
+    let candidate = probe_mask_in_view(session, request, &frame.view())?;
+    log::debug!(
+        "mask probe frame {}: fetch {fetch_ms} ms ({}), total {} ms",
+        request.frame.0,
+        if matches!(frame, MaskFrame::Shared(_)) {
+            "shared from preview"
+        } else {
+            "decoded"
+        },
+        started.elapsed().as_millis()
+    );
     Ok(MaskCandidate {
         inference_ms: started.elapsed().as_millis() as u64,
         ..candidate
     })
+}
+
+/// One-off [`probe_mask_with`] with a fresh frame source.
+pub fn probe_mask(
+    session: &mut EfficientSam,
+    request: &MaskRefineRequest,
+) -> Result<MaskCandidate, EngineError> {
+    probe_mask_with(session, &mut MaskFrameSource::new(None), request)
 }
 
 /// The probe body over an ALREADY-DECODED frame: shared by the one-off

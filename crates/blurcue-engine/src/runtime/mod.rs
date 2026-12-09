@@ -297,6 +297,9 @@ pub struct EngineRuntime {
     /// across snaps/walks/refines; embeddings cached per frame). Reset on
     /// project switch and pack import.
     workers: crate::workers::Workers,
+    /// The raw frame on screen, published by the canvas preview for the
+    /// mask worker (masking the shown frame needs no second decode).
+    shared_frames: crate::frame_share::RecentRawFrame,
     /// Image worker for the open document (None: no image path; the UI
     /// shows an explicit unavailable state).
     img_worker: Option<ImageWorker>,
@@ -467,10 +470,15 @@ impl EngineRuntime {
         });
         // Saved app defaults survive restarts (persisted on every Save).
         let settings = load_saved_settings();
+        let shared_frames = crate::frame_share::RecentRawFrame::default();
         Self {
             session: None,
             info: None,
-            workers: crate::workers::Workers::spawn(crate::DeviceChoice::Auto),
+            workers: crate::workers::Workers::spawn(
+                crate::DeviceChoice::Auto,
+                shared_frames.clone(),
+            ),
+            shared_frames,
             img_worker: None,
             img_tx,
             img_rx,
@@ -517,8 +525,10 @@ impl EngineRuntime {
             return;
         };
         let settings = settings_to_engine(&self.settings);
+        self.shared_frames.clear();
         match crate::preview::PreviewSession::open(&path, settings.clone()) {
-            Ok(preview) => {
+            Ok(mut preview) => {
+                preview.share_raw_frames(self.shared_frames.clone());
                 self.img_worker = Some(ImageWorker::start(
                     path,
                     preview,
@@ -760,6 +770,7 @@ fn snap_request(
         source_width: info.source.display_width,
         source_height: info.source.display_height,
         device: crate::DeviceChoice::Auto,
+        project: Some(info.path.clone()),
     }
 }
 

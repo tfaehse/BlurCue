@@ -196,6 +196,7 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
     >(DECODE_AHEAD);
     let decode_cancel = cancel.clone();
     let source_path = binding.path.clone();
+    let index_project = project_path.to_path_buf();
     let decoder = std::thread::spawn(move || {
         let mut reader = match SourceReader::open(&source_path) {
             Ok(r) => r,
@@ -204,6 +205,9 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
                 return;
             }
         };
+        // Long gaps between masked frames then seek to the right keyframe
+        // instead of decoding everything in between.
+        crate::media_index::preload_stored_index(&index_project, &mut reader);
         for index in needed {
             if decode_cancel.is_cancelled() {
                 return;
@@ -280,6 +284,7 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
                 source_width: binding.coded_width,
                 source_height: binding.coded_height,
                 device,
+                project: Some(project_path.to_path_buf()),
             };
             let mask = match refiner.refine(&request, &view) {
                 Ok(candidate) if !candidate.is_empty() => candidate.to_roi_mask(),

@@ -210,6 +210,133 @@ impl BlurCueApp {
         }
     }
 
+    /// Burned-in text suggestions (dashcam date / speed / GPS): the regions
+    /// are outlined on the video; Redact applies the ticked ones for the
+    /// whole clip as ONE undoable edit, Not now changes nothing.
+    pub(super) fn draw_overlay_dialog(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.overlay_preview.as_mut() else {
+            return;
+        };
+        let p = Palette::of(ctx);
+        let mut action: Option<bool> = None; // Some(true)=redact, Some(false)=dismiss
+        let mut open = true;
+        let n = preview.regions.len();
+        egui::Window::new("Burned-in text")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(tokens::medium_at(
+                    if n == 1 {
+                        "1 text overlay found".to_owned()
+                    } else {
+                        format!("{n} text overlays found")
+                    },
+                    tokens::TEXT_TITLE,
+                ));
+                ui.add_space(tokens::SPACE_S);
+                ui.add(
+                    egui::Label::new(tokens::meta(
+                        "Text that stays in place for the whole video, usually the camera's \
+                         date, time, speed or GPS position. Redacting adds one box per region \
+                         over every frame; you can undo it in one step.",
+                        &p,
+                    ))
+                    .wrap(),
+                );
+                ui.add_space(tokens::SPACE_S);
+                for (i, (rect, chosen)) in preview
+                    .regions
+                    .iter()
+                    .zip(preview.chosen.iter_mut())
+                    .enumerate()
+                {
+                    ui.checkbox(
+                        chosen,
+                        format!(
+                            "Region {} · {} · {:.0}% × {:.0}% of the frame",
+                            i + 1,
+                            describe_position(rect),
+                            rect.w * 100.0,
+                            rect.h * 100.0
+                        ),
+                    );
+                }
+                ui.add_space(tokens::SPACE_S);
+                let count = preview.chosen.iter().filter(|c| **c).count();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = tokens::SPACE_S;
+                    let label = match count {
+                        0 => "Redact".to_owned(),
+                        1 => "Redact 1 region".to_owned(),
+                        c => format!("Redact {c} regions"),
+                    };
+                    let redact = kit::button(ui, &label).style(kit::ButtonStyle::Primary);
+                    if ui
+                        .add_enabled_ui(count > 0, |ui| redact.ui(ui, &p))
+                        .inner
+                        .clicked()
+                    {
+                        action = Some(true);
+                    }
+                    if kit::button(ui, "Not now").ui(ui, &p).clicked() {
+                        action = Some(false);
+                    }
+                });
+            });
+        match action {
+            Some(true) => self.apply_overlay_preview(),
+            Some(false) => self.overlay_preview = None,
+            None => {}
+        }
+        if !open {
+            self.overlay_preview = None;
+        }
+    }
+
+    fn apply_overlay_preview(&mut self) {
+        let Some(preview) = self.overlay_preview.take() else {
+            return;
+        };
+        if self.project.as_ref().map(|p| p.document_id.as_str())
+            != Some(preview.document_id.as_str())
+        {
+            return;
+        }
+        let regions: Vec<NormalizedRect> = preview
+            .regions
+            .iter()
+            .zip(&preview.chosen)
+            .filter(|(_, c)| **c)
+            .map(|(r, _)| *r)
+            .collect();
+        let base = match self.bridge.head_revision() {
+            Ok(r) => r,
+            Err(e) => {
+                self.toast(format!("Could not redact: {e}"), ToastKind::Error);
+                return;
+            }
+        };
+        match self.bridge.redact_overlays(&regions, base) {
+            Ok(_) => {
+                self.autosave = Some(AutosaveMark { at: Instant::now() });
+                self.refresh();
+                self.toast(
+                    if regions.len() == 1 {
+                        "Burned-in text redacted for the whole video".to_owned()
+                    } else {
+                        format!(
+                            "{} burned-in text regions redacted for the whole video",
+                            regions.len()
+                        )
+                    },
+                    ToastKind::Info,
+                );
+            }
+            Err(e) => self.toast(format!("Could not redact: {e}"), ToastKind::Error),
+        }
+    }
+
     /// The ONE Settings page: draft edit with explicit Save (validated,
     /// committed to the bridge mirror) / Cancel / Escape. Opening snapshot
     /// the live mirror; a running job keeps its frozen start-time values.
@@ -818,5 +945,18 @@ impl BlurCueApp {
             Some(false) => self.quit_confirm = None,
             None => {}
         }
+    }
+}
+
+/// "top left", "bottom right", ... for a normalized region.
+fn describe_position(r: &NormalizedRect) -> &'static str {
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    match (cy < 0.5, cx < 1.0 / 3.0, cx > 2.0 / 3.0) {
+        (true, true, _) => "top left",
+        (true, _, true) => "top right",
+        (true, _, _) => "top",
+        (false, true, _) => "bottom left",
+        (false, _, true) => "bottom right",
+        (false, _, _) => "bottom",
     }
 }

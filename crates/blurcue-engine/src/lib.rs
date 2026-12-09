@@ -12,6 +12,7 @@ pub mod editor;
 pub mod frame_share;
 pub mod jobs;
 pub mod media_index;
+pub mod overlay;
 pub mod pipeline;
 pub mod preview;
 pub mod resources;

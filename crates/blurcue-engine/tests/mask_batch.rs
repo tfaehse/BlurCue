@@ -409,3 +409,60 @@ fn batch_mask_keeps_face_boxes_whose_mask_misses_the_face() {
     );
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn batch_mask_leaves_burned_in_text_as_boxes() {
+    let video = fixture();
+    let work = std::env::temp_dir().join(format!(
+        "blurcue-mask-batch-text-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&work).unwrap();
+    let project_path = work.join("text.blurcue");
+    let _ = std::fs::remove_file(&project_path);
+
+    let mut session = EditorSession::create(&project_path, source_binding(&video)).unwrap();
+    let times = blurcue_engine::media_index::build_presentation_times(
+        &video,
+        &mut |_, _| {},
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    session
+        .persist_presentation_times(SourceId(1), &times)
+        .unwrap();
+    // One ordinary box and one burned-in text region held over the clip.
+    let head = session.head_revision().unwrap();
+    let face = NormalizedRect::new(0.4, 0.4, 0.1, 0.1).unwrap();
+    let key = FrameKey::new(SourceId(1), FrameIndex(5));
+    session
+        .draw_manual_box(key, ClassId(3), face, head)
+        .expect("manual box");
+    let head = session.head_revision().unwrap();
+    let text = NormalizedRect::new(0.0, 0.0, 0.25, 0.09).unwrap();
+    let created = blurcue_engine::overlay::redact_overlays(&mut session, &[text], head).unwrap();
+    drop(session);
+
+    let mut refiner = FakeRefiner { empty_for: None };
+    let receipt = run_batch_mask_refinement_with(
+        &mut refiner,
+        &project_path,
+        DeviceChoice::Cpu,
+        CancelFlag::new(),
+        None,
+    )
+    .expect("batch refinement");
+    assert_eq!(receipt.boxes_total, 1, "only the ordinary box is pending");
+    assert_eq!(receipt.boxes_masked, 1);
+
+    let reopened = EditorSession::open(&project_path).unwrap();
+    let text_obs = reopened.observations_for_track(created[0]).unwrap();
+    assert_eq!(text_obs.len(), times.len());
+    assert!(
+        text_obs.iter().all(|o| o.mask.is_none()),
+        "text keeps boxes"
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(&work).ok();
+}

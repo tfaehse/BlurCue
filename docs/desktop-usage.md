@@ -61,6 +61,19 @@ manual box editing, and reviewed exports are fully available offline.
    at full strength and blurred shapes fade out softly just outside it.
    Refined masks always keep their own outline.
 
+## Burned-in text (dashcam overlays)
+
+Many dashcams burn the date, time, speed and GPS position into every frame.
+**File ▸ Find burned-in text…** looks for text that stays at the same place
+for the whole video while the scene moves, outlines what it found on the
+video, and asks before changing anything. **Redact** adds one box per ticked
+region over every frame, as a "text" track you can edit like any other;
+undo removes it in one step. Text tracks always stay boxes: snapping and mask
+refinement skip them, since a mask around individual letters would leave the
+text readable. The scan samples a handful of frames and needs
+no model download. Footage from a camera that doesn't move (a tripod shot)
+is skipped, because overlays can't be told apart from text in the scene.
+
 ## Direct export (one pass)
 
 File ▸ Direct Export runs a single forward decode: detection, tracking,

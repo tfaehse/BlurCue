@@ -853,6 +853,10 @@ fn details_section(
                         action = Some(DockAction::RevertMask);
                     }
                 }
+                Some(_) if !blurcue_engine::overlay::class_takes_masks(class_name) => {
+                    ui.label(tokens::meta("Box", p))
+                        .on_hover_text("Burned-in text keeps its box: masks don't apply to it");
+                }
                 Some(_) => {
                     ui.label(tokens::meta("Box", p));
                     let masks = &data.caps.segmentation;

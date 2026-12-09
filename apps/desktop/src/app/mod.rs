@@ -146,6 +146,7 @@ pub struct BlurCueApp {
     // ---- keyframe editor ------------------------------------------------------------
     /// Explicit refine-to-mask preview awaiting acceptance (None = none).
     mask_preview: Option<MaskPreviewState>,
+    overlay_preview: Option<OverlayPreviewState>,
     /// Automatic box snapping after a draw (opt-out product default).
     auto_snap: bool,
     /// Spans being recomputed by background retracks, per track:
@@ -216,6 +217,14 @@ pub struct BlurCueApp {
     // ---- status --------------------------------------------------------------------
     autosave: Option<AutosaveMark>,
     toast: Option<Toast>,
+}
+
+/// Burned-in text suggestions awaiting the user's choice: each region can be
+/// ticked off; Redact applies the ticked ones as one undoable edit.
+struct OverlayPreviewState {
+    regions: Vec<NormalizedRect>,
+    chosen: Vec<bool>,
+    document_id: String,
 }
 
 /// Refine-to-mask preview state: the probed candidate awaits the user's
@@ -364,6 +373,7 @@ enum OwnedDialog {
     Settings,
     Propagate,
     MaskPreview,
+    OverlayPreview,
     Relink,
     Diagnostics,
     Shortcuts,
@@ -430,6 +440,7 @@ impl BlurCueApp {
             propagate_anchor: None,
             pending_both: None,
             mask_preview: None,
+            overlay_preview: None,
             auto_snap: model_settings.editor.snap_new_boxes,
             updating_spans: Vec::new(),
             keyframes: Vec::new(),
@@ -1203,6 +1214,7 @@ impl eframe::App for BlurCueApp {
         self.draw_central(ctx);
         self.draw_propagate_dialog(ctx);
         self.draw_snap_dialog(ctx);
+        self.draw_overlay_dialog(ctx);
         self.draw_export_dialog(ctx);
         self.handle_relink(ctx);
         self.handle_delivery(ctx);

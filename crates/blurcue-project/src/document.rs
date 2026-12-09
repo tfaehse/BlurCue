@@ -737,6 +737,32 @@ impl ProjectDocument {
         store::class_map(&self.conn)
     }
 
+    /// The class id for `name`, appended to this document's class map when
+    /// missing (application classes beyond the detector's, such as burned-in
+    /// text). Older builds read the extra row as just another class name.
+    pub fn ensure_class(&mut self, name: &str) -> ProjectResult<ClassId> {
+        let map = store::class_map(&self.conn)?;
+        if let Some(id) = map.id_of(name) {
+            return Ok(id);
+        }
+        let next = u8::try_from(map.len())
+            .map_err(|_| crate::ProjectError::Corrupt("class map full".into()))?;
+        self.conn.execute(
+            "INSERT INTO class_map (class_id, name) VALUES (?1, ?2)",
+            params![next as i64, name],
+        )?;
+        Ok(ClassId(next))
+    }
+
+    /// The id the next created track will receive (tracks created by one
+    /// grouped edit get consecutive ids from here).
+    pub fn next_track_id(&self) -> ProjectResult<TrackId> {
+        let v = store::meta_get_required(&self.conn, store::META_NEXT_TRACK)?;
+        v.parse::<u64>()
+            .map(TrackId)
+            .map_err(|e| crate::ProjectError::Corrupt(format!("bad next_track_id {v:?}: {e}")))
+    }
+
     /// Current analysis generation.
     pub fn generation(&self) -> ProjectResult<u32> {
         store::current_generation(&self.conn)

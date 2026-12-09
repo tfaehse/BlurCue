@@ -100,6 +100,7 @@ pub enum JobKindUi {
     MaskRefine,
     MaskBatch,
     Indexing,
+    OverlayScan,
 }
 
 impl JobKindUi {
@@ -112,6 +113,7 @@ impl JobKindUi {
             JobKindUi::MaskRefine => "Mask refinement",
             JobKindUi::MaskBatch => "Batch mask refinement",
             JobKindUi::Indexing => "Indexing",
+            JobKindUi::OverlayScan => "Burned-in text scan",
         }
     }
 
@@ -125,7 +127,8 @@ impl JobKindUi {
             | JobKindUi::Propagation
             | JobKindUi::MaskRefine
             | JobKindUi::MaskBatch
-            | JobKindUi::Indexing => true,
+            | JobKindUi::Indexing
+            | JobKindUi::OverlayScan => true,
         }
     }
 
@@ -139,6 +142,7 @@ impl JobKindUi {
             JobKindUi::MaskRefine => "Refine mask",
             JobKindUi::MaskBatch => "Refine masks",
             JobKindUi::Indexing => "Index frames",
+            JobKindUi::OverlayScan => "Find burned-in text",
         }
     }
 }
@@ -201,6 +205,14 @@ pub enum JobOutcomeUi {
 #[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
 pub enum JobEventUi {
+    /// Burned-in text scan finished: static on-screen text regions
+    /// (normalized display space) for the user to confirm. Empty: none
+    /// found (or a still scene, where overlays cannot be told apart).
+    OverlaysFound {
+        job: u64,
+        document_id: String,
+        regions: Vec<NormalizedRect>,
+    },
     Progress {
         job: u64,
         completed: u64,

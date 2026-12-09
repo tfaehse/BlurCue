@@ -13,6 +13,10 @@ impl BlurCueApp {
         frame: blurcue_domain::FrameKey,
         rect: NormalizedRect,
     ) {
+        // Burned-in text keeps the box it was drawn with.
+        if !self.bridge.track_takes_masks(track).unwrap_or(true) {
+            return;
+        }
         let caps = self.bridge.capabilities();
         if !caps.segmentation.available {
             // Manual drawing is independent of snapping: nothing here blocks
@@ -57,6 +61,13 @@ impl BlurCueApp {
 
     /// Explicit refine-to-mask probe on the selected box (preview/accept).
     pub(super) fn start_mask_refine(&mut self, track: TrackId) {
+        if !self.bridge.track_takes_masks(track).unwrap_or(true) {
+            self.toast(
+                "Burned-in text keeps its box: masks don't apply to it",
+                ToastKind::Info,
+            );
+            return;
+        }
         let Some(frame) = self.displayed_frame else {
             self.toast("Wait for the frame to display", ToastKind::Warn);
             return;

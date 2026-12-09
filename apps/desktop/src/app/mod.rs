@@ -612,18 +612,18 @@ impl BlurCueApp {
         let Some(selected) = self.selected else {
             return;
         };
-        let Some(row) = self.lanes.iter().position(|l| l.track_id == selected) else {
+        // The timeline's own display order (objects on screen first) and
+        // the row count that fit at its last paint.
+        let order = &self.timeline.order;
+        let row = if order.is_empty() {
+            self.lanes.iter().position(|l| l.track_id == selected)
+        } else {
+            order.iter().position(|id| *id == selected)
+        };
+        let Some(row) = row else {
             return;
         };
-        // Visible rows: the timeline band height minus legend/ruler/strip,
-        // over the lane pitch (LANE_H + LANE_GAP). Conservative estimate;
-        // exact clipping happens per row at paint time.
-        const LANE_PITCH: f32 = crate::ui::timeline::LANE_H + crate::ui::timeline::LANE_GAP;
-        const CHROME_H: f32 = crate::ui::timeline::LEGEND_H
-            + crate::ui::timeline::RULER_H
-            + crate::ui::timeline::THUMB_STRIP_H;
-        let band = 150.0 - CHROME_H;
-        let visible_rows = ((band / LANE_PITCH).floor() as usize).max(1);
+        let visible_rows = self.timeline.visible_rows.max(1);
         if row < self.timeline.lane_scroll {
             self.timeline.lane_scroll = row;
         } else if row >= self.timeline.lane_scroll + visible_rows {

@@ -173,13 +173,16 @@ pub(crate) fn effect_for_display_height(
 ) -> crate::pipeline::EffectForRender {
     let scale = (display_height as f32 / 1080.0).max(1.0);
     match render.effect {
-        crate::settings::EffectChoice::Blur => {
+        crate::settings::EffectChoice::Blur | crate::settings::EffectChoice::SoftBlur => {
             let radius_px = if render.blur_radius_px == 0 {
                 0
             } else {
                 ((render.blur_radius_px as f32 * scale).round() as u32).max(1)
             };
-            crate::pipeline::EffectForRender::Blur { radius_px }
+            crate::pipeline::EffectForRender::Blur {
+                radius_px,
+                strong: render.effect == crate::settings::EffectChoice::Blur,
+            }
         }
         crate::settings::EffectChoice::Pixelate => {
             let block_px = if render.pixelate_block_px == 0 {
@@ -415,8 +418,8 @@ pub(crate) fn resolve_shapes(shapes: Vec<ShapeForRender>) -> Vec<ResolvedShape> 
                 outline: s.outline,
                 mask,
                 effect: match s.effect {
-                    crate::pipeline::EffectForRender::Blur { radius_px } => {
-                        RedactEffect::Blur { radius_px }
+                    crate::pipeline::EffectForRender::Blur { radius_px, strong } => {
+                        RedactEffect::Blur { radius_px, strong }
                     }
                     crate::pipeline::EffectForRender::Pixelate { block_px } => {
                         RedactEffect::Pixelate { block_px }

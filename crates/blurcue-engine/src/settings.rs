@@ -293,18 +293,48 @@ impl ShapeChoice {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EffectChoice {
+    /// Irreversible blur: the shape is reduced to a coarse mosaic, blurred
+    /// smooth and lightly grained, so it cannot be deblurred.
     #[default]
     Blur,
+    /// Plain Gaussian blur (the pre-0.6 look). Softer, but a known blur is
+    /// partly reversible.
+    SoftBlur,
     Pixelate,
     Blackout,
 }
 
 impl EffectChoice {
+    /// Every choice, in picker order.
+    pub const ALL: [EffectChoice; 4] = [
+        EffectChoice::Blur,
+        EffectChoice::SoftBlur,
+        EffectChoice::Pixelate,
+        EffectChoice::Blackout,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             EffectChoice::Blur => "Blur",
+            EffectChoice::SoftBlur => "Soft blur",
             EffectChoice::Pixelate => "Pixelate",
             EffectChoice::Blackout => "Blackout",
+        }
+    }
+
+    /// Whether the blur radius applies to this effect.
+    pub const fn is_blur(self) -> bool {
+        matches!(self, EffectChoice::Blur | EffectChoice::SoftBlur)
+    }
+
+    /// Parse the config/CLI spelling (`blur | soft-blur | pixelate | blackout`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "blur" => Some(EffectChoice::Blur),
+            "soft-blur" | "soft_blur" | "softblur" => Some(EffectChoice::SoftBlur),
+            "pixelate" => Some(EffectChoice::Pixelate),
+            "blackout" => Some(EffectChoice::Blackout),
+            _ => None,
         }
     }
 }
@@ -618,16 +648,12 @@ impl Settings {
             };
         }
         if let Some(r) = file.render {
-            s.render.effect = match r.effect.as_str() {
-                "blur" => EffectChoice::Blur,
-                "pixelate" => EffectChoice::Pixelate,
-                "blackout" => EffectChoice::Blackout,
-                other => {
-                    return Err(crate::EngineError::Config(format!(
-                        "unknown effect: {other}"
-                    )));
-                }
-            };
+            s.render.effect = EffectChoice::parse(&r.effect).ok_or_else(|| {
+                crate::EngineError::Config(format!(
+                    "unknown effect: {} (expected blur|soft-blur|pixelate|blackout)",
+                    r.effect
+                ))
+            })?;
             s.render.shape = ShapeChoice::parse(&r.shape).ok_or_else(|| {
                 crate::EngineError::Config(format!(
                     "unknown shape: {} (expected auto|rectangle|ellipse)",

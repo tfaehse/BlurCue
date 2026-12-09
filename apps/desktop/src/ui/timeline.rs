@@ -10,7 +10,10 @@ use blurcue_domain::{Suppression, TrackId, TrackOrigin};
 use egui::{Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::kit::{self, Icon};
-use super::models::{LaneSegment, TimelineView};
+use super::models::{
+    DEFAULT_TIMELINE_SECONDS, LaneSegment, TimelineView, frames_for_seconds, scroll_offset_for,
+    scroll_thumb,
+};
 use super::thumbnails::{self, ThumbPixels, ThumbnailCache};
 use super::tokens::{self, Palette};
 
@@ -186,6 +189,8 @@ pub struct TimelineData<'a> {
     pub stale_spans: &'a [blurcue_domain::StaleSpan],
     /// Real PTS per presentation frame (ruler labels; None → frame indices).
     pub times: &'a [blurcue_domain::MediaTime],
+    /// Playback running: the lane order holds still until it stops.
+    pub playing: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -197,6 +202,23 @@ pub struct TimelineState {
     /// Last observed playhead so auto-follow only triggers when the playhead
     /// actually moves (never fighting manual Shift+wheel horizontal panning).
     pub last_playhead: Option<u32>,
+    /// The frame the lane order was last sorted for. Objects with a box
+    /// there sit on top; the order is only re-sorted while playback is
+    /// stopped and no pointer button is held, so rows never jump under a
+    /// scrub.
+    pub sort_frame: Option<u32>,
+    /// Lane display order (track ids), present-at-`sort_frame` first.
+    pub order: Vec<TrackId>,
+    /// How many of `order`'s leading lanes have a box at `sort_frame`.
+    pub present_count: usize,
+    /// Lane rows that fit the band at the last paint (selection reveal).
+    pub visible_rows: usize,
+    /// Fractional wheel/trackpad travel not yet applied (rows, frames).
+    pub row_accum: f32,
+    pub pan_accum: f32,
+    /// Grab offset (px into the thumb) while a scrollbar thumb is dragged.
+    pub h_grab: Option<f32>,
+    pub v_grab: Option<f32>,
     /// Lazy bounded thumbnail strip state. Disabled by default: the app opts
     /// in once the source is open and playback is usable, and drains the
     /// returned request intents each frame (see `ThumbState::drain_requests`).
@@ -211,6 +233,9 @@ pub struct ThumbState {
     pub enabled: bool,
     pub cache: ThumbnailCache,
     pub stride: u32,
+    /// Width / height of the delivered thumbnails (the video's display
+    /// aspect), learned from the first one; sizes the slots.
+    pub aspect: Option<f32>,
     textures: std::collections::HashMap<u32, egui::TextureHandle>,
 }
 
@@ -238,6 +263,7 @@ impl ThumbState {
             enabled: false,
             cache: ThumbnailCache::new(thumbnails::DEFAULT_CACHE_CAP),
             stride: thumbnails::DEFAULT_SLOT_STRIDE,
+            aspect: None,
             textures: std::collections::HashMap::new(),
         }
     }
@@ -265,6 +291,9 @@ impl ThumbState {
     /// Delivers a decoded slot. Any previous texture for the slot (and any
     /// slot evicted from the bounded cache) is dropped so GPU VRAM stays bounded.
     pub fn provide(&mut self, slot: u32, pixels: ThumbPixels) {
+        if pixels.width > 0 && pixels.height > 0 {
+            self.aspect = Some(pixels.width as f32 / pixels.height as f32);
+        }
         self.textures.remove(&slot);
         for evicted in self.cache.insert(slot, pixels) {
             self.textures.remove(&evicted);
@@ -280,6 +309,7 @@ impl ThumbState {
     pub fn clear(&mut self) {
         self.cache.clear();
         self.textures.clear();
+        self.aspect = None;
     }
 
     /// Texture for a slot, uploading from cached pixels on first use.
@@ -323,16 +353,48 @@ pub const THUMB_STRIP_H: f32 = 28.0;
 /// Height of the legend row above the ruler (the lane color legend).
 pub const LEGEND_H: f32 = 28.0;
 
-/// How many lane rows the click hit-test considers: every row from the
-/// scroll offset on — the pointer cannot reach rows the paint loop clipped
-/// (they lie outside the panel band).
-fn visible_lane_rows(total_lanes: usize) -> usize {
-    total_lanes
+/// Height of the horizontal (time) scrollbar under the lanes, shown when
+/// the window holds less than the whole clip.
+const H_SCROLL_H: f32 = 10.0;
+/// Width of the vertical (lane) scrollbar beside the lanes.
+const V_SCROLL_W: f32 = 8.0;
+/// Scrollbar thumbs never shrink below this (still grabbable).
+const MIN_THUMB: f32 = 24.0;
+
+/// Whether a lane has a box at `frame`.
+fn lane_present_at(lane: &TrackLane, frame: u32) -> bool {
+    lane.segments
+        .iter()
+        .any(|s| s.from <= frame && frame <= s.to)
 }
 
-/// The lanes slice from `first_row` on (pure).
-fn lanes_slice<'a>(data: &TimelineData<'a>, first_row: usize) -> &'a [TrackLane] {
-    data.lanes.get(first_row..).unwrap_or(&[])
+/// Lane display order (indices into `lanes`): lanes with a box at `frame`
+/// first, then the rest, each group in its original order; plus the size
+/// of the first group (pure).
+fn lane_order(lanes: &[TrackLane], frame: Option<u32>) -> (Vec<usize>, usize) {
+    let Some(frame) = frame else {
+        return ((0..lanes.len()).collect(), 0);
+    };
+    let (mut here, mut rest) = (Vec::new(), Vec::new());
+    for (i, lane) in lanes.iter().enumerate() {
+        if lane_present_at(lane, frame) {
+            here.push(i);
+        } else {
+            rest.push(i);
+        }
+    }
+    let n = here.len();
+    here.extend(rest);
+    (here, n)
+}
+
+/// Keep the window inside the clip (no panning past the end).
+fn clamp_view(view: TimelineView, total_frames: u32) -> TimelineView {
+    let max_first = total_frames.saturating_sub(view.frames_visible);
+    TimelineView {
+        first_index: view.first_index.min(max_first),
+        frames_visible: view.frames_visible,
+    }
 }
 
 /// The row (absolute, scroll offset included) under a pointer y — None
@@ -470,7 +532,9 @@ pub fn show(
         available.max,
     );
 
-    // Lazily init / clamp the view to the source length.
+    // Lazily init / clamp the view to the source length. "Fit" shows the
+    // whole clip; until the user zooms, the window is the first 20 s.
+    let total_frames = data.frame_count.min(u32::MAX as u64) as u32;
     let frames_visible = if data.frame_count > 0 {
         (data.frame_count as u32).clamp(
             TimelineView::MIN_FRAMES_VISIBLE,
@@ -479,12 +543,18 @@ pub fn show(
     } else {
         TimelineView::MIN_FRAMES_VISIBLE
     };
-    let view = state.view.unwrap_or(TimelineView::new(0, frames_visible));
-
-    let response = ui.allocate_rect(lanes_area, Sense::click_and_drag());
+    let default_visible =
+        frames_for_seconds(data.times, data.frame_count, DEFAULT_TIMELINE_SECONDS).clamp(
+            TimelineView::MIN_FRAMES_VISIBLE,
+            TimelineView::MAX_FRAMES_VISIBLE,
+        );
+    let view = clamp_view(
+        state.view.unwrap_or(TimelineView::new(0, default_visible)),
+        total_frames,
+    );
 
     // The lanes band starts after the ruler and the optional thumbnail
-    // strip (needed by the click hit-test below).
+    // strip, and ends above the time scrollbar when one is needed.
     let lanes_top = lanes_area.min.y
         + RULER_H
         + if state.thumbs.enabled {
@@ -492,6 +562,123 @@ pub fn show(
         } else {
             0.0
         };
+    let h_scroll = total_frames > view.frames_visible;
+    let lanes_bottom = (lanes_area.max.y - if h_scroll { H_SCROLL_H } else { 0.0 }).max(lanes_top);
+    let pitch = LANE_H + LANE_GAP;
+    let visible_rows = (((lanes_bottom - lanes_top + LANE_GAP) / pitch).floor() as usize).max(1);
+    state.visible_rows = visible_rows;
+
+    // Lane order: objects with a box at the playhead on top. Re-sorted only
+    // while playback is stopped and no pointer button is held (scrubbing),
+    // so rows hold still while the playhead moves. A changed order scrolls
+    // back to the top, where the objects on screen now are.
+    if !data.playing && !ui.input(|i| i.pointer.any_down()) {
+        state.sort_frame = Some(data.playhead);
+    }
+    let (order_idx, present_count) = lane_order(data.lanes, state.sort_frame);
+    let ordered: Vec<&TrackLane> = order_idx.iter().map(|&i| &data.lanes[i]).collect();
+    let order_ids: Vec<TrackId> = ordered.iter().map(|l| l.track_id).collect();
+    if order_ids != state.order {
+        if !state.order.is_empty() {
+            state.lane_scroll = 0;
+        }
+        state.order = order_ids;
+    }
+    state.present_count = present_count;
+    let max_scroll = ordered.len().saturating_sub(visible_rows);
+    state.lane_scroll = state.lane_scroll.min(max_scroll);
+    let rows_from_scroll: &[&TrackLane] = ordered.get(state.lane_scroll..).unwrap_or(&[]);
+
+    let response = ui.allocate_rect(lanes_area, Sense::click_and_drag());
+
+    // Scrollbars register after the lanes body, so they are the topmost
+    // hit targets: dragging a thumb never scrubs the playhead.
+    let mut view = view;
+    let h_track = Rect::from_min_max(
+        Pos2::new(lanes_area.min.x, lanes_bottom + 2.0),
+        Pos2::new(lanes_area.max.x, lanes_area.max.y - 1.0),
+    );
+    let h_thumb = scroll_thumb(
+        view.first_index as f64,
+        view.frames_visible as f64,
+        total_frames as f64,
+        h_track.width(),
+        MIN_THUMB,
+    );
+    if h_scroll {
+        let resp = ui.interact(
+            h_track,
+            ui.id().with("timeline-hscroll"),
+            Sense::click_and_drag(),
+        );
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let thumb_x = h_track.min.x + h_thumb.start;
+            let grab = *state.h_grab.get_or_insert_with(|| {
+                if pos.x >= thumb_x && pos.x <= thumb_x + h_thumb.len {
+                    pos.x - thumb_x
+                } else {
+                    h_thumb.len / 2.0
+                }
+            });
+            let first = scroll_offset_for(
+                pos.x - grab - h_track.min.x,
+                h_thumb.len,
+                h_track.width(),
+                view.frames_visible as f64,
+                total_frames as f64,
+            );
+            view = clamp_view(
+                TimelineView::new(first as u32, view.frames_visible),
+                total_frames,
+            );
+            state.view = Some(view);
+        }
+        if !resp.is_pointer_button_down_on() {
+            state.h_grab = None;
+        }
+    }
+    let v_scroll = ordered.len() > visible_rows;
+    let v_track = Rect::from_min_max(
+        Pos2::new(controls_rect.min.x + tokens::SPACE_XS, lanes_top),
+        Pos2::new(
+            controls_rect.min.x + tokens::SPACE_XS + V_SCROLL_W,
+            lanes_bottom,
+        ),
+    );
+    let v_thumb = scroll_thumb(
+        state.lane_scroll as f64,
+        visible_rows as f64,
+        ordered.len() as f64,
+        v_track.height(),
+        MIN_THUMB,
+    );
+    if v_scroll {
+        let resp = ui.interact(
+            v_track,
+            ui.id().with("timeline-vscroll"),
+            Sense::click_and_drag(),
+        );
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let thumb_y = v_track.min.y + v_thumb.start;
+            let grab = *state.v_grab.get_or_insert_with(|| {
+                if pos.y >= thumb_y && pos.y <= thumb_y + v_thumb.len {
+                    pos.y - thumb_y
+                } else {
+                    v_thumb.len / 2.0
+                }
+            });
+            state.lane_scroll = scroll_offset_for(
+                pos.y - grab - v_track.min.y,
+                v_thumb.len,
+                v_track.height(),
+                visible_rows as f64,
+                ordered.len() as f64,
+            ) as usize;
+        }
+        if !resp.is_pointer_button_down_on() {
+            state.v_grab = None;
+        }
+    }
 
     // --- interaction ---------------------------------------------------------
     let mut action: Option<TimelineAction> = None;
@@ -501,11 +688,21 @@ pub fn show(
     // - Cmd/Ctrl+wheel zooms around cursor
     // - Shift+wheel pans horizontally
     // - Plain wheel scrolls track lanes vertically
-    let scroll = ui.input(|i| i.raw_scroll_delta.y);
+    // - Trackpad sideways swipes pan horizontally too
+    let (scroll_x, scroll) = ui.input(|i| (i.raw_scroll_delta.x, i.raw_scroll_delta.y));
     let shift = ui.input(|i| i.modifiers.shift);
     let zoom_mod = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-    if scroll != 0.0 && response.hovered() {
-        if zoom_mod {
+    let hovered = response.hovered()
+        || ui.rect_contains_pointer(h_track)
+        || ui.rect_contains_pointer(v_track);
+    // Shift+wheel arrives as y on some platforms and as x on others.
+    let (pan_px, rows_px) = if shift {
+        (scroll_x + scroll, 0.0)
+    } else {
+        (scroll_x, scroll)
+    };
+    if zoom_mod && scroll != 0.0 && hovered {
+        {
             let factor = if scroll > 0.0 { 1.25 } else { 0.8 };
             let anchor = pointer
                 .map(|pt| {
@@ -515,18 +712,29 @@ pub fn show(
                     )
                 })
                 .unwrap_or(data.playhead);
-            state.view = Some(view.zoom_around(factor, anchor));
-        } else if shift {
-            if width > 1.0 {
-                let per_px = view.frames_visible as f32 / width;
-                let delta = (-scroll * per_px * 0.5).round() as i64;
-                state.view = Some(view.pan(delta));
+            state.view = Some(clamp_view(view.zoom_around(factor, anchor), total_frames));
+        }
+    } else if hovered {
+        // Fractional travel accumulates, so slow trackpad scrolls move too.
+        if pan_px != 0.0 && width > 1.0 && h_scroll {
+            let per_px = view.frames_visible as f32 / width;
+            state.pan_accum += -pan_px * per_px * 0.5;
+            let delta = state.pan_accum.trunc();
+            if delta != 0.0 {
+                state.pan_accum -= delta;
+                view = clamp_view(view.pan(delta as i64), total_frames);
+                state.view = Some(view);
             }
-        } else {
+        }
+        if rows_px != 0.0 {
             // One lane row (24 px) per 40 px of scroll.
-            let rows = (-scroll / 40.0).round() as i64;
-            let max = data.lanes.len().saturating_sub(1);
-            state.lane_scroll = (state.lane_scroll as i64 + rows).clamp(0, max as i64) as usize;
+            state.row_accum += -rows_px / 40.0;
+            let rows = state.row_accum.trunc();
+            if rows != 0.0 {
+                state.row_accum -= rows;
+                state.lane_scroll =
+                    (state.lane_scroll as i64 + rows as i64).clamp(0, max_scroll as i64) as usize;
+            }
         }
     }
 
@@ -541,8 +749,8 @@ pub fn show(
         }
     } else if response.clicked() {
         if let Some(p) = pointer {
-            if let Some(row) = lane_row_at(p.y, lanes_top, visible_lane_rows(data.lanes.len())) {
-                if let Some(lane) = lanes_slice(data, state.lane_scroll).get(row) {
+            if let Some(row) = lane_row_at(p.y, lanes_top, visible_rows) {
+                if let Some(lane) = rows_from_scroll.get(row) {
                     action = Some(TimelineAction::SelectTrack(lane.track_id));
                 }
             }
@@ -576,7 +784,6 @@ pub fn show(
         (lanes_top - strip.bottom()).abs() < 0.5,
         "lanes_top hoist drift"
     );
-    let lanes_bottom = lanes_area.min.y + available.height();
     let lane_band = Rect::from_min_max(
         Pos2::new(lanes_area.min.x, lanes_top),
         Pos2::new(lanes_area.max.x, lanes_bottom.max(lanes_top + 1.0)),
@@ -661,6 +868,11 @@ pub fn show(
     // are intents drained by the app (`ThumbState::drain_requests`).
     if state.thumbs.enabled && strip.height() >= 8.0 {
         painter.rect_filled(strip, 2.0, p.panel);
+        // About one thumbnail per slot at its own aspect ratio, whatever the
+        // zoom (the app requests slots at this stride from the next frame).
+        let target_w = (strip.height() - 2.0) * state.thumbs.aspect.unwrap_or(16.0 / 9.0);
+        state.thumbs.stride =
+            thumbnails::stride_for_zoom(view.frames_visible as f32 / width.max(1.0), target_w);
         let slot_w = frames_to_px(state.thumbs.stride.max(1) as f32, view, width);
         let first_slot = thumbnails::slot_for_index(view.first_index, state.thumbs.stride);
         let mut slot = first_slot;
@@ -683,12 +895,21 @@ pub fn show(
                 && thumb_rect.max.x > lanes_area.min.x
                 && thumb_rect.min.x < strip.max.x
             {
-                match state.thumbs.texture_for(ui.ctx(), slot).map(|t| t.id()) {
-                    Some(tex_id) => {
+                match state
+                    .thumbs
+                    .texture_for(ui.ctx(), slot)
+                    .map(|t| (t.id(), t.size_vec2()))
+                {
+                    Some((tex_id, size)) => {
+                        // Cover the slot without stretching: crop the excess.
+                        let (u0, v0, u1, v1) = thumbnails::cover_uv(
+                            size.x / size.y.max(1.0),
+                            thumb_rect.width() / thumb_rect.height().max(1.0),
+                        );
                         painter.image(
                             tex_id,
                             thumb_rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)),
                             egui::Color32::WHITE,
                         );
                     }
@@ -712,11 +933,13 @@ pub fn show(
     // to the glyph's true frame AND selects its track, taking precedence
     // over the lane's plain select below.
     let mut marker_jump: Option<(u32, TrackId)> = None;
-    for (row, lane) in lanes_slice(data, state.lane_scroll).iter().enumerate() {
+    for (row, lane) in rows_from_scroll.iter().enumerate() {
         let y0 = lanes_top + row as f32 * (LANE_H + LANE_GAP);
-        if y0 > lanes_bottom {
+        if y0 + LANE_H > lanes_bottom + 0.5 {
             break;
         }
+        // Lanes without a box at the sorted frame sit below, dimmed.
+        let absent = state.sort_frame.is_some() && state.lane_scroll + row >= present_count;
         let row_rect = Rect::from_min_max(
             Pos2::new(lanes_area.min.x, y0),
             Pos2::new(lanes_area.max.x, y0 + LANE_H),
@@ -726,7 +949,7 @@ pub fn show(
         // selected track and the playhead stand out): their background,
         // anchor segments and keyframe glyphs dim; uncertainty bands keep
         // full strength (they are warnings, not decoration).
-        let muted = data.selected.is_some() && !selected;
+        let muted = (data.selected.is_some() || absent) && !selected;
         let bg = if selected {
             p.selection
         } else if muted {
@@ -954,8 +1177,9 @@ pub fn show(
         // quiet until they matter). Manual tracks marked explicitly.
         let hovered_track = ui
             .input(|i| i.pointer.latest_pos())
-            .and_then(|pos| lane_row_at(pos.y, lanes_top, visible_lane_rows(data.lanes.len())))
-            .and_then(|row| lanes_slice(data, state.lane_scroll).get(row))
+            .filter(|pos| lanes_area.contains(*pos))
+            .and_then(|pos| lane_row_at(pos.y, lanes_top, visible_rows))
+            .and_then(|row| rows_from_scroll.get(row))
             .map(|l| l.track_id == lane.track_id)
             .unwrap_or(false);
         if selected || hovered_track {
@@ -1005,6 +1229,56 @@ pub fn show(
             clamp_seek(frame, data.frame_count),
             track,
         ));
+    }
+
+    // Divider between the objects on screen at the sorted frame and the rest.
+    if present_count > 0 && present_count < ordered.len() && present_count >= state.lane_scroll {
+        let rows_above = (present_count - state.lane_scroll) as f32;
+        let y = lanes_top + rows_above * pitch - LANE_GAP / 2.0;
+        if y > lanes_top && y < lanes_bottom {
+            painter.line_segment(
+                [
+                    Pos2::new(lanes_area.min.x, y),
+                    Pos2::new(lanes_area.max.x, y),
+                ],
+                Stroke::new(1.0, p.text_faint),
+            );
+        }
+    }
+
+    // Scrollbars: time under the lanes, rows beside them. The row track
+    // shades the part holding the objects on screen at the sorted frame.
+    if h_scroll {
+        painter.rect_filled(h_track, h_track.height() / 2.0, p.panel);
+        let thumb = Rect::from_min_size(
+            Pos2::new(h_track.min.x + h_thumb.start, h_track.min.y),
+            Vec2::new(h_thumb.len, h_track.height()),
+        );
+        let hot = state.h_grab.is_some() || ui.rect_contains_pointer(thumb);
+        painter.rect_filled(
+            thumb,
+            thumb.height() / 2.0,
+            if hot { p.text_muted } else { p.text_faint },
+        );
+    }
+    if v_scroll {
+        let vp = ui.painter();
+        vp.rect_filled(v_track, V_SCROLL_W / 2.0, p.panel);
+        if present_count > 0 {
+            let h = v_track.height() * present_count as f32 / ordered.len() as f32;
+            let band = Rect::from_min_size(v_track.min, Vec2::new(V_SCROLL_W, h.max(2.0)));
+            vp.rect_filled(band, V_SCROLL_W / 2.0, p.playhead.gamma_multiply(0.35));
+        }
+        let thumb = Rect::from_min_size(
+            Pos2::new(v_track.min.x, v_track.min.y + v_thumb.start),
+            Vec2::new(V_SCROLL_W, v_thumb.len),
+        );
+        let hot = state.v_grab.is_some() || ui.rect_contains_pointer(thumb);
+        vp.rect_filled(
+            thumb,
+            V_SCROLL_W / 2.0,
+            if hot { p.text_muted } else { p.text_faint },
+        );
     }
 
     // Playhead (auto-follow ONLY when the playhead moved since last frame, so
@@ -1082,7 +1356,10 @@ pub fn show(
             .ui(h, p)
             .clicked()
         {
-            state.view = Some(view.zoom_around(0.7, data.playhead));
+            state.view = Some(clamp_view(
+                view.zoom_around(0.7, data.playhead),
+                total_frames,
+            ));
         }
         if kit::icon_button(Icon::ZoomIn)
             .tooltip("Zoom in (anchored at the playhead)")
@@ -1135,6 +1412,48 @@ fn frames_to_px(frames: f32, view: TimelineView, width: f32) -> f32 {
 mod tests {
     use super::*;
 
+    fn lane(id: u64, spans: &[(u32, u32)]) -> TrackLane {
+        TrackLane {
+            track_id: TrackId(id),
+            class_name: "face".into(),
+            origin: blurcue_domain::TrackOrigin::Detection,
+            active: true,
+            segments: spans
+                .iter()
+                .map(|&(from, to)| LaneSegment {
+                    from,
+                    to,
+                    origin: blurcue_domain::ObservationOrigin::Detection,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn objects_on_screen_sort_first_in_their_original_order() {
+        let lanes = [
+            lane(1, &[(0, 10)]),
+            lane(2, &[(50, 90)]),
+            lane(3, &[(0, 5), (60, 70)]),
+            lane(4, &[]),
+            lane(5, &[(40, 60)]),
+        ];
+        assert_eq!(lane_order(&lanes, Some(60)), (vec![1, 2, 4, 0, 3], 3));
+        assert_eq!(lane_order(&lanes, Some(3)), (vec![0, 2, 1, 3, 4], 2));
+        // Between segments (a gap in lane 3) counts as absent.
+        assert_eq!(lane_order(&lanes, Some(20)).1, 0);
+        // Not sorted yet: creation order.
+        assert_eq!(lane_order(&lanes, None), (vec![0, 1, 2, 3, 4], 0));
+    }
+
+    #[test]
+    fn the_window_never_pans_past_the_end() {
+        let v = clamp_view(TimelineView::new(900, 200), 1000);
+        assert_eq!(v.first_index, 800);
+        assert_eq!(clamp_view(TimelineView::new(10, 200), 1000).first_index, 10);
+        assert_eq!(clamp_view(TimelineView::new(10, 2000), 1000).first_index, 0);
+    }
+
     #[test]
     fn seek_clamps_to_frame_count() {
         assert_eq!(clamp_seek(10, 600), 10);
@@ -1158,48 +1477,6 @@ mod tests {
             None,
             "beyond the visible rows"
         );
-    }
-
-    #[test]
-    fn lane_slice_scrolls_to_the_first_visible_row() {
-        // lanes_slice (with the loop's per-row clip) is the scroll window.
-        let lanes = vec![
-            TrackLane {
-                track_id: TrackId(1),
-                class_name: "face".into(),
-                origin: blurcue_domain::TrackOrigin::Detection,
-                active: true,
-                segments: vec![],
-            },
-            TrackLane {
-                track_id: TrackId(2),
-                class_name: "face".into(),
-                origin: blurcue_domain::TrackOrigin::Detection,
-                active: true,
-                segments: vec![],
-            },
-            TrackLane {
-                track_id: TrackId(3),
-                class_name: "face".into(),
-                origin: blurcue_domain::TrackOrigin::Detection,
-                active: true,
-                segments: vec![],
-            },
-        ];
-        let data = TimelineData {
-            frame_count: 100,
-            playhead: 0,
-            lanes: &lanes,
-            suppressions: &[],
-            selected: None,
-            keyframes: &[],
-            updating_spans: &[],
-            stale_spans: &[],
-            times: &[],
-        };
-        assert_eq!(lanes_slice(&data, 0)[0].track_id, TrackId(1));
-        assert_eq!(lanes_slice(&data, 2)[0].track_id, TrackId(3));
-        assert!(lanes_slice(&data, 9).is_empty(), "scrolled past the end");
     }
 
     /// 1 px per frame: a keyframe at frame f paints at x = f.

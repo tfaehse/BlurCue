@@ -94,6 +94,75 @@ impl TimelineView {
     }
 }
 
+/// How many seconds of media the timeline shows when a project opens.
+pub const DEFAULT_TIMELINE_SECONDS: f64 = 20.0;
+
+/// Presentation frames covering the first `seconds` of media, measured on
+/// real PTS (never nominal fps). The whole clip when it is shorter, or
+/// while the index has not reached that far yet.
+pub fn frames_for_seconds(times: &[MediaTime], frame_count: u64, seconds: f64) -> u32 {
+    let whole = frame_count.min(u32::MAX as u64) as u32;
+    let Some(first) = times.first() else {
+        return whole;
+    };
+    let t0 = first.seconds_f64();
+    let n = times.partition_point(|t| t.seconds_f64() - t0 < seconds);
+    if n >= times.len() {
+        whole
+    } else {
+        (n as u32).clamp(1, whole.max(1))
+    }
+}
+
+/// A scrollbar thumb along a track `track_len` px long: `start` from the
+/// track's beginning and `len`, for a window of `visible` units at `offset`
+/// within `total` units (frames or lane rows). The thumb never shrinks
+/// below `min_len` so it stays grabbable on long clips.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollThumb {
+    pub start: f32,
+    pub len: f32,
+}
+
+pub fn scroll_thumb(
+    offset: f64,
+    visible: f64,
+    total: f64,
+    track_len: f32,
+    min_len: f32,
+) -> ScrollThumb {
+    if total <= visible || total <= 0.0 {
+        return ScrollThumb {
+            start: 0.0,
+            len: track_len,
+        };
+    }
+    let len = ((visible / total) as f32 * track_len).clamp(min_len.min(track_len), track_len);
+    let travel = track_len - len;
+    let frac = (offset / (total - visible)).clamp(0.0, 1.0) as f32;
+    ScrollThumb {
+        start: frac * travel,
+        len,
+    }
+}
+
+/// The window offset for a thumb whose start sits at `thumb_start` px
+/// (inverse of [`scroll_thumb`]; clamped to the scrollable range).
+pub fn scroll_offset_for(
+    thumb_start: f32,
+    thumb_len: f32,
+    track_len: f32,
+    visible: f64,
+    total: f64,
+) -> f64 {
+    let travel = (track_len - thumb_len) as f64;
+    let range = (total - visible).max(0.0);
+    if travel <= 0.0 || range <= 0.0 {
+        return 0.0;
+    }
+    ((thumb_start as f64 / travel).clamp(0.0, 1.0) * range).round()
+}
+
 // ---------------------------------------------------------------------------
 // Lane segments (timeline track lanes)
 // ---------------------------------------------------------------------------
@@ -320,6 +389,44 @@ pub fn track_origin_label(origin: TrackOrigin) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_window_is_twenty_seconds_of_real_time() {
+        // 25 fps for 60 s: the first 20 s are 500 frames.
+        let times: Vec<MediaTime> = (0..1500)
+            .map(|i| MediaTime::new(i, blurcue_domain::Rational::new(1, 25)))
+            .collect();
+        assert_eq!(frames_for_seconds(&times, 1500, 20.0), 500);
+        // A 10 s clip shows whole.
+        assert_eq!(frames_for_seconds(&times[..250], 250, 20.0), 250);
+        // Index still growing and short of 20 s: whole known clip.
+        assert_eq!(frames_for_seconds(&times[..300], 1500, 20.0), 1500);
+        assert_eq!(frames_for_seconds(&[], 90, 20.0), 90);
+    }
+
+    #[test]
+    fn scroll_thumb_round_trips_and_keeps_a_minimum_size() {
+        let t = scroll_thumb(0.0, 500.0, 1500.0, 300.0, 24.0);
+        assert_eq!(
+            t,
+            ScrollThumb {
+                start: 0.0,
+                len: 100.0
+            }
+        );
+        let end = scroll_thumb(1000.0, 500.0, 1500.0, 300.0, 24.0);
+        assert_eq!(end.start, 200.0);
+        assert_eq!(
+            scroll_offset_for(end.start, end.len, 300.0, 500.0, 1500.0),
+            1000.0
+        );
+        assert_eq!(scroll_offset_for(100.0, 100.0, 300.0, 500.0, 1500.0), 500.0);
+        // A tiny window on a long clip still gets a grabbable thumb.
+        let tiny = scroll_thumb(0.0, 10.0, 1_000_000.0, 300.0, 24.0);
+        assert_eq!(tiny.len, 24.0);
+        // Everything visible: the thumb fills the track.
+        assert_eq!(scroll_thumb(0.0, 90.0, 90.0, 300.0, 24.0).len, 300.0);
+    }
+
     use super::*;
     use blurcue_domain::{FrameKey, Rational, SourceId};
     use blurcue_engine::runtime::ImageKind;

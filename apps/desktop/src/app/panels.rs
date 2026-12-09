@@ -898,6 +898,7 @@ impl BlurCueApp {
                     updating_spans: &self.updating_spans,
                     stale_spans: &self.stale,
                     times: &self.times,
+                    playing: self.playing,
                 };
                 let mut timeline_state = std::mem::take(&mut self.timeline);
                 let action = timeline::show(ui, &mut timeline_state, &p, &timeline_data);

@@ -38,6 +38,17 @@ pub struct PreviewPixels {
 /// undo/redo, and Raw/Preview toggles never re-seek or re-decode a GOP.
 const RAW_FRAME_CACHE_CAP: usize = 4;
 
+/// Frame stepping backwards (←) would otherwise re-decode from the previous
+/// keyframe on every press. The first backward step instead decodes up to
+/// this many frames ending at the target in one forward pass, so the
+/// following steps are served from memory.
+const REVERSE_WINDOW_FRAMES: u32 = 32;
+/// Memory cap for that window (RGB24): 32 frames at 1080p, 10 at 2160p.
+const REVERSE_WINDOW_BYTES: usize = 256 << 20;
+/// A request at most this many frames before the previous one counts as a
+/// backward step; larger backward jumps (timeline scrubbing) seek normally.
+const REVERSE_STEP_MAX: u32 = 2;
+
 /// A preview session over one project document. Construct once per editor
 /// window; `frame()` seeks and composites on demand.
 pub struct PreviewSession {
@@ -51,6 +62,10 @@ pub struct PreviewSession {
     compositor: Compositor,
     settings: Settings,
     raw_cache: VecDeque<(FrameKey, std::sync::Arc<PreviewPixels>)>,
+    /// Frames decoded ahead of backward stepping, oldest first.
+    reverse_window: VecDeque<(FrameKey, std::sync::Arc<PreviewPixels>)>,
+    /// Index of the previous raw-frame request (backward-step detection).
+    last_request: Option<u32>,
     /// Source content fingerprint (labels frames shared with the mask
     /// worker).
     fingerprint: String,
@@ -80,6 +95,8 @@ impl PreviewSession {
             compositor: Compositor::new(),
             settings,
             raw_cache: VecDeque::with_capacity(RAW_FRAME_CACHE_CAP),
+            reverse_window: VecDeque::new(),
+            last_request: None,
             fingerprint: source.fingerprint.clone(),
             share: None,
         })
@@ -133,12 +150,23 @@ impl PreviewSession {
     }
 
     fn decode_raw_cached(&mut self, key: FrameKey) -> Result<PreviewPixels, EngineError> {
+        let previous = self.last_request.replace(key.index.0);
         if let Some(pos) = self.raw_cache.iter().position(|(k, _)| *k == key) {
             let entry = self.raw_cache.remove(pos).expect("valid index");
             self.publish(key, &entry.1);
             let out = (*entry.1).clone();
             self.raw_cache.push_back(entry);
             return Ok(out);
+        }
+        let backward_step =
+            previous.is_some_and(|p| key.index.0 < p && p - key.index.0 <= REVERSE_STEP_MAX);
+        if backward_step && !self.reverse_window.iter().any(|(k, _)| *k == key) {
+            self.fill_reverse_window(key)?;
+        }
+        if let Some((_, px)) = self.reverse_window.iter().find(|(k, _)| *k == key) {
+            let px = px.clone();
+            self.publish(key, &px);
+            return Ok((*px).clone());
         }
         self.reader.seek_presentation(key.index)?;
         let f = self
@@ -160,6 +188,39 @@ impl PreviewSession {
         let out = (*shared).clone();
         self.raw_cache.push_back((key, shared));
         Ok(out)
+    }
+
+    /// Decode the frames ending at `target` (as many as the window allows)
+    /// in one forward pass, replacing the previous window.
+    fn fill_reverse_window(&mut self, target: FrameKey) -> Result<(), EngineError> {
+        let frame_bytes = self
+            .raw_cache
+            .back()
+            .map(|(_, px)| px.pixels.len())
+            .unwrap_or(0)
+            .max(1);
+        let frames = ((REVERSE_WINDOW_BYTES / frame_bytes) as u32).clamp(1, REVERSE_WINDOW_FRAMES);
+        let start = target.index.0.saturating_sub(frames - 1);
+        self.reverse_window.clear();
+        self.reader
+            .seek_presentation(blurcue_domain::FrameIndex(start))?;
+        while let Some(f) = self.reader.next_video()? {
+            let index = f.index.0;
+            let (width, height, stride) = (f.pixels.width(), f.pixels.height(), f.pixels.stride());
+            self.reverse_window.push_back((
+                f.key,
+                std::sync::Arc::new(PreviewPixels {
+                    pixels: f.pixels.into_vec(),
+                    width,
+                    height,
+                    stride,
+                }),
+            ));
+            if index >= target.index.0 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn raw(&mut self, key: FrameKey) -> Result<PreviewPixels, EngineError> {
@@ -193,5 +254,84 @@ impl PreviewSession {
             self.compositor.apply(&mut buf, &resolved_shapes);
         }
         Ok(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blurcue_domain::{FrameIndex, SourceId};
+
+    fn key(i: u32) -> FrameKey {
+        FrameKey::new(SourceId(1), FrameIndex(i))
+    }
+
+    fn session(tag: &str) -> PreviewSession {
+        let clip =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/clips/bframes.mp4");
+        let dir = std::env::temp_dir().join(format!("blurcue-preview-unit-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.join("p.blurcue");
+        drop(crate::editor::EditorSession::create_from_video(&project, &clip).unwrap());
+        PreviewSession::open(&project, Settings::default()).unwrap()
+    }
+
+    #[test]
+    fn stepping_backwards_serves_exact_frames_from_one_window() {
+        let clip =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/clips/bframes.mp4");
+        // Reference: one sequential decode of the whole clip.
+        let mut reader = SourceReader::open(&clip).unwrap();
+        let mut reference = Vec::new();
+        while let Some(f) = reader.next_video().unwrap() {
+            reference.push(f.pixels.into_vec());
+        }
+
+        let mut p = session("reverse");
+        let first = p.raw(key(80)).unwrap();
+        assert_eq!(first.pixels, reference[80]);
+
+        // First backward step fills the window ending at frame 79.
+        assert_eq!(p.raw(key(79)).unwrap().pixels, reference[79]);
+        let window_start = p.reverse_window.front().unwrap().0;
+        assert_eq!(p.reverse_window.len(), REVERSE_WINDOW_FRAMES as usize);
+        assert_eq!(p.reverse_window.back().unwrap().0, key(79));
+
+        // The rest of the window is served without decoding again.
+        let lowest = window_start.index.0;
+        for i in (lowest..79).rev() {
+            assert_eq!(
+                p.raw(key(i)).unwrap().pixels,
+                reference[i as usize],
+                "frame {i}"
+            );
+            assert_eq!(
+                p.reverse_window.front().unwrap().0,
+                window_start,
+                "refilled at {i}"
+            );
+        }
+
+        // Stepping past the window refills it, still exact.
+        let below = lowest - 1;
+        assert_eq!(p.raw(key(below)).unwrap().pixels, reference[below as usize]);
+        assert_eq!(p.reverse_window.back().unwrap().0, key(below));
+
+        // Forward steps and big jumps keep working normally.
+        assert_eq!(
+            p.raw(key(below + 1)).unwrap().pixels,
+            reference[below as usize + 1]
+        );
+        assert_eq!(p.raw(key(110)).unwrap().pixels, reference[110]);
+        assert_eq!(p.raw(key(3)).unwrap().pixels, reference[3]);
+    }
+
+    #[test]
+    fn backward_jumps_do_not_fill_the_window() {
+        let mut p = session("jump");
+        p.raw(key(100)).unwrap();
+        p.raw(key(40)).unwrap(); // scrub, not a step
+        assert!(p.reverse_window.is_empty());
     }
 }

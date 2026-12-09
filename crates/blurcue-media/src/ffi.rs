@@ -79,6 +79,7 @@ pub const AVMEDIA_TYPE_AUDIO: c_int = 1;
 
 /// `AV_CODEC_ID_H264` — verified equal (27) in libavcodec 60 and 62.
 pub const AV_CODEC_ID_H264: c_int = 27;
+pub const AV_CODEC_ID_HEVC: c_int = 173;
 
 pub const AV_PIX_FMT_YUV420P: c_int = 0;
 pub const AV_PIX_FMT_RGB24: c_int = 2;
@@ -539,6 +540,21 @@ pub(crate) fn ff_err(code: c_int) -> crate::MediaError {
 // ---------------------------------------------------------------------------
 // Extern declarations
 // ---------------------------------------------------------------------------
+
+// Hardware-decode shim (src/hwdec.c, compiled by build.rs against the real
+// FFmpeg headers: it touches struct fields this module does not mirror).
+unsafe extern "C" {
+    /// Attach a hardware device of type `type_name` to an unopened decoder.
+    /// 0 on success, a negative AVERROR when unsupported or unavailable.
+    pub fn blurcue_hwdec_attach(
+        ctx: *mut AVCodecContext,
+        codec: *const AVCodec,
+        type_name: *const c_char,
+    ) -> c_int;
+    /// Download a GPU frame into system memory in place via `scratch`.
+    /// 1 = downloaded, 0 = already in system memory, < 0 = AVERROR.
+    pub fn blurcue_hwdec_download(frame: *mut AVFrame, scratch: *mut AVFrame) -> c_int;
+}
 
 unsafe extern "C" {
     // libavutil

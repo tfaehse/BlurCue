@@ -88,6 +88,13 @@ requested and actual execution provider, effective settings and output
 paths. CPU box mode is always available; a missing optional GPU library
 never prevents the app from starting.
 
+Video decoding moves to the GPU (VideoToolbox on macOS, D3D11VA or NVDEC on
+Windows, NVDEC or VAAPI on Linux when the FFmpeg build includes them) only
+for 4K-class HEVC, where it is as fast as software decoding while leaving
+the CPU almost idle; lighter streams decode faster in software. Set
+`BLURCUE_HW_DECODE=1` to use GPU decode whenever possible, or `0` to never
+use it. Frames are identical either way.
+
 ## Command line (optional)
 
 `blurcue-cli <inputs...>` loops ordinary direct-export jobs over independent

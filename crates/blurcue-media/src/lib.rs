@@ -39,8 +39,8 @@ pub(crate) mod ffi;
 
 pub use color::{HdrTransfer, OutputColor, SourceColor};
 pub use decode::{
-    DecodedVideoFrame, EncodedAudioPacket, SourceReader, VideoPacketScan, VideoScanEntry,
-    scan_video_packets,
+    DecodedVideoFrame, EncodedAudioPacket, HardwareDecode, SourceReader, VideoPacketScan,
+    VideoScanEntry, scan_video_packets,
 };
 pub use encode::{AudioCopyPlan, AudioMuxPlan, EncoderConfig};
 pub use mux::{FinalizedOutput, OutputValidation, OutputWriter, validate_output};

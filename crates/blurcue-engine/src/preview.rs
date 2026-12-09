@@ -50,7 +50,13 @@ pub struct PreviewSession {
     preloaded_times_len: usize,
     compositor: Compositor,
     settings: Settings,
-    raw_cache: VecDeque<(FrameKey, PreviewPixels)>,
+    raw_cache: VecDeque<(FrameKey, std::sync::Arc<PreviewPixels>)>,
+    /// Source content fingerprint (labels frames shared with the mask
+    /// worker).
+    fingerprint: String,
+    /// Where raw frames are published for the mask worker (canvas preview
+    /// only; thumbnail sessions leave this unset).
+    share: Option<crate::frame_share::RecentRawFrame>,
 }
 
 impl PreviewSession {
@@ -63,7 +69,8 @@ impl PreviewSession {
         let synced_head = snap.head_revision()?;
         let source = snap.source().map_err(EngineError::from)?;
         let mut reader = SourceReader::open(&source.path)?;
-        let preloaded_times_len = Self::preload_index_if_available(&snap, &mut reader);
+        let preloaded_times_len =
+            crate::media_index::preload_index_from_snapshot(&snap, &mut reader);
         drop(snap);
         Ok(Self {
             reader,
@@ -73,16 +80,9 @@ impl PreviewSession {
             compositor: Compositor::new(),
             settings,
             raw_cache: VecDeque::with_capacity(RAW_FRAME_CACHE_CAP),
+            fingerprint: source.fingerprint.clone(),
+            share: None,
         })
-    }
-
-    fn preload_index_if_available(snapshot: &Snapshot, reader: &mut SourceReader) -> usize {
-        if let Ok(times) = snapshot.presentation_times(blurcue_domain::SourceId(1)) {
-            if !times.is_empty() && reader.preload_presentation_index(&times).is_ok() {
-                return times.len();
-            }
-        }
-        0
     }
 
     /// Records the latest observed document head revision and preloads the
@@ -94,7 +94,8 @@ impl PreviewSession {
         }
         if self.preloaded_times_len == 0 {
             let snap = Snapshot::open_read_only(&self.project_path)?;
-            self.preloaded_times_len = Self::preload_index_if_available(&snap, &mut self.reader);
+            self.preloaded_times_len =
+                crate::media_index::preload_index_from_snapshot(&snap, &mut self.reader);
         }
         Ok(())
     }
@@ -119,10 +120,23 @@ impl PreviewSession {
         self.frame_inner(key, &self.settings.clone())
     }
 
+    /// Publish every raw frame this session shows to `slot`, so a mask
+    /// request for the frame on screen needs no second decode.
+    pub fn share_raw_frames(&mut self, slot: crate::frame_share::RecentRawFrame) {
+        self.share = Some(slot);
+    }
+
+    fn publish(&self, key: FrameKey, px: &std::sync::Arc<PreviewPixels>) {
+        if let Some(slot) = &self.share {
+            slot.publish(&self.fingerprint, key.index.0, px.clone());
+        }
+    }
+
     fn decode_raw_cached(&mut self, key: FrameKey) -> Result<PreviewPixels, EngineError> {
         if let Some(pos) = self.raw_cache.iter().position(|(k, _)| *k == key) {
             let entry = self.raw_cache.remove(pos).expect("valid index");
-            let out = entry.1.clone();
+            self.publish(key, &entry.1);
+            let out = (*entry.1).clone();
             self.raw_cache.push_back(entry);
             return Ok(out);
         }
@@ -141,8 +155,11 @@ impl PreviewSession {
         if self.raw_cache.len() >= RAW_FRAME_CACHE_CAP {
             self.raw_cache.pop_front();
         }
-        self.raw_cache.push_back((key, px.clone()));
-        Ok(px)
+        let shared = std::sync::Arc::new(px);
+        self.publish(key, &shared);
+        let out = (*shared).clone();
+        self.raw_cache.push_back((key, shared));
+        Ok(out)
     }
 
     fn raw(&mut self, key: FrameKey) -> Result<PreviewPixels, EngineError> {

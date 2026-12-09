@@ -42,10 +42,11 @@ fn ffmpeg() -> Option<PathBuf> {
 /// optionally with 30 static vertical "character strokes" top-left.
 fn generated_clip(ffmpeg: &Path, out: &Path, with_text: bool) {
     // Rule 30 scrolls a new chaotic row in every frame, so nothing in the
-    // scene stays put; upscaled and toned down it is a moderately busy,
+    // scene stays put (seeded: an unseeded grid differs on every run);
+    // upscaled and toned down it is a moderately busy,
     // softly textured scene (foliage, asphalt) rather than pixel noise.
     let mut filter = String::from(
-        "cellauto=s=160x90:rate=30:rule=30:scroll=1:full=1,\
+        "cellauto=s=160x90:rate=30:rule=30:scroll=1:full=1:seed=1,\
          scale=640:360:flags=bilinear,lutyuv=y=val*0.45+50",
     );
     if with_text {

@@ -421,7 +421,10 @@ fn box_shape_setting_picks_ellipses_for_faces() {
         let mut v: Vec<_> = blurcue_engine::pipeline::render::shapes_for_frame(
             &snap,
             key,
-            blurcue_engine::pipeline::EffectForRender::Blur { radius_px: 8 },
+            blurcue_engine::pipeline::EffectForRender::Blur {
+                radius_px: 8,
+                strong: true,
+            },
             0.0,
             choice,
         )

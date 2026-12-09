@@ -200,8 +200,14 @@ pub struct ShapeForRender {
 /// Serializable effect choice for the render handoff.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EffectForRender {
-    Blur { radius_px: u32 },
-    Pixelate { block_px: u32 },
+    /// `strong`: the irreversible mosaic-backed blur (see the compositor).
+    Blur {
+        radius_px: u32,
+        strong: bool,
+    },
+    Pixelate {
+        block_px: u32,
+    },
     Blackout,
 }
 

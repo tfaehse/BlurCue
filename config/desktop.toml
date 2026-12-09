@@ -84,7 +84,9 @@ max_cross_iou = 0.7
 enabled = true
 
 [render]
-effect = "blur"           # blur | pixelate | blackout
+# blur      = irreversible: coarse mosaic, blurred smooth, faint grain (default)
+# soft-blur = plain Gaussian blur (softer look, but partly reversible)
+effect = "blur"           # blur | soft-blur | pixelate | blackout
 shape = "auto"            # auto (ellipses for faces, rectangles otherwise) | rectangle | ellipse
 blur_radius_px = 24       # at 1080p reference height, scaled by display height
 pixelate_block_px = 24

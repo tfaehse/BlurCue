@@ -54,7 +54,12 @@ manual box editing, and reviewed exports are fully available offline.
    revision with zero inference, live fps/ETA progress, `+faststart` MP4/MOV
    layout for instant web/mobile playback, and an optional **Mute / strip
    audio** privacy toggle. Preview and export use the same resolved shapes,
-   margins, and effect (Gaussian blur, pixelation, blackout). **Settings ▸
+   margins, and effect (blur, soft blur, pixelation, blackout). The default
+   **Blur** cannot be undone: each shape is first reduced to a coarse mosaic
+   (at most 8 cells across), then blurred smooth with a faint grain, so no
+   deblurring tool can bring back the face or plate. **Soft blur** is a plain
+   Gaussian blur; it looks a little cleaner, but a known blur can be partly
+   reversed. **Settings ▸
    Redaction & export ▸ Box shape** picks the outline: `Auto` (default) draws
    faces as ovals and plates and everything else as rectangles; `Ellipse` or
    `Rectangle` force one outline. Everything inside the outline is redacted
@@ -92,7 +97,7 @@ never prevents the app from starting.
 
 `blurcue-cli <inputs...>` loops ordinary direct-export jobs over independent
 input files (independent tracker state and output paths per file), with
-`--strip-audio`, `--effect blur|pixelate|blackout`, `--shape auto|rectangle|ellipse`,
+`--strip-audio`, `--effect blur|soft-blur|pixelate|blackout`, `--shape auto|rectangle|ellipse`,
 `--crf`, `--device`,
 `--detector`, and `--tracker` overrides. It is a batch adapter, not a
 required desktop component.

@@ -515,11 +515,7 @@ impl BlurCueApp {
                 });
                 let caps = self.cached_caps.clone();
                 let effect = self.model_settings.render.effect;
-                let redaction_label = match effect {
-                    blurcue_engine::runtime::EffectUi::Blur => "Blur",
-                    blurcue_engine::runtime::EffectUi::Pixelate => "Pixelate",
-                    blurcue_engine::runtime::EffectUi::Blackout => "Blackout",
-                };
+                let redaction_label = effect.as_str();
                 // The post-analysis FIRST SCREEN: the dock shows the result
                 // panel (cloned outcome — the panel borrows only classes).
                 let outcome = self.analysis_result.clone();

@@ -463,11 +463,8 @@ pub fn show(
                     kit::section_label(ui, p, "Effect");
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = tokens::SPACE_L;
-                        for (choice, label) in [
-                            (EffectUi::Blur, "Blur"),
-                            (EffectUi::Pixelate, "Pixelate"),
-                            (EffectUi::Blackout, "Blackout"),
-                        ] {
+                        for choice in EffectUi::ALL {
+                            let label = choice.as_str();
                             if ui
                                 .add_enabled(
                                     !job_running,
@@ -494,7 +491,7 @@ pub fn show(
                         });
                     };
                     match state.effect {
-                        EffectUi::Blur => {
+                        EffectUi::Blur | EffectUi::SoftBlur => {
                             number_row(ui, "Blur radius (px)", &mut state.blur_radius_px, 1..=200);
                         }
                         EffectUi::Pixelate => {

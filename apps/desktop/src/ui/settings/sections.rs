@@ -548,20 +548,12 @@ pub(super) fn export_section(
             |ui| {
                 let current = d.render.effect;
                 egui::ComboBox::from_id_salt("f-effect")
-                    .selected_text(match current {
-                        EffectUi::Blur => "Blur",
-                        EffectUi::Pixelate => "Pixelate",
-                        EffectUi::Blackout => "Blackout",
-                    })
+                    .selected_text(current.as_str())
                     .width(132.0)
                     .show_ui(ui, |ui| {
                         let mut changed = false;
-                        for (v, label) in [
-                            (EffectUi::Blur, "Blur"),
-                            (EffectUi::Pixelate, "Pixelate"),
-                            (EffectUi::Blackout, "Blackout"),
-                        ] {
-                            if ui.selectable_label(current == v, label).clicked() {
+                        for v in EffectUi::ALL {
+                            if ui.selectable_label(current == v, v.as_str()).clicked() {
                                 d.render.effect = v;
                                 changed = true;
                             }
@@ -605,7 +597,7 @@ pub(super) fn export_section(
         // Dependent fields stay VISIBLE but disabled when their effect is
         // not active (the plan's dependent-control rule; the value
         // persists so a switch back re-enables the previous number).
-        let blur_on = d.render.effect == EffectUi::Blur;
+        let blur_on = d.render.effect.is_blur();
         let pixel_on = d.render.effect == EffectUi::Pixelate;
         let resp = number_row(
             ui,

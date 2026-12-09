@@ -18,8 +18,10 @@ use blurcue_domain::{PixelRect, RoiMask};
 /// Redaction effect applied to covered pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RedactEffect {
-    /// Gaussian blur, approximated by three separable box passes.
-    Blur { radius_px: u32 },
+    /// Gaussian blur, approximated by three separable box passes. `strong`
+    /// first collapses the shape to a coarse mosaic and adds a faint grain
+    /// after blurring, so the result cannot be deblurred back to a face.
+    Blur { radius_px: u32, strong: bool },
     /// Block-average pixelation.
     Pixelate { block_px: u32 },
     /// Solid blackout.
@@ -33,6 +35,13 @@ pub const BLUR_RADIUS_PER_SIDE: f32 = 0.2;
 /// Pixelation never leaves more than this many blocks across the shape's
 /// shorter side.
 pub const PIXELATE_MAX_BLOCKS_ACROSS: u32 = 8;
+/// Strong blur collapses the shape to at most this many mosaic cells
+/// across its shorter side before blurring: the detail a recogniser or a
+/// deconvolution would need is gone, not merely smoothed.
+pub const STRONG_BLUR_CELLS_ACROSS: u32 = 8;
+/// Peak amplitude (8-bit levels) of the grain added after a strong blur.
+/// Invisible at a glance, but it swamps what deconvolution would amplify.
+const STRONG_BLUR_GRAIN: i32 = 2;
 /// Ellipse outlines use this multiple of the box's inscribed-ellipse radii:
 /// the face (centred in its box) stays fully covered and only background
 /// corners fall outside the redaction.
@@ -57,7 +66,7 @@ impl RedactEffect {
     #[cfg(test)]
     fn radius(self) -> u32 {
         match self {
-            RedactEffect::Blur { radius_px } => radius_px,
+            RedactEffect::Blur { radius_px, .. } => radius_px,
             _ => 0,
         }
     }
@@ -67,15 +76,27 @@ impl RedactEffect {
     pub fn scaled_for(self, rect: PixelRect) -> RedactEffect {
         let side = rect.w.min(rect.h).max(0) as u32;
         match self {
-            RedactEffect::Blur { radius_px } => RedactEffect::Blur {
-                radius_px: radius_px.max((side as f32 * BLUR_RADIUS_PER_SIDE).round() as u32),
-            },
+            RedactEffect::Blur { radius_px, strong } => {
+                let mut radius_px =
+                    radius_px.max((side as f32 * BLUR_RADIUS_PER_SIDE).round() as u32);
+                if strong {
+                    // Blur at least one cell wide so no mosaic edge shows.
+                    radius_px = radius_px.max(strong_cell_px(side));
+                }
+                RedactEffect::Blur { radius_px, strong }
+            }
             RedactEffect::Pixelate { block_px } => RedactEffect::Pixelate {
                 block_px: block_px.max(side.div_ceil(PIXELATE_MAX_BLOCKS_ACROSS)),
             },
             RedactEffect::Blackout => RedactEffect::Blackout,
         }
     }
+}
+
+/// Mosaic cell size of a strong blur for a shape whose shorter side is
+/// `side` pixels.
+fn strong_cell_px(side: u32) -> u32 {
+    side.div_ceil(STRONG_BLUR_CELLS_ACROSS).max(2)
 }
 
 /// One resolved redaction region for a frame, in display pixel space.
@@ -217,13 +238,17 @@ impl ShapeGeom {
             if b.is_empty() {
                 return None;
             }
+            // A blurred mask gets a 1-px anti-aliased rim OUTSIDE the mask:
+            // every mask pixel (the object's own outline included) is fully
+            // redacted.
+            let rim = u32::from(matches!(effect, RedactEffect::Blur { .. }));
             return Some(Self {
                 region: Region::Mask,
-                feather: 0.0,
-                x0: b.x as u32,
-                y0: b.y as u32,
-                x1: b.right() as u32,
-                y1: b.bottom() as u32,
+                feather: rim as f32,
+                x0: (b.x as u32).saturating_sub(rim),
+                y0: (b.y as u32).saturating_sub(rim),
+                x1: (b.right() as u32 + rim).min(width),
+                y1: (b.bottom() as u32 + rim).min(height),
             });
         }
         let r = shape.rect_px;
@@ -286,7 +311,15 @@ impl ShapeGeom {
     fn alpha(&self, x: u32, y: u32, mask: Option<&RoiMask>) -> f32 {
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
         let d = match self.region {
-            Region::Mask => return if shape_contains(mask, x, y) { 1.0 } else { 0.0 },
+            Region::Mask => {
+                return if shape_contains(mask, x, y) {
+                    1.0
+                } else if self.feather > 0.0 && touches_mask(mask, x, y) {
+                    MASK_RIM_ALPHA
+                } else {
+                    0.0
+                };
+            }
             Region::Rect { x0, y0, x1, y1 } => {
                 let dx = (x0 - px).max(px - x1).max(0.0);
                 let dy = (y0 - py).max(py - y1).max(0.0);
@@ -342,7 +375,7 @@ fn snapshot_bounds(
                 geom.y1.div_ceil(b).saturating_mul(b).min(height),
             ))
         }
-        RedactEffect::Blur { radius_px } => {
+        RedactEffect::Blur { radius_px, .. } => {
             let pad = gaussian_pass_radius(radius_px) * BLUR_PASSES as u32;
             Some((
                 geom.x0.saturating_sub(pad),
@@ -391,10 +424,13 @@ impl Compositor {
         let blurred: Vec<Option<Vec<u8>>> = snapshots
             .iter()
             .zip(&effects)
-            .map(|(snap, e)| match (snap, e) {
-                (Some(snap), RedactEffect::Blur { radius_px }) => {
-                    Some(gaussian_blur(snap, *radius_px))
-                }
+            .zip(shapes)
+            .map(|((snap, e), shape)| match (snap, e) {
+                (Some(snap), RedactEffect::Blur { radius_px, strong }) => Some(if *strong {
+                    strong_blur(snap, *radius_px, shape.rect_px)
+                } else {
+                    gaussian_blur(snap, *radius_px)
+                }),
                 _ => None,
             })
             .collect();
@@ -468,6 +504,16 @@ impl Compositor {
 }
 
 const BLACKOUT_RGB: [u8; 3] = [8, 8, 8];
+/// Weight of the anti-aliased rim just outside a blurred mask.
+const MASK_RIM_ALPHA: f32 = 0.5;
+
+/// Whether a pixel outside the mask has a 4-neighbour inside it.
+fn touches_mask(mask: Option<&RoiMask>, x: u32, y: u32) -> bool {
+    (x > 0 && shape_contains(mask, x - 1, y))
+        || shape_contains(mask, x + 1, y)
+        || (y > 0 && shape_contains(mask, x, y - 1))
+        || shape_contains(mask, x, y + 1)
+}
 
 #[inline]
 fn shape_contains(mask: Option<&RoiMask>, x: u32, y: u32) -> bool {
@@ -576,13 +622,98 @@ fn gaussian_pass_radius(radius_px: u32) -> u32 {
 
 /// Gaussian-approximating blur of a whole snapshot.
 fn gaussian_blur(snap: &RoiSnapshot, radius_px: u32) -> Vec<u8> {
+    gaussian_blur_buf(&snap.data, snap.w as usize, snap.h as usize, radius_px)
+}
+
+fn gaussian_blur_buf(src: &[u8], w: usize, h: usize, radius_px: u32) -> Vec<u8> {
     let r = gaussian_pass_radius(radius_px) as usize;
-    let (w, h) = (snap.w as usize, snap.h as usize);
-    let mut out = box_blur_once(&snap.data, w, h, r);
+    let mut out = box_blur_once(src, w, h, r);
     for _ in 1..BLUR_PASSES {
         out = box_blur_once(&out, w, h, r);
     }
     out
+}
+
+/// Irreversible blur of a whole snapshot: a coarse mosaic anchored to the
+/// shape's box (so the cells travel with the object instead of shimmering
+/// as it moves), blurred smooth, plus a faint grain fixed to the same
+/// anchor. A plain Gaussian keeps every input pixel in a known linear
+/// mix that can be partly inverted; here only a few cell averages survive.
+fn strong_blur(snap: &RoiSnapshot, radius_px: u32, anchor: PixelRect) -> Vec<u8> {
+    let cell = strong_cell_px(anchor.w.min(anchor.h).max(0) as u32);
+    let mosaic = mosaic_anchored(snap, anchor.x, anchor.y, cell);
+    let mut out = gaussian_blur_buf(&mosaic, snap.w as usize, snap.h as usize, radius_px);
+    add_grain(&mut out, snap, anchor.x, anchor.y);
+    out
+}
+
+/// Replace every pixel of `snap` by the average of its mosaic cell; cells
+/// are `cell` px squares on a grid through `(ax, ay)`, clipped to `snap`.
+fn mosaic_anchored(snap: &RoiSnapshot, ax: i32, ay: i32, cell: u32) -> Vec<u8> {
+    let (w, h) = (snap.w as usize, snap.h as usize);
+    let cell = cell.max(1) as i64;
+    // Local coordinate of the first grid line at or before the snapshot.
+    let first = |origin: u32, anchor: i32| -> i64 {
+        let rel = origin as i64 - anchor as i64;
+        -rel.rem_euclid(cell)
+    };
+    let mut out = vec![0u8; snap.data.len()];
+    let mut cy = first(snap.y0, ay);
+    while cy < h as i64 {
+        let (y0, y1) = (cy.max(0) as usize, ((cy + cell) as usize).min(h));
+        let mut cx = first(snap.x0, ax);
+        while cx < w as i64 {
+            let (x0, x1) = (cx.max(0) as usize, ((cx + cell) as usize).min(w));
+            let mut acc = [0u64; 3];
+            for y in y0..y1 {
+                for px in snap.data[(y * w + x0) * 3..(y * w + x1) * 3].chunks_exact(3) {
+                    acc[0] += px[0] as u64;
+                    acc[1] += px[1] as u64;
+                    acc[2] += px[2] as u64;
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u64;
+            let avg = [
+                ((acc[0] + n / 2) / n) as u8,
+                ((acc[1] + n / 2) / n) as u8,
+                ((acc[2] + n / 2) / n) as u8,
+            ];
+            for y in y0..y1 {
+                for px in out[(y * w + x0) * 3..(y * w + x1) * 3].chunks_exact_mut(3) {
+                    px.copy_from_slice(&avg);
+                }
+            }
+            cx += cell;
+        }
+        cy += cell;
+    }
+    out
+}
+
+/// Add a deterministic luma grain of ±[`STRONG_BLUR_GRAIN`] levels, keyed
+/// on the pixel's position relative to the shape's anchor.
+fn add_grain(buf: &mut [u8], snap: &RoiSnapshot, ax: i32, ay: i32) {
+    let w = snap.w as usize;
+    for (i, px) in buf.chunks_exact_mut(3).enumerate() {
+        let x = (snap.x0 as i64 + (i % w) as i64 - ax as i64) as u32;
+        let y = (snap.y0 as i64 + (i / w) as i64 - ay as i64) as u32;
+        let span = (2 * STRONG_BLUR_GRAIN + 1) as u32;
+        let n = (grain_hash(x, y) % span) as i32 - STRONG_BLUR_GRAIN;
+        for c in px {
+            *c = (*c as i32 + n).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Small integer hash (lowbias32) of a 2-D position.
+#[inline]
+fn grain_hash(x: u32, y: u32) -> u32 {
+    let mut h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^ (h >> 16)
 }
 
 /// One separable sliding-window box blur pass (H + V) over an RGB8 buffer of
@@ -704,7 +835,8 @@ fn blend_rgb(orig: [u8; 3], blurred: [u8; 3], alpha: f32) -> [u8; 3] {
     ]
 }
 
-/// Write the blurred core of a shape (masks keep a 1-px anti-aliased rim).
+/// Write the blurred core of a shape at full strength (a mask's
+/// anti-aliased rim lies outside the mask and is drawn with the soft edges).
 fn apply_blur_core(
     frame: &mut FrameBuf,
     snap: &RoiSnapshot,
@@ -721,23 +853,7 @@ fn apply_blur_core(
                 continue;
             }
             let off = (local_y * sw + (fx - snap.x0) as usize) * 3;
-            let b = [blurred[off], blurred[off + 1], blurred[off + 2]];
-            let out = if mask.is_some() {
-                let is_edge = fx == 0
-                    || fy == 0
-                    || !shape_contains(mask, fx - 1, fy)
-                    || !shape_contains(mask, fx + 1, fy)
-                    || !shape_contains(mask, fx, fy - 1)
-                    || !shape_contains(mask, fx, fy + 1);
-                if is_edge {
-                    blend_rgb(snap.read(fx, fy), b, 0.65)
-                } else {
-                    b
-                }
-            } else {
-                b
-            };
-            frame.write(fx, fy, out);
+            frame.write(fx, fy, [blurred[off], blurred[off + 1], blurred[off + 2]]);
         }
     }
 }
@@ -828,7 +944,10 @@ mod tests {
         let shapes = vec![ResolvedShape {
             rect_px: PixelRect::new(16, 16, 16, 16).unwrap(),
             mask: None,
-            effect: RedactEffect::Blur { radius_px: 4 },
+            effect: RedactEffect::Blur {
+                radius_px: 4,
+                strong: false,
+            },
             outline: Outline::Rect,
         }];
         {
@@ -914,7 +1033,10 @@ mod tests {
         let (w, h) = (96u32, 64u32);
         let mut data = checker(w, h);
         let original = data.clone();
-        let blur = RedactEffect::Blur { radius_px: 6 };
+        let blur = RedactEffect::Blur {
+            radius_px: 6,
+            strong: false,
+        };
         let s = shape(24, 16, 32, 32, blur, Outline::Rect);
         let mut fb = FrameBuf::new(&mut data, w, h);
         Compositor::new().apply(&mut fb, std::slice::from_ref(&s));
@@ -978,7 +1100,10 @@ mod tests {
                 8,
                 48,
                 48,
-                RedactEffect::Blur { radius_px: 8 },
+                RedactEffect::Blur {
+                    radius_px: 8,
+                    strong: false,
+                },
                 Outline::Ellipse,
             ),
             shape(60, 24, 12, 12, RedactEffect::Blackout, Outline::Rect),
@@ -1040,11 +1165,17 @@ mod tests {
     fn effect_strength_scales_with_shape_size() {
         let small = PixelRect::new(0, 0, 40, 60).unwrap();
         let big = PixelRect::new(0, 0, 400, 500).unwrap();
-        let blur = RedactEffect::Blur { radius_px: 24 };
+        let blur = RedactEffect::Blur {
+            radius_px: 24,
+            strong: false,
+        };
         assert_eq!(blur.scaled_for(small), blur, "small shapes keep the base");
         assert_eq!(
             blur.scaled_for(big),
-            RedactEffect::Blur { radius_px: 80 },
+            RedactEffect::Blur {
+                radius_px: 80,
+                strong: false
+            },
             "big shapes blur in proportion"
         );
         let pix = RedactEffect::Pixelate { block_px: 24 };
@@ -1076,7 +1207,10 @@ mod tests {
         let shape = ResolvedShape {
             rect_px: PixelRect::new(50, 50, 400, 400).unwrap(),
             mask: None,
-            effect: RedactEffect::Blur { radius_px: 24 },
+            effect: RedactEffect::Blur {
+                radius_px: 24,
+                strong: false,
+            },
             outline: Outline::Rect,
         };
         let mut buf = FrameBuf::new(&mut data, w, h);
@@ -1094,5 +1228,181 @@ mod tests {
             "residual contrast {} inside the shape",
             hi - lo
         );
+    }
+
+    /// Frame filled with `bg`, with a 2-px checker of `hi`/`lo` (phase
+    /// `flip`) inside `[x0, x0 + n) x [y0, y0 + n)`.
+    fn checker_face(w: u32, h: u32, x0: u32, y0: u32, n: u32, flip: bool) -> Vec<u8> {
+        let mut data = vec![100u8; (w * h * 3) as usize];
+        for y in y0..y0 + n {
+            for x in x0..x0 + n {
+                let on = ((x + y) % 2 == 0) ^ flip;
+                let v = if on { 210 } else { 30 };
+                let o = ((y * w + x) * 3) as usize;
+                data[o..o + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn strong_blur_keeps_only_cell_averages() {
+        // Two different "faces" whose mosaic cells have equal averages must
+        // redact to the exact same pixels: nothing beyond the coarse cell
+        // means survives, so no deblurring can tell them apart.
+        let (w, h) = (128u32, 128u32);
+        let s = shape(
+            32,
+            32,
+            64,
+            64,
+            RedactEffect::Blur {
+                radius_px: 12,
+                strong: true,
+            },
+            Outline::Rect,
+        );
+        let mut a = checker_face(w, h, 32, 32, 64, false);
+        let mut b = checker_face(w, h, 32, 32, 64, true);
+        assert_ne!(a, b);
+        Compositor::new().apply(&mut FrameBuf::new(&mut a, w, h), std::slice::from_ref(&s));
+        Compositor::new().apply(&mut FrameBuf::new(&mut b, w, h), std::slice::from_ref(&s));
+        assert_eq!(a, b, "strong blur leaked sub-cell detail");
+    }
+
+    #[test]
+    fn soft_blur_still_distinguishes_the_same_faces() {
+        // Control for the test above: a plain Gaussian keeps a trace of the
+        // pattern's phase (that is what makes it invertible).
+        let (w, h) = (128u32, 128u32);
+        let s = shape(
+            32,
+            32,
+            64,
+            64,
+            RedactEffect::Blur {
+                radius_px: 2,
+                strong: false,
+            },
+            Outline::Rect,
+        );
+        let mut a = checker_face(w, h, 32, 32, 64, false);
+        let mut b = checker_face(w, h, 32, 32, 64, true);
+        Compositor::new().apply(&mut FrameBuf::new(&mut a, w, h), std::slice::from_ref(&s));
+        Compositor::new().apply(&mut FrameBuf::new(&mut b, w, h), std::slice::from_ref(&s));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn strong_blur_is_deterministic_and_flat_inside_large_shapes() {
+        let (w, h) = (500u32, 500u32);
+        let mut data = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x / 6 + y / 6) % 2 == 0 { 230 } else { 20 };
+                let o = ((y * w + x) * 3) as usize;
+                data[o..o + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        let original = data.clone();
+        let s = shape(
+            50,
+            50,
+            400,
+            400,
+            RedactEffect::Blur {
+                radius_px: 24,
+                strong: true,
+            },
+            Outline::Rect,
+        );
+        Compositor::new().apply(
+            &mut FrameBuf::new(&mut data, w, h),
+            std::slice::from_ref(&s),
+        );
+        let (mut lo, mut hi) = (255u8, 0u8);
+        for y in 150..350u32 {
+            for x in 150..350u32 {
+                let v = data[((y * w + x) * 3) as usize];
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        // Only the faint grain (and smooth cell gradients) remain.
+        assert!(
+            hi - lo < 16,
+            "residual contrast {} inside the shape",
+            hi - lo
+        );
+        let mut again = original.clone();
+        Compositor::new().apply(
+            &mut FrameBuf::new(&mut again, w, h),
+            std::slice::from_ref(&s),
+        );
+        assert_eq!(data, again);
+        // Far outside the shape nothing changed.
+        assert_eq!(px(&data, w, 2, 2), px(&original, w, 2, 2));
+    }
+
+    #[test]
+    fn strong_blur_radius_covers_a_mosaic_cell() {
+        // Small base radius on a mid-size shape: the radius grows to at
+        // least one cell so no mosaic edge is visible.
+        let rect = PixelRect::new(0, 0, 30, 160).unwrap();
+        let e = RedactEffect::Blur {
+            radius_px: 1,
+            strong: true,
+        }
+        .scaled_for(rect);
+        assert!(e.radius() >= strong_cell_px(30), "{e:?}");
+    }
+
+    #[test]
+    fn blurred_mask_redacts_its_own_outline_fully() {
+        // Mask = 16x16 square at (16,16) inside a 32x32 ROI at (8,8).
+        let (w, h) = (48u32, 48u32);
+        let mut data = checker(w, h);
+        let original = data.clone();
+        let stride = RoiMask::stride(32) as usize;
+        let mut bits = vec![0u8; stride * 32];
+        for y in 8..24usize {
+            bits[y * stride + 1] = 0xFF;
+            bits[y * stride + 2] = 0xFF;
+        }
+        let mask = RoiMask::new(PixelRect::new(8, 8, 32, 32).unwrap(), bits).unwrap();
+        let blur = RedactEffect::Blur {
+            radius_px: 4,
+            strong: false,
+        };
+        let s = ResolvedShape {
+            rect_px: PixelRect::new(8, 8, 32, 32).unwrap(),
+            mask: Some(mask),
+            effect: blur,
+            outline: Outline::Rect,
+        };
+        Compositor::new().apply(
+            &mut FrameBuf::new(&mut data, w, h),
+            std::slice::from_ref(&s),
+        );
+
+        let mut src = original.clone();
+        let snap = RoiSnapshot::capture(&FrameBuf::new(&mut src, w, h), 0, 0, w, h);
+        let full = gaussian_blur(&snap, blur.scaled_for(s.rect_px).radius());
+        // Mask edge pixels (first/last row and column) are fully blurred.
+        for (x, y) in [(16, 16), (31, 16), (16, 31), (31, 31), (20, 16), (16, 20)] {
+            assert_eq!(px(&data, w, x, y), px(&full, w, x, y), "({x},{y}) diluted");
+        }
+        // The rim just outside is a blend; two pixels out is untouched.
+        let (o, f, d) = (
+            px(&original, w, 15, 20)[0] as i32,
+            px(&full, w, 15, 20)[0] as i32,
+            px(&data, w, 15, 20)[0] as i32,
+        );
+        assert!(
+            o == f || (d != o && d != f),
+            "rim: orig {o}, blur {f}, got {d}"
+        );
+        assert_eq!(px(&data, w, 14, 20), px(&original, w, 14, 20));
+        assert_eq!(px(&data, w, 33, 20), px(&original, w, 33, 20));
     }
 }

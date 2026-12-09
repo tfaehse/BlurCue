@@ -48,7 +48,7 @@ struct Args {
     /// Box outline override: auto (ellipses for faces) | rectangle | ellipse.
     #[arg(long)]
     shape: Option<String>,
-    /// Redaction effect override: blur | pixelate | blackout.
+    /// Redaction effect override: blur | soft-blur | pixelate | blackout.
     #[arg(long)]
     effect: Option<String>,
     /// Video quality override (CRF 0–51; lower = higher quality).
@@ -126,12 +126,10 @@ fn main() {
         };
     }
     if let Some(effect) = args.effect.as_deref() {
-        settings.render.effect = match effect {
-            "blur" => blurcue_engine::settings::EffectChoice::Blur,
-            "pixelate" => blurcue_engine::settings::EffectChoice::Pixelate,
-            "blackout" => blurcue_engine::settings::EffectChoice::Blackout,
-            other => {
-                eprintln!("unknown effect: {other} (expected blur|pixelate|blackout)");
+        settings.render.effect = match blurcue_engine::settings::EffectChoice::parse(effect) {
+            Some(v) => v,
+            None => {
+                eprintln!("unknown effect: {effect} (expected blur|soft-blur|pixelate|blackout)");
                 std::process::exit(2);
             }
         };

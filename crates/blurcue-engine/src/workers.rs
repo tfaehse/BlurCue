@@ -26,7 +26,7 @@ use blurcue_inference::segmentation::EfficientSam;
 use blurcue_inference::tracking::UeTrackGraph;
 
 use crate::EngineError;
-use crate::pipeline::mask::{MaskCandidate, MaskRefineRequest, probe_mask};
+use crate::pipeline::mask::{MaskCandidate, MaskFrameSource, MaskRefineRequest, probe_mask_with};
 use crate::pipeline::retrack::{WalkPlan, WalkReceipt, run_tracking_walk};
 
 /// Snap result: the mask's tight bounds as a normalized display-space rect
@@ -82,7 +82,9 @@ pub struct Workers {
 }
 
 impl Workers {
-    pub fn spawn(device: DeviceChoice) -> Self {
+    /// `shared_frames` is where the canvas preview publishes the frame on
+    /// screen; mask probes for that frame skip decoding entirely.
+    pub fn spawn(device: DeviceChoice, shared_frames: crate::frame_share::RecentRawFrame) -> Self {
         let (track_tx, track_rx) = mpsc::channel::<TrackMsg>();
         let (mask_tx, mask_rx) = mpsc::channel::<MaskMsg>();
         std::thread::Builder::new()
@@ -91,7 +93,7 @@ impl Workers {
             .expect("spawn track worker");
         std::thread::Builder::new()
             .name("blurcue-mask-worker".into())
-            .spawn(move || mask_worker(mask_rx, device))
+            .spawn(move || mask_worker(mask_rx, device, shared_frames))
             .expect("spawn mask worker");
         Self { track_tx, mask_tx }
     }
@@ -202,14 +204,20 @@ fn walk_with_warm_session(
     run_tracking_walk(plan, graph.as_mut().expect("just opened"), cancel, progress)
 }
 
-fn mask_worker(rx: Receiver<MaskMsg>, device: DeviceChoice) {
+fn mask_worker(
+    rx: Receiver<MaskMsg>,
+    device: DeviceChoice,
+    shared_frames: crate::frame_share::RecentRawFrame,
+) {
     let mut session: Option<EfficientSam> = None;
+    let mut frames = MaskFrameSource::new(Some(shared_frames));
     while let Ok(msg) = rx.recv() {
         match msg {
             MaskMsg::Reset => {
                 // Sessions and the bounded embedding cache are dropped with
-                // the struct.
+                // the struct; the open video reader goes too.
                 session = None;
+                frames.reset();
             }
             MaskMsg::Snap {
                 request,
@@ -221,7 +229,7 @@ fn mask_worker(rx: Receiver<MaskMsg>, device: DeviceChoice) {
                     continue;
                 }
                 let started = Instant::now();
-                let result = probe_with_warm_session(&mut session, &request, device);
+                let result = probe_with_warm_session(&mut session, &mut frames, &request, device);
                 let out = result.and_then(|candidate| match candidate.tight_snap_box() {
                     Some(rect) if plausible_snap(&request.rect, &rect) => Ok(SnapBox {
                         rect,
@@ -252,7 +260,7 @@ fn mask_worker(rx: Receiver<MaskMsg>, device: DeviceChoice) {
                     let _ = respond.send(Err(EngineError::Cancelled));
                     continue;
                 }
-                let result = probe_with_warm_session(&mut session, &request, device);
+                let result = probe_with_warm_session(&mut session, &mut frames, &request, device);
                 let _ = respond.send(result);
             }
         }
@@ -261,6 +269,7 @@ fn mask_worker(rx: Receiver<MaskMsg>, device: DeviceChoice) {
 
 fn probe_with_warm_session(
     session: &mut Option<EfficientSam>,
+    frames: &mut MaskFrameSource,
     request: &MaskRefineRequest,
     device: DeviceChoice,
 ) -> Result<MaskCandidate, EngineError> {
@@ -277,7 +286,7 @@ fn probe_with_warm_session(
             EngineError::Config(format!("segmentation pack failed to activate: {e}"))
         })?);
     }
-    probe_mask(session.as_mut().expect("just opened"), request)
+    probe_mask_with(session.as_mut().expect("just opened"), frames, request)
 }
 
 /// Canonical embedding-cache key components (see [`MaskRefineRequest`]).

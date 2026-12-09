@@ -77,6 +77,39 @@ pub fn build_presentation_times(
     }
 }
 
+/// Preload `snapshot`'s stored presentation index into `reader`, so seeks
+/// land on the right keyframe instead of decoding forward from the start of
+/// the stream (seconds to minutes deep into long clips). Returns how many
+/// frames were preloaded; 0 when the index is not stored yet (background
+/// indexing still running) — the reader then still seeks exactly, just
+/// slowly.
+pub fn preload_index_from_snapshot(
+    snapshot: &blurcue_project::snapshot::Snapshot,
+    reader: &mut SourceReader,
+) -> usize {
+    match snapshot.presentation_times(blurcue_domain::SourceId(1)) {
+        Ok(times) if !times.is_empty() => match reader.preload_presentation_index(&times) {
+            Ok(()) => times.len(),
+            Err(e) => {
+                log::debug!("stored presentation index not preloaded: {e}");
+                0
+            }
+        },
+        _ => 0,
+    }
+}
+
+/// [`preload_index_from_snapshot`] for a project file on disk (read-only).
+pub fn preload_stored_index(project_path: &Path, reader: &mut SourceReader) -> usize {
+    match blurcue_project::snapshot::Snapshot::open_read_only(project_path) {
+        Ok(snapshot) => preload_index_from_snapshot(&snapshot, reader),
+        Err(e) => {
+            log::debug!("stored presentation index unavailable: {e}");
+            0
+        }
+    }
+}
+
 /// Result of comparing a stored frame index against a fresh demux scan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexCheck {

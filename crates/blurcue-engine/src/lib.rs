@@ -9,6 +9,7 @@ pub mod delivery;
 pub mod diagnostics;
 pub mod download;
 pub mod editor;
+pub mod frame_share;
 pub mod jobs;
 pub mod media_index;
 pub mod pipeline;

@@ -342,6 +342,7 @@ impl BlurCueApp {
             OwnedDialog::Settings => self.settings_page.open,
             OwnedDialog::Propagate => self.propagate.open,
             OwnedDialog::MaskPreview => self.mask_preview.is_some(),
+            OwnedDialog::OverlayPreview => self.overlay_preview.is_some(),
             OwnedDialog::Relink => self.relink.is_some(),
             OwnedDialog::Diagnostics => self.show_diagnostics,
             OwnedDialog::Shortcuts => self.show_shortcuts,
@@ -398,6 +399,7 @@ impl BlurCueApp {
                 self.propagate_anchor = None;
             }
             OwnedDialog::MaskPreview => self.discard_mask_preview(),
+            OwnedDialog::OverlayPreview => self.overlay_preview = None,
             OwnedDialog::Relink => self.relink = None,
             OwnedDialog::Diagnostics => self.show_diagnostics = false,
             OwnedDialog::Shortcuts => self.show_shortcuts = false,
@@ -545,6 +547,9 @@ impl BlurCueApp {
                         }
                         if item(ui, "Refine all boxes to masks…", String::new()) {
                             self.start_mask_batch();
+                        }
+                        if item(ui, "Find burned-in text…", String::new()) {
+                            self.start_overlay_scan();
                         }
                         if item(ui, "Export video…", String::new()) {
                             self.open_export_dialog(None);

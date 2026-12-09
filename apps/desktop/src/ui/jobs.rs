@@ -129,6 +129,7 @@ pub fn job_activity_text(kind: JobKindUi) -> String {
         JobKindUi::MaskRefine => "Refining mask…",
         JobKindUi::MaskBatch => "Refining masks…",
         JobKindUi::Indexing => "Indexing frames…",
+        JobKindUi::OverlayScan => "Looking for burned-in text…",
     }
     .to_owned()
 }

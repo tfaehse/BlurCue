@@ -273,6 +273,32 @@ impl BlurCueApp {
             // Bridge-internal staged-analysis handoff: consumed by the real
             // bridge's poll loop; the UI never sees it.
             JobEventUi::StagedReady { .. } => {}
+            JobEventUi::OverlaysFound {
+                job: _,
+                document_id,
+                regions,
+            } => {
+                // Regions describe the source video, not a revision: only a
+                // document switch invalidates them.
+                if self.project.as_ref().map(|p| p.document_id.as_str())
+                    != Some(document_id.as_str())
+                {
+                    return;
+                }
+                if regions.is_empty() {
+                    self.toast(
+                        "No burned-in text found (overlays are only detected in moving footage)",
+                        ToastKind::Info,
+                    );
+                    return;
+                }
+                self.push_dialog(OwnedDialog::OverlayPreview, self.ctx_focus());
+                self.overlay_preview = Some(OverlayPreviewState {
+                    chosen: vec![true; regions.len()],
+                    regions,
+                    document_id,
+                });
+            }
             // Background box snap for a drawn keyframe: apply the tight
             // bounds as ONE undoable edit to the SAME human keyframe when
             // the pin still matches; an empty/failed snap keeps the drawn
@@ -790,6 +816,33 @@ impl BlurCueApp {
 
     /// One-click batch refinement of every unmasked box observation into an
     /// accepted mask (pack-gated on segmentation; progress in the job strip).
+    /// Scan the open video for burned-in on-screen text (dashcam date,
+    /// speed, GPS). Model-free: no packs needed.
+    pub(super) fn start_overlay_scan(&mut self) {
+        match self.bridge.start_overlay_scan() {
+            Ok(id) => {
+                self.known_jobs.insert(id);
+                self.jobs.push(JobRecord {
+                    id,
+                    kind: JobKindUi::OverlayScan,
+                    label: "Find burned-in text".into(),
+                    completed: 0,
+                    total: None,
+                    stage: None,
+                    started: Instant::now(),
+                    finished: None,
+                    finished_at: None,
+                    project: self.project_label(),
+                    output: None,
+                });
+            }
+            Err(e) => self.toast(
+                format!("Could not look for burned-in text: {e}"),
+                ToastKind::Error,
+            ),
+        }
+    }
+
     pub(super) fn start_mask_batch(&mut self) {
         let caps = self.bridge.capabilities();
         if !caps.segmentation.available {

@@ -1081,6 +1081,32 @@ impl EngineRuntime {
         self.session()?.class_map().map_err(map_engine_err)
     }
 
+    /// Whether `track` may be snapped or refined to a mask (burned-in text
+    /// keeps its box; see [`crate::overlay::class_takes_masks`]).
+    pub fn track_takes_masks(&self, track: TrackId) -> BridgeResult<bool> {
+        let session = self.session()?;
+        let classes = session.class_map().map_err(map_engine_err)?;
+        let class = session
+            .tracks()
+            .map_err(map_engine_err)?
+            .into_iter()
+            .find(|t| t.id == track)
+            .map(|t| t.class);
+        Ok(class
+            .and_then(|c| classes.name(c))
+            .is_none_or(crate::overlay::class_takes_masks))
+    }
+
+    fn require_mask_track(&self, track: TrackId) -> BridgeResult<()> {
+        if self.track_takes_masks(track)? {
+            Ok(())
+        } else {
+            Err(BridgeError::Job(
+                "burned-in text keeps its box; masks don't apply to it".into(),
+            ))
+        }
+    }
+
     pub fn mask(
         &self,
         id: blurcue_domain::track::MaskId,
@@ -1407,6 +1433,66 @@ impl EngineRuntime {
         });
         self.attach_thread(id, handle);
         Ok(id)
+    }
+
+    /// Scan the open video for burned-in on-screen text (dashcam date,
+    /// speed, GPS): delivers `OverlaysFound` with the regions to confirm.
+    /// Nothing is changed until [`Self::redact_overlays`].
+    pub fn start_overlay_scan(&mut self) -> BridgeResult<u64> {
+        let info = self.info.clone().ok_or(BridgeError::NoProject)?;
+        let id = self.allocate_job();
+        let cancel = self.jobs[&id].cancel.clone();
+        let tx = self.job_tx(id);
+        let handle = std::thread::spawn(move || {
+            let outcome =
+                match crate::overlay::detect_overlays(&info.source.path, Some(&info.path), &cancel)
+                {
+                    Ok(found) => {
+                        let regions: Vec<NormalizedRect> = found.iter().map(|r| r.rect).collect();
+                        let n = regions.len() as u64;
+                        let _ = tx.send(JobEventUi::OverlaysFound {
+                            job: id,
+                            document_id: info.document_id.clone(),
+                            regions,
+                        });
+                        JobOutcomeUi::Completed(JobReceiptUi {
+                            kind: JobKindUi::OverlayScan,
+                            outputs: Vec::new(),
+                            output_sha256: Vec::new(),
+                            frames_written: n,
+                            audio_packets_written: 0,
+                            revision: None,
+                            detector_schedule: None,
+                            project_label: None,
+                            job_tag: format!("overlay-scan-{n}"),
+                        })
+                    }
+                    Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
+                    Err(e) => JobOutcomeUi::Failed(map_engine_err(e).to_string()),
+                };
+            let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
+        });
+        self.attach_thread(id, handle);
+        Ok(id)
+    }
+
+    /// Redact confirmed burned-in text regions for the whole clip as one
+    /// undoable edit (one "text" track per region, held over every frame).
+    pub fn redact_overlays(
+        &mut self,
+        regions: &[NormalizedRect],
+        expected_base: RevisionId,
+    ) -> BridgeResult<EditAck> {
+        let created = crate::overlay::redact_overlays(self.session_mut()?, regions, expected_base)?;
+        let revision = self.session()?.head_revision().map_err(map_engine_err)?;
+        if let Some(info) = self.info.as_mut() {
+            info.head_revision = revision;
+        }
+        Ok(EditAck {
+            revision,
+            created_tracks: created,
+            created_suppressions: Vec::new(),
+        })
     }
 
     pub fn start_analysis(&mut self) -> BridgeResult<u64> {
@@ -1795,6 +1881,7 @@ impl EngineRuntime {
         frame: FrameKey,
         rect: NormalizedRect,
     ) -> BridgeResult<u64> {
+        self.require_mask_track(track)?;
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let base = self.session()?.head_revision().map_err(map_engine_err)?;
         let request = snap_request(&info, frame, rect, self.track_takes_centre_point(track)?);
@@ -1879,6 +1966,7 @@ impl EngineRuntime {
         frame: FrameKey,
         rect: NormalizedRect,
     ) -> BridgeResult<u64> {
+        self.require_mask_track(track)?;
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let base = self.session()?.head_revision().map_err(map_engine_err)?;
         let request = snap_request(&info, frame, rect, self.track_takes_centre_point(track)?);
@@ -2532,6 +2620,33 @@ mod in_app_flow {
         let d = std::env::temp_dir().join(format!("blurcue-inapp-{}-{}", tag, std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn burned_in_text_tracks_refuse_snap_and_mask_refine() {
+        let work = workdir("text-masks");
+        let project = work.join("text.blurcue");
+        let mut bridge = EngineRuntime::new();
+        bridge
+            .create_project_for_video(&fixture(), &project)
+            .expect("open video");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while bridge.poll_index() != IndexPoll::Completed {
+            assert!(Instant::now() < deadline, "indexing timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rect = NormalizedRect::new(0.0, 0.0, 0.25, 0.09).unwrap();
+        let base = bridge.head_revision().unwrap();
+        bridge.redact_overlays(&[rect], base).expect("redact");
+        let track = bridge.tracks().unwrap()[0].id;
+        assert!(!bridge.track_takes_masks(track).unwrap());
+        let frame = FrameKey::new(SINGLE_SOURCE, blurcue_domain::FrameIndex(3));
+        assert!(bridge.start_box_snap(track, frame, rect).is_err());
+        assert!(bridge.start_mask_refine(track, frame, rect).is_err());
+        // Unknown tracks (and every detector class) stay maskable.
+        assert!(bridge.track_takes_masks(TrackId(9999)).unwrap());
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

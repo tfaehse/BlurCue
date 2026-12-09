@@ -167,9 +167,12 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
     let mut boxes_total = 0u64;
     let classes = doc_session.class_map()?;
     for track in doc_session.tracks()? {
-        let centre_point = classes
-            .name(track.class)
-            .is_some_and(crate::pipeline::mask::centre_point_for_class);
+        // Burned-in text keeps its box (see `class_takes_masks`).
+        let class_name = classes.name(track.class).unwrap_or_default();
+        if !crate::overlay::class_takes_masks(class_name) {
+            continue;
+        }
+        let centre_point = crate::pipeline::mask::centre_point_for_class(class_name);
         for obs in doc_session.observations_for_track(track.id)? {
             if obs.mask.is_some() {
                 continue;

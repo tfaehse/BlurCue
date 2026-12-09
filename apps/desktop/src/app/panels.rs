@@ -706,6 +706,18 @@ impl BlurCueApp {
                         .expect("candidate roi rect"),
                     })
                 });
+                let overlay_suggestions: Vec<NormalizedRect> = self
+                    .overlay_preview
+                    .as_ref()
+                    .map(|p| {
+                        p.regions
+                            .iter()
+                            .zip(&p.chosen)
+                            .filter(|(_, c)| **c)
+                            .map(|(r, _)| *r)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let data = CanvasData {
                     observations: &obs,
                     class_map: &self.class_map,
@@ -720,6 +732,7 @@ impl BlurCueApp {
                     preview_unavailable,
                     // Snapping is automatic now: no pending-preview overlay.
                     snap_preview: None,
+                    overlay_suggestions: &overlay_suggestions,
                     mask_overlay,
                 };
                 let mut canvas_state = std::mem::take(&mut self.canvas);

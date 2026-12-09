@@ -250,69 +250,6 @@ pub(super) fn detection_section(
                 if changed {
                     edited = true;
                 }
-                let changed = form_row(
-                    ui,
-                    p,
-                    "Max GPU batch size",
-                    "Maximum tiles/frames processed together in one GPU call (lower if you hit GPU out-of-memory; 1 disables batching)",
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            let drag_changed = ui
-                                .add(
-                                    egui::DragValue::new(&mut d.detector.max_batch_size)
-                                        .range(1..=64)
-                                        .speed(1.0),
-                                )
-                                .changed();
-                            let btn_label = if probe_running {
-                                "Probing…"
-                            } else {
-                                "Auto-detect"
-                            };
-                            if ui
-                                .add_enabled(
-                                    !probe_running,
-                                    egui::Button::new(btn_label),
-                                )
-                                .on_hover_text(
-                                    "Benchmark ascending batch sizes for the selected model and pick the fastest safe setting (CoreML/CPU uses 1)",
-                                )
-                                .clicked()
-                            {
-                                *action = Some(SettingsAction::ProbeBatchSize(
-                                    d.detector.variant,
-                                    d.device,
-                                ));
-                            }
-                            drag_changed
-                        })
-                        .inner
-                    },
-                );
-                if changed {
-                    edited = true;
-                }
-                if let Some(note) = probe_note {
-                    ui.label("");
-                    ui.label(meta(note, p));
-                    ui.end_row();
-                }
-                let changed = form_row(
-                    ui,
-                    p,
-                    "ROI zoom refinement",
-                    "Run extra zoomed-in crops around small or low-confidence objects (improves distant recall at the cost of extra detector calls)",
-                    |ui| {
-                        ui.checkbox(&mut d.detector.roi_zoom_refine, "")
-                            .on_hover_text(
-                                "Schedules up to 4 centered square zoom crops around small active tracks and low-confidence detections",
-                            )
-                            .changed()
-                    },
-                );
-                if changed {
-                    edited = true;
-                }
             });
         });
 

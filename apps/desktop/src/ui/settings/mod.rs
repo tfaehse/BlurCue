@@ -279,6 +279,8 @@ pub fn show(
         .collapsible(false)
         // Navigation (200) + gap (8) + content pane (644): the window fits its content.
         .default_size([852.0, 640.0])
+        // Never taller than the app window (the resize handle stays reachable).
+        .max_height((ctx.content_rect().height() - 40.0).max(400.0))
         .show(ctx, |ui| {
             // (No repeated heading: the WINDOW title is the mockup's
             // "Settings" header; its X is the mock's "Close".)
@@ -365,9 +367,12 @@ pub fn show(
                     );
                 }
 
-                // --- Content pane (capped to viewport height; the ScrollArea
-                // shrinks to the pane) — full width when narrow ----------
-                let pane_h = (ui.available_height() - 60.0).clamp(220.0, 520.0);
+                // --- Content pane (follows the window height, so dragging the
+                // window's edge makes it taller; the ScrollArea shrinks to the
+                // pane) — full width when narrow. 90 px stay free for the
+                // footer: a pane that left less would grow the window by
+                // itself every frame. ------------------------------------
+                let pane_h = (ui.available_height() - 90.0).max(220.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(
                         if narrow {

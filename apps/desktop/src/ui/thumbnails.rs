@@ -187,6 +187,37 @@ pub fn slot_for_index(index: u32, stride: u32) -> u32 {
     index - (index % stride)
 }
 
+/// Slot stride for a zoom level: the largest power of two whose slot is at
+/// most `target_px` wide (at least 1). Powers of two nest — every slot of a
+/// coarser stride is also a slot of the finer ones — so thumbnails cached
+/// at one zoom are reused at the next.
+pub fn stride_for_zoom(frames_per_px: f32, target_px: f32) -> u32 {
+    let frames = (frames_per_px * target_px).max(1.0);
+    if !frames.is_finite() || frames >= (1u32 << 31) as f32 {
+        return 1 << 31;
+    }
+    1 << (frames as u32).ilog2()
+}
+
+/// Texture coordinates that fill a `slot_aspect` (w/h) rect with an image
+/// of `image_aspect` without stretching: the image is scaled to cover the
+/// rect and the overflow is cropped evenly from both sides (film strip).
+/// Returns `(u0, v0, u1, v1)`.
+pub fn cover_uv(image_aspect: f32, slot_aspect: f32) -> (f32, f32, f32, f32) {
+    if image_aspect <= 0.0 || slot_aspect <= 0.0 {
+        return (0.0, 0.0, 1.0, 1.0);
+    }
+    if image_aspect > slot_aspect {
+        let keep = slot_aspect / image_aspect;
+        let u0 = (1.0 - keep) / 2.0;
+        (u0, 0.0, u0 + keep, 1.0)
+    } else {
+        let keep = image_aspect / slot_aspect;
+        let v0 = (1.0 - keep) / 2.0;
+        (0.0, v0, 1.0, v0 + keep)
+    }
+}
+
 /// Chooses which visible slots to request. Pure: returns at most
 /// `max_batch` slot indices, nearest `focus` (the playhead) first, skipping
 /// cached / already-requested / known-unavailable slots. The caller must
@@ -239,6 +270,34 @@ pub fn plan_and_mark(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stride_follows_the_zoom_in_nesting_powers_of_two() {
+        // 48 px target: 1 frame per px -> 32 (the largest power <= 48).
+        assert_eq!(stride_for_zoom(1.0, 48.0), 32);
+        assert_eq!(stride_for_zoom(0.5, 48.0), 16);
+        // Zoomed in past one frame per slot: every frame is a slot.
+        assert_eq!(stride_for_zoom(0.001, 48.0), 1);
+        // Zoomed far out (15 min at 60 fps across 1400 px).
+        assert_eq!(stride_for_zoom(54_000.0 / 1400.0, 48.0), 1024);
+        // Nesting: slots of the coarser stride are slots of the finer one.
+        assert_eq!(slot_for_index(1024, 32), 1024);
+    }
+
+    #[test]
+    fn cover_crops_instead_of_stretching() {
+        // A 16:9 image in a 4:1 slot keeps full width, crops top/bottom.
+        let (u0, v0, u1, v1) = cover_uv(16.0 / 9.0, 4.0);
+        assert_eq!((u0, u1), (0.0, 1.0));
+        assert!((v1 - v0 - (16.0 / 9.0) / 4.0).abs() < 1e-6);
+        assert!((v0 - (1.0 - (v1 - v0)) / 2.0).abs() < 1e-6, "centred");
+        // ... and in a 1:1 slot keeps full height, crops the sides.
+        let (u0, v0, u1, v1) = cover_uv(16.0 / 9.0, 1.0);
+        assert_eq!((v0, v1), (0.0, 1.0));
+        assert!((u1 - u0 - 9.0 / 16.0).abs() < 1e-6);
+        // Same aspect: the whole image.
+        assert_eq!(cover_uv(2.0, 2.0), (0.0, 0.0, 1.0, 1.0));
+    }
 
     fn px(seed: u8) -> ThumbPixels {
         ThumbPixels::solid(4, 3, seed, seed, seed)

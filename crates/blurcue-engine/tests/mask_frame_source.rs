@@ -110,6 +110,7 @@ impl Fixture {
             source_height: self.binding.coded_height,
             device: blurcue_inference::DeviceChoice::Cpu,
             project: with_project.then(|| self.project.clone()),
+            centre_point: true,
         }
     }
 }

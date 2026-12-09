@@ -317,3 +317,95 @@ fn batch_mask_is_one_undo_step_and_reuses_masks_for_still_boxes() {
     drop(session);
     std::fs::remove_dir_all(&work).ok();
 }
+
+/// Refiner whose masks surround the box but leave its middle empty (the
+/// "hair around a blurry face" failure); records each request's prompt.
+struct RingRefiner {
+    centre_points: Arc<Mutex<Vec<bool>>>,
+}
+
+impl BatchBoxRefiner for RingRefiner {
+    fn refine(
+        &mut self,
+        request: &MaskRefineRequest,
+        view: &PixelView<'_>,
+    ) -> Result<MaskCandidate, EngineError> {
+        self.centre_points
+            .lock()
+            .unwrap()
+            .push(request.centre_point);
+        let (fw, fh) = (view.width as f32, view.height as f32);
+        let (x0, y0) = ((request.rect.x * fw) as u32, (request.rect.y * fh) as u32);
+        let (w, h) = ((request.rect.w * fw) as u32, (request.rect.h * fh) as u32);
+        let data = (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    // Only the outer sixth on each side is set.
+                    x < w / 6 || x >= w - w / 6 || y < h / 6 || y >= h - h / 6
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(MaskCandidate {
+            roi_x: x0,
+            roi_y: y0,
+            width: w,
+            height: h,
+            data,
+            iou: 0.8,
+            coverage: 0.3,
+            frame_width: view.width,
+            frame_height: view.height,
+            inference_ms: 1,
+        })
+    }
+}
+
+#[test]
+fn batch_mask_keeps_face_boxes_whose_mask_misses_the_face() {
+    let video = fixture();
+    let work = std::env::temp_dir().join(format!("blurcue-mask-ring-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let project_path = work.join("ring.blurcue");
+    let mut session = EditorSession::create(&project_path, source_binding(&video)).unwrap();
+    // ClassId(1) = face (centre point + centre check), ClassId(0) = bicycle
+    // (box-only prompt; its centre may legitimately be background).
+    for (class, rect) in [
+        (ClassId(1), NormalizedRect::new(0.1, 0.1, 0.3, 0.3).unwrap()),
+        (ClassId(0), NormalizedRect::new(0.5, 0.5, 0.3, 0.3).unwrap()),
+    ] {
+        let head = session.head_revision().unwrap();
+        session
+            .draw_manual_box(FrameKey::new(SourceId(1), FrameIndex(5)), class, rect, head)
+            .unwrap();
+    }
+    drop(session);
+
+    let centre_points = Arc::new(Mutex::new(Vec::new()));
+    let mut refiner = RingRefiner {
+        centre_points: centre_points.clone(),
+    };
+    let receipt = run_batch_mask_refinement_with(
+        &mut refiner,
+        &project_path,
+        DeviceChoice::Cpu,
+        CancelFlag::new(),
+        None,
+    )
+    .unwrap();
+
+    let mut seen = centre_points.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [false, true],
+        "face asks for the centre point, bicycle does not"
+    );
+    assert_eq!(receipt.boxes_total, 2);
+    assert_eq!(receipt.boxes_masked, 1, "the bicycle takes its mask");
+    assert_eq!(
+        receipt.boxes_kept_box, 1,
+        "the face keeps full box redaction"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

@@ -15,7 +15,7 @@ pub use edit::{EditCommand, FrameSpan, TrackingPatchBox};
 pub use frame::{FrameIndex, FrameInfo, FrameKey, MediaTime, Orientation, Rational, SourceId};
 pub use geometry::{DisplayTransform, NormalizedRect, PixelRect, RoiMask};
 pub use retrack::{RetrackRow, eligible_retrack_frames};
-pub use revision::{DocumentId, RevisionId, StaleSpan, Suppression};
+pub use revision::{DocumentId, EditFootprint, RevisionId, StaleSpan, Suppression};
 pub use track::{
     ClassId, ClassMap, MaskId, Observation, ObservationAnchor, ObservationOrigin, Track,
     TrackEndReason, TrackId, TrackOrigin, TrackStatus,

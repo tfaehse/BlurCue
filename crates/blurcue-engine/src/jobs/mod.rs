@@ -1,4 +1,10 @@
-//! Job metadata and receipts.
+//! Job metadata, receipts and the job executor.
+//!
+//! [`executor`] is the one way the runtime runs a background job: a named
+//! thread with a cancel flag, an event channel, a sampled progress source
+//! and a uniform terminal outcome (see [`executor::JobRegistry`]).
+
+pub mod executor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobKind {

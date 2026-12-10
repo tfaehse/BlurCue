@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use blurcue_domain::{FrameKey, NormalizedRect, RevisionId, SourceId, TrackId};
+use blurcue_domain::{EditFootprint, FrameKey, NormalizedRect, RevisionId, SourceId, TrackId};
 
 // ---------------------------------------------------------------------------
 // UI-side value types (mirrors of the engine/project surfaces the UI needs)
@@ -77,13 +77,62 @@ pub struct ImageReply {
     pub document_revision: u64,
 }
 
-/// Result of a committed edit (mirrors the project document's EditOutcome).
+/// Result of a committed edit, undo or redo (mirrors the project
+/// document's EditOutcome).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditAck {
     /// New head revision after the edit (autosave status shows this).
     pub revision: RevisionId,
     pub created_tracks: Vec<TrackId>,
     pub created_suppressions: Vec<u64>,
+    /// What the edit touched.
+    pub footprint: EditFootprint,
+}
+
+/// What changed in the open document since the read model last asked
+/// (`EngineRuntime::take_document_changes`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum DocumentChanges {
+    /// Nothing was committed through the runtime.
+    #[default]
+    Nothing,
+    /// An unbroken chain of edits took the head from `base` to `head`;
+    /// `footprint` is the union of what they touched.
+    Edits {
+        base: RevisionId,
+        head: RevisionId,
+        footprint: EditFootprint,
+    },
+    /// Re-read everything (document opened, saved elsewhere, reloaded by an
+    /// analysis publish, frame index rebuilt, or the edit chain broke).
+    Everything,
+}
+
+impl DocumentChanges {
+    /// Record one committed edit `base -> head`. An edit that does not
+    /// continue the recorded chain degrades to [`Self::Everything`].
+    pub fn record_edit(&mut self, base: RevisionId, head: RevisionId, footprint: &EditFootprint) {
+        *self = match std::mem::take(self) {
+            DocumentChanges::Nothing => DocumentChanges::Edits {
+                base,
+                head,
+                footprint: footprint.clone(),
+            },
+            DocumentChanges::Edits {
+                base: first,
+                head: last,
+                footprint: mut seen,
+            } if last == base => {
+                seen.merge(footprint);
+                DocumentChanges::Edits {
+                    base: first,
+                    head,
+                    footprint: seen,
+                }
+            }
+            _ => DocumentChanges::Everything,
+        };
+    }
 }
 
 /// Mirror of the engine's job kinds; `Propagation`/`MaskRefine` are
@@ -432,4 +481,41 @@ pub const SINGLE_SOURCE: SourceId = SourceId(1);
 /// Frame key for the single source at a presentation index.
 pub fn frame_key_at(index: u32) -> FrameKey {
     FrameKey::new(SINGLE_SOURCE, blurcue_domain::FrameIndex(index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touching(track: u64) -> EditFootprint {
+        EditFootprint {
+            tracks: vec![TrackId(track)],
+            ..EditFootprint::default()
+        }
+    }
+
+    #[test]
+    fn document_changes_merge_a_chain_and_degrade_on_a_gap() {
+        let mut changes = DocumentChanges::default();
+        changes.record_edit(RevisionId(3), RevisionId(4), &touching(2));
+        changes.record_edit(RevisionId(4), RevisionId(5), &touching(1));
+        assert_eq!(
+            changes,
+            DocumentChanges::Edits {
+                base: RevisionId(3),
+                head: RevisionId(5),
+                footprint: EditFootprint {
+                    tracks: vec![TrackId(1), TrackId(2)],
+                    ..EditFootprint::default()
+                },
+            }
+        );
+        // An edit that does not continue the chain: someone else wrote.
+        changes.record_edit(RevisionId(7), RevisionId(8), &touching(1));
+        assert_eq!(changes, DocumentChanges::Everything);
+        changes.record_edit(RevisionId(8), RevisionId(9), &touching(1));
+        assert_eq!(changes, DocumentChanges::Everything);
+        assert_eq!(std::mem::take(&mut changes), DocumentChanges::Everything);
+        assert_eq!(changes, DocumentChanges::Nothing);
+    }
 }

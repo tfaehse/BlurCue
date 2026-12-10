@@ -291,12 +291,13 @@ pub struct BatchProbeReport {
 /// On Windows/Linux CUDA/TensorRT with a dynamic-batch model, probes ascending
 /// powers of two up to `32` until OOM and returns a safe setting with headroom.
 pub fn probe_detector_batch_size(
+    dirs: &crate::resources::UserDirs,
     variant: crate::settings::DetectorVariantChoice,
     device: blurcue_inference::DeviceChoice,
 ) -> Result<BatchProbeReport, crate::EngineError> {
     #[cfg(target_os = "macos")]
     {
-        let _ = (variant, device);
+        let _ = (dirs, variant, device);
         Ok(BatchProbeReport {
             recommended: 1,
             max_ok: 1,
@@ -307,8 +308,8 @@ pub fn probe_detector_batch_size(
 
     #[cfg(not(target_os = "macos"))]
     {
-        let (model_path, manifest_path) = crate::resources::resolve_detector_for_choice(variant)
-            .ok_or_else(|| {
+        let (model_path, manifest_path) =
+            dirs.resolve_detector_for_choice(variant).ok_or_else(|| {
                 crate::EngineError::Config(format!(
                     "detector pack '{}' is not installed — download it in Models & device first",
                     variant.catalog_pack_id()

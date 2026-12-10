@@ -4,19 +4,20 @@ impl BlurCueApp {
     /// Propagate modal: direction/extent/mode with an
     /// apply-on-confirm summary; the apply is ONE undoable edit command.
     pub(super) fn draw_propagate_dialog(&mut self, ctx: &egui::Context) {
-        if !self.propagate.open {
+        if !self.dialogs.propagate.open {
             return;
         }
-        let Some(track) = self.selected else {
-            self.propagate.open = false;
+        let Some(track) = self.selection.selected else {
+            self.dialogs.propagate.open = false;
             return;
         };
-        let Some(anchor) = self.propagate_anchor else {
-            self.propagate.open = false;
+        let Some(anchor) = self.dialogs.propagate_anchor else {
+            self.dialogs.propagate.open = false;
             return;
         };
-        let anchors = self.manual_anchor_frames(track);
+        let anchors = self.doc.manual_anchor_frames(track);
         let track_end = self
+            .doc
             .tracks
             .iter()
             .find(|t| t.id == track)
@@ -24,13 +25,15 @@ impl BlurCueApp {
             .map(|f| f.0);
         let caps = self.cached_caps.clone();
         let class_name = self
+            .doc
             .class_map
             .name(
-                self.tracks
+                self.doc
+                    .tracks
                     .iter()
                     .find(|t| t.id == track)
                     .map(|t| t.class)
-                    .unwrap_or(self.draw_class),
+                    .unwrap_or(self.selection.draw_class),
             )
             .unwrap_or("unknown")
             .to_owned();
@@ -47,15 +50,15 @@ impl BlurCueApp {
             track_label: format_track_label(&class_name, track),
             inputs,
         };
-        let mut state = std::mem::take(&mut self.propagate);
+        let mut state = std::mem::take(&mut self.dialogs.propagate);
         let action = propagate::show_dialog(ctx, &mut state, &cx);
-        self.propagate = state;
+        self.dialogs.propagate = state;
         match action {
             Some(PropagateAction::Apply(plan)) => {
                 // Close on success; on conflict the dialog stays so the user
                 // can retry after the refreshed state.
                 if self.commit_edit(plan.command, plan.describe).is_some() {
-                    self.propagate.open = false;
+                    self.dialogs.propagate.open = false;
                 }
             }
             Some(PropagateAction::ApplyTracker {
@@ -76,7 +79,7 @@ impl BlurCueApp {
                     .ok()
                     .and_then(|obs| obs.iter().find(|o| o.track == track).map(|o| o.rect))
                 else {
-                    self.propagate.open = false;
+                    self.dialogs.propagate.open = false;
                     return;
                 };
                 let request = if forward {
@@ -97,29 +100,19 @@ impl BlurCueApp {
                     request,
                 ) {
                     Ok(job) => {
-                        self.propagate.open = false;
-                        self.known_jobs.insert(job);
-                        self.jobs.push(JobRecord {
-                            id: job,
-                            kind: JobKindUi::Propagation,
-                            label: format!(
+                        self.dialogs.propagate.open = false;
+                        self.jobs.known.insert(job);
+                        self.jobs.push_started(JobRecord::started(
+                            job,
+                            JobKindUi::Propagation,
+                            format!(
                                 "Track {} from Object #{}",
                                 if forward { "forward" } else { "backward" },
                                 track.0
                             ),
-                            completed: 0,
-                            total: Some(max_frames as u64),
-                            stage: None,
-                            started: Instant::now(),
-                            finished: None,
-                            finished_at: None,
-                            project: None,
-                            output: None,
-                        });
-                        let job_project = self.project_label();
-                        if let Some(j) = self.jobs.last_mut() {
-                            j.project = job_project;
-                        }
+                            Some(max_frames as u64),
+                            self.doc.project_label(),
+                        ));
                         self.toast("Tracking started", ToastKind::Info);
                     }
                     Err(e) => {
@@ -127,7 +120,7 @@ impl BlurCueApp {
                     }
                 }
             }
-            Some(PropagateAction::Close) => self.propagate.open = false,
+            Some(PropagateAction::Close) => self.dialogs.propagate.open = false,
             None => {}
         }
     }
@@ -135,15 +128,16 @@ impl BlurCueApp {
     /// Refine-to-mask preview modal: the probed candidate's exact metrics;
     /// Accept applies ONE undoable AcceptMask, Discard keeps the box.
     pub(super) fn draw_snap_dialog(&mut self, ctx: &egui::Context) {
-        let Some(preview) = self.mask_preview.as_ref() else {
+        let Some(preview) = self.dialogs.mask_preview.as_ref() else {
             return;
         };
         let p = Palette::of(ctx);
         let name = self
+            .doc
             .tracks
             .iter()
             .find(|t| t.id == preview.track)
-            .map(|t| format_track_label(self.class_map.name(t.class).unwrap_or("object"), t.id))
+            .map(|t| format_track_label(self.doc.class_map.name(t.class).unwrap_or("object"), t.id))
             .unwrap_or_else(|| format!("Object #{}", preview.track.0));
         let frame = preview.frame.index.0;
         let mut action: Option<bool> = None; // Some(true)=accept, Some(false)=discard
@@ -203,7 +197,7 @@ impl BlurCueApp {
             Some(false) => self.discard_mask_preview(),
             None => {}
         }
-        if !open && self.mask_preview.is_some() {
+        if !open && self.dialogs.mask_preview.is_some() {
             // Window closed via the title bar X: treat as discard.
             self.discard_mask_preview();
         }
@@ -213,7 +207,7 @@ impl BlurCueApp {
     /// are outlined on the video; Redact applies the ticked ones for the
     /// whole clip as ONE undoable edit, Not now changes nothing.
     pub(super) fn draw_overlay_dialog(&mut self, ctx: &egui::Context) {
-        let Some(preview) = self.overlay_preview.as_mut() else {
+        let Some(preview) = self.dialogs.overlay_preview.as_mut() else {
             return;
         };
         let p = Palette::of(ctx);
@@ -285,21 +279,19 @@ impl BlurCueApp {
             });
         match action {
             Some(true) => self.apply_overlay_preview(),
-            Some(false) => self.overlay_preview = None,
+            Some(false) => self.dialogs.overlay_preview = None,
             None => {}
         }
         if !open {
-            self.overlay_preview = None;
+            self.dialogs.overlay_preview = None;
         }
     }
 
     fn apply_overlay_preview(&mut self) {
-        let Some(preview) = self.overlay_preview.take() else {
+        let Some(preview) = self.dialogs.overlay_preview.take() else {
             return;
         };
-        if self.project.as_ref().map(|p| p.document_id.as_str())
-            != Some(preview.document_id.as_str())
-        {
+        if self.doc.document_id() != Some(preview.document_id.as_str()) {
             return;
         }
         let regions: Vec<NormalizedRect> = preview
@@ -318,7 +310,7 @@ impl BlurCueApp {
         };
         match self.bridge.redact_overlays(&regions, base) {
             Ok(_) => {
-                self.autosave = Some(AutosaveMark { at: Instant::now() });
+                self.dialogs.mark_saved();
                 self.refresh();
                 self.toast(
                     if regions.len() == 1 {
@@ -340,53 +332,58 @@ impl BlurCueApp {
     /// committed to the bridge mirror) / Cancel / Escape. Opening snapshot
     /// the live mirror; a running job keeps its frozen start-time values.
     pub(super) fn draw_settings_page(&mut self, ctx: &egui::Context) {
-        if !self.settings_page.open && self.batch_probe_rx.is_none() {
+        if !self.dialogs.settings_page.open && self.dialogs.batch_probe_rx.is_none() {
             return;
         }
         let p = Palette::of(ctx);
         let caps = self.cached_caps.clone();
-        if let Some(rx) = &self.batch_probe_rx {
+        if let Some(rx) = &self.dialogs.batch_probe_rx {
             match rx.try_recv() {
                 Ok(Ok(report)) => {
-                    if let Some(draft) = self.settings_page.draft.as_mut() {
+                    if let Some(draft) = self.dialogs.settings_page.draft.as_mut() {
                         draft.engine.detector.max_batch_size = report.recommended.clamp(1, 64);
                     }
-                    self.settings_page.batch_probe_running = false;
-                    self.settings_page.batch_probe_note = Some(report.detail);
-                    self.batch_probe_rx = None;
+                    self.dialogs.settings_page.batch_probe_running = false;
+                    self.dialogs.settings_page.batch_probe_note = Some(report.detail);
+                    self.dialogs.batch_probe_rx = None;
                 }
                 Ok(Err(err)) => {
-                    self.settings_page.batch_probe_running = false;
-                    self.settings_page.batch_probe_note =
+                    self.dialogs.settings_page.batch_probe_running = false;
+                    self.dialogs.settings_page.batch_probe_note =
                         Some(format!("Auto-detect failed: {err}"));
-                    self.batch_probe_rx = None;
+                    self.dialogs.batch_probe_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.settings_page.batch_probe_running = false;
-                    self.settings_page.batch_probe_note =
+                    self.dialogs.settings_page.batch_probe_running = false;
+                    self.dialogs.settings_page.batch_probe_note =
                         Some("Auto-detect probe stopped unexpectedly".into());
-                    self.batch_probe_rx = None;
+                    self.dialogs.batch_probe_rx = None;
                 }
             }
         }
-        let mut page = std::mem::take(&mut self.settings_page);
+        let mut page = std::mem::take(&mut self.dialogs.settings_page);
         let statuses = self.bridge.delivery_statuses();
         // The same job the activity row shows, reflected here while Settings
         // is open (the approved design keeps one job surface).
-        let job_note = self.jobs.iter().find(|j| j.finished.is_none()).map(|j| {
-            format!(
-                "{} · {} ({})",
-                j.kind.as_str(),
-                j.label,
-                j.kind.stage_label()
-            )
-        });
+        let job_note = self
+            .jobs
+            .active
+            .iter()
+            .find(|j| j.finished.is_none())
+            .map(|j| {
+                format!(
+                    "{} · {} ({})",
+                    j.kind.as_str(),
+                    j.label,
+                    j.kind.stage_label()
+                )
+            });
         let action =
             crate::ui::settings::show(ctx, &mut page, &p, &caps, &statuses, job_note.as_deref());
-        self.settings_page = page;
+        self.dialogs.settings_page = page;
         match action {
             Some(crate::ui::settings::SettingsAction::Save(settings, appearance)) => {
                 match self.bridge.set_settings(settings.clone()) {
@@ -395,15 +392,15 @@ impl BlurCueApp {
                         self.refresh_capabilities();
                         // Editor defaults take effect for THIS session too
                         // (the tool-rail toggles stay live overrides).
-                        self.auto_snap = settings.preferences.snap_new_boxes;
+                        self.selection.auto_snap = settings.preferences.snap_new_boxes;
                         // The appearance choice was previewing live; the
                         // save makes it durable (Cancel/Escape would have
                         // restored the original instead).
                         if let Some(pref) = appearance {
                             crate::ui::tokens::store_appearance(pref);
                         }
-                        self.settings_page.open = false;
-                        self.settings_page.error = None;
+                        self.dialogs.settings_page.open = false;
+                        self.dialogs.settings_page.error = None;
                         // Save closes the dialog: restore focus to the
                         // opener exactly like Escape does.
                         self.restore_focus_after_dialog(OwnedDialog::Settings, ctx);
@@ -412,7 +409,7 @@ impl BlurCueApp {
                     Err(e) => {
                         // The draft stays open with every edit intact; the
                         // previous settings remain authoritative everywhere.
-                        self.settings_page.open = true;
+                        self.dialogs.settings_page.open = true;
                         self.toast(
                             format!(
                                 "Settings were not saved: {e}. Your changes are still in the dialog"
@@ -425,12 +422,12 @@ impl BlurCueApp {
             Some(crate::ui::settings::SettingsAction::Discard) => {
                 // The appearance draft previewed live: restore what the
                 // dialog OPENED with (same rules as every other draft).
-                if let Some(ap) = self.settings_page.appearance {
+                if let Some(ap) = self.dialogs.settings_page.appearance {
                     crate::ui::tokens::set_appearance(ctx, ap.original);
                 }
-                self.settings_page.draft = None;
-                self.settings_page.open = false;
-                self.settings_page.error = None;
+                self.dialogs.settings_page.draft = None;
+                self.dialogs.settings_page.open = false;
+                self.dialogs.settings_page.error = None;
                 // Cancel closes the dialog: restore focus to the opener
                 // exactly like Escape does.
                 self.restore_focus_after_dialog(OwnedDialog::Settings, ctx);
@@ -477,13 +474,15 @@ impl BlurCueApp {
                 }
             }
             Some(crate::ui::settings::SettingsAction::Diagnostics) => {
-                self.show_diagnostics = true;
+                self.dialogs.show_diagnostics = true;
                 self.push_dialog(OwnedDialog::Diagnostics, self.ctx_focus());
             }
             Some(crate::ui::settings::SettingsAction::ProbeBatchSize(variant, device)) => {
-                self.settings_page.batch_probe_running = true;
-                self.settings_page.batch_probe_note = Some("Probing safe GPU batch size…".into());
-                self.batch_probe_rx = Some(self.bridge.start_batch_size_probe(variant, device));
+                self.dialogs.settings_page.batch_probe_running = true;
+                self.dialogs.settings_page.batch_probe_note =
+                    Some("Probing safe GPU batch size…".into());
+                self.dialogs.batch_probe_rx =
+                    Some(self.bridge.start_batch_size_probe(variant, device));
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
             None => {}
@@ -491,10 +490,10 @@ impl BlurCueApp {
     }
 
     pub(super) fn draw_diagnostics(&mut self, ctx: &egui::Context) {
-        if !self.show_diagnostics {
+        if !self.dialogs.show_diagnostics {
             return;
         }
-        let mut open = self.show_diagnostics;
+        let mut open = self.dialogs.show_diagnostics;
         let p = Palette::of(ctx);
         let label = |text: &str| tokens::meta(text, &p);
         let mono = |text: String| tokens::mono(text);
@@ -571,7 +570,7 @@ impl BlurCueApp {
                         )
                     });
                     ui.end_row();
-                    if let Some(p) = &self.project {
+                    if let Some(p) = &self.doc.project {
                         ui.label(label("Document"));
                         ui.label(format!("{} ({})", p.document_id, p.path.display()));
                         ui.end_row();
@@ -588,7 +587,7 @@ impl BlurCueApp {
                         ui.label(format!("{}", p.frame_count));
                         ui.end_row();
                         ui.label(label("Objects"));
-                        ui.label(format!("{}", self.tracks.len()));
+                        ui.label(format!("{}", self.doc.tracks.len()));
                         ui.end_row();
                     }
                 });
@@ -604,37 +603,38 @@ impl BlurCueApp {
                         ui.label(label("Drag frame, input to paint (p50 / p95)"));
                         ui.label(format!(
                             "{} / {} ({} samples while dragging)",
-                            fmt(LatencyLog::p50(&self.latency.drag_frame_ms)),
-                            fmt(LatencyLog::p95(&self.latency.drag_frame_ms)),
-                            self.latency.drag_frame_ms.len()
+                            fmt(LatencyLog::p50(&self.jobs.latency.drag_frame_ms)),
+                            fmt(LatencyLog::p95(&self.jobs.latency.drag_frame_ms)),
+                            self.jobs.latency.drag_frame_ms.len()
                         ));
                         ui.end_row();
                         ui.label(label("Box snap (inference / total)"));
                         let snap_inf: Vec<f64> =
-                            self.latency.snap.iter().map(|s| s.0 as f64).collect();
+                            self.jobs.latency.snap.iter().map(|s| s.0 as f64).collect();
                         let snap_tot: Vec<f64> =
-                            self.latency.snap.iter().map(|s| s.1 as f64).collect();
+                            self.jobs.latency.snap.iter().map(|s| s.1 as f64).collect();
                         ui.label(format!(
                             "{} / {} (cold first, then warm; {} snaps)",
                             fmt(LatencyLog::p95(&snap_inf)),
                             fmt(LatencyLog::p95(&snap_tot)),
-                            self.latency.snap.len()
+                            self.jobs.latency.snap.len()
                         ));
                         ui.end_row();
                         ui.label(label("Track walk (inference / total), p95"));
                         let walk_inf: Vec<f64> =
-                            self.latency.walk.iter().map(|s| s.0 as f64).collect();
+                            self.jobs.latency.walk.iter().map(|s| s.0 as f64).collect();
                         let walk_tot: Vec<f64> =
-                            self.latency.walk.iter().map(|s| s.1 as f64).collect();
+                            self.jobs.latency.walk.iter().map(|s| s.1 as f64).collect();
                         ui.label(format!(
                             "{} / {} ({} walks)",
                             fmt(LatencyLog::p95(&walk_inf)),
                             fmt(LatencyLog::p95(&walk_tot)),
-                            self.latency.walk.len()
+                            self.jobs.latency.walk.len()
                         ));
                         ui.end_row();
                         ui.label(label("Edit to updated span (p50 / p95)"));
                         let spans: Vec<f64> = self
+                            .jobs
                             .latency
                             .edit_to_span
                             .iter()
@@ -644,7 +644,7 @@ impl BlurCueApp {
                             "{} / {} ({} retracks measured)",
                             fmt(LatencyLog::p50(&spans)),
                             fmt(LatencyLog::p95(&spans)),
-                            self.latency.edit_to_span.len()
+                            self.jobs.latency.edit_to_span.len()
                         ));
                         ui.end_row();
                     });
@@ -680,8 +680,12 @@ impl BlurCueApp {
                             .num_columns(5)
                             .striped(true)
                             .show(ui, |ui| {
-                                for job in
-                                    self.job_history.iter().rev().chain(self.jobs.iter().rev())
+                                for job in self
+                                    .jobs
+                                    .history
+                                    .iter()
+                                    .rev()
+                                    .chain(self.jobs.active.iter().rev())
                                 {
                                     ui.label(mono(format!("#{}", job.id)));
                                     ui.label(mono(job.kind.as_str().to_owned()));
@@ -713,31 +717,33 @@ impl BlurCueApp {
                             });
                     });
             });
-        self.show_diagnostics = open;
+        self.dialogs.show_diagnostics = open;
     }
 
     pub(super) fn draw_export_dialog(&mut self, ctx: &egui::Context) {
-        if !self.export_dialog.open {
+        if !self.dialogs.export_dialog.open {
             return;
         }
         let p = Palette::of(ctx);
         let source_video = self
+            .doc
             .source_info()
             .map(|s| s.path.clone())
             .unwrap_or_default();
         let geometry_summary = crate::ui::export::geometry_summary(
-            self.geometry_obs_count,
-            self.geometry_mask_count,
-            self.suppressions.len(),
+            self.doc.geometry_obs_count,
+            self.doc.geometry_mask_count,
+            self.doc.suppressions.len(),
         );
         // Each exclusion names its object (with the class, for the class dot).
         let exclusions: Vec<crate::ui::export::ExclusionLine> = self
+            .doc
             .suppressions
             .iter()
             .map(|s| {
-                let track = self.tracks.iter().find(|t| t.id == s.track);
+                let track = self.doc.tracks.iter().find(|t| t.id == s.track);
                 let class_name = track
-                    .map(|t| self.class_map.name(t.class).unwrap_or("object"))
+                    .map(|t| self.doc.class_map.name(t.class).unwrap_or("object"))
                     .unwrap_or("object")
                     .to_owned();
                 let label = track
@@ -752,17 +758,17 @@ impl BlurCueApp {
             })
             .collect();
         let cx = ExportContext {
-            project: self.project.as_ref(),
+            project: self.doc.project.as_ref(),
             source_video,
             settings: &self.model_settings.engine,
-            stale: &self.stale,
-            retrack_in_flight: !self.updating_spans.is_empty(),
+            stale: &self.doc.stale,
+            retrack_in_flight: !self.jobs.updating_spans.is_empty(),
             geometry_summary: &geometry_summary,
             exclusions: &exclusions,
         };
-        let mut dialog = std::mem::take(&mut self.export_dialog);
+        let mut dialog = std::mem::take(&mut self.dialogs.export_dialog);
         let action = crate::ui::export::show(ctx, &mut dialog, &p, &cx);
-        self.export_dialog = dialog;
+        self.dialogs.export_dialog = dialog;
         match action {
             Some(ExportDialogAction::Start(request)) => self.start_export(*request),
             Some(ExportDialogAction::CancelJob(id)) => {
@@ -775,9 +781,9 @@ impl BlurCueApp {
             Some(ExportDialogAction::JumpToFirstStale) => {
                 // Select the first stale span's track and jump to its start;
                 // the fix itself is the dock's Track action (or undo).
-                if let Some(first) = self.stale.iter().min_by_key(|s| s.from) {
-                    self.selected = Some(first.track);
-                    self.dock.sync_defaults(first.from.0);
+                if let Some(first) = self.doc.stale.iter().min_by_key(|s| s.from) {
+                    self.selection.selected = Some(first.track);
+                    self.selection.dock.sync_defaults(first.from.0);
                     self.set_playhead(first.from.0);
                     self.reveal_selected_lane();
                 }
@@ -788,11 +794,11 @@ impl BlurCueApp {
 
     /// Keyboard shortcuts cheatsheet modal (`?` or `Edit → Keyboard shortcuts…`).
     pub(super) fn draw_shortcuts_dialog(&mut self, ctx: &egui::Context) {
-        if !self.show_shortcuts {
+        if !self.dialogs.show_shortcuts {
             return;
         }
         let p = Palette::of(ctx);
-        let mut open = self.show_shortcuts;
+        let mut open = self.dialogs.show_shortcuts;
         let cmd = if cfg!(target_os = "macos") {
             "⌘"
         } else {
@@ -872,7 +878,7 @@ impl BlurCueApp {
                     ],
                 );
             });
-        self.show_shortcuts = open;
+        self.dialogs.show_shortcuts = open;
     }
 
     /// Quitting while jobs run: ask first, then cancel the jobs and wait for
@@ -881,7 +887,7 @@ impl BlurCueApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if self.quit_confirmed {
+        if self.dialogs.quit_confirmed {
             self.bridge.shutdown(std::time::Duration::from_secs(10));
             return;
         }
@@ -891,11 +897,11 @@ impl BlurCueApp {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.quit_confirm = Some(running);
+        self.dialogs.quit_confirm = Some(running);
     }
 
     pub(super) fn draw_quit_confirm(&mut self, ctx: &egui::Context) {
-        let Some(running) = self.quit_confirm else {
+        let Some(running) = self.dialogs.quit_confirm else {
             return;
         };
         let p = Palette::of(ctx);
@@ -937,11 +943,11 @@ impl BlurCueApp {
         }
         match decision {
             Some(true) => {
-                self.quit_confirm = None;
-                self.quit_confirmed = true;
+                self.dialogs.quit_confirm = None;
+                self.dialogs.quit_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            Some(false) => self.quit_confirm = None,
+            Some(false) => self.dialogs.quit_confirm = None,
             None => {}
         }
     }

@@ -41,6 +41,9 @@ pub struct DirectExportOptions {
     /// Offline reverse pass policy (the same settings Auto-annotate honors;
     /// frozen at job start).
     pub backfill: crate::pipeline::backfill::BackfillOptions,
+    /// Where the detector and tracking packs are resolved (the runtime's
+    /// own root; `UserDirs::from_os()` for the CLI).
+    pub user_dirs: crate::resources::UserDirs,
 }
 
 impl Default for DirectExportOptions {
@@ -53,6 +56,7 @@ impl Default for DirectExportOptions {
             detector_device: DeviceChoice::Auto,
             caps: QueueCaps::default(),
             backfill: crate::pipeline::backfill::BackfillOptions::default(),
+            user_dirs: crate::resources::UserDirs::from_os(),
         }
     }
 }
@@ -600,7 +604,9 @@ fn run_direct_export_complete(
 
         let settings = opts.settings.clone();
         let device = opts.detector_device;
+        let dirs = opts.user_dirs.clone();
         let (generation, _) = crate::pipeline::analyze::run_project_analysis(
+            &opts.user_dirs,
             &temp_project,
             &settings,
             &opts.backfill,
@@ -611,7 +617,8 @@ fn run_direct_export_complete(
             trace.clone(),
             Box::new(move |path, resolved| {
                 let project = blurcue_project::ProjectDocument::open(path)?;
-                let analyzer = build_detector_analyzer(Some(project), resolved.clone(), device)?;
+                let analyzer =
+                    build_detector_analyzer(&dirs, Some(project), resolved.clone(), device)?;
                 Ok(Box::new(analyzer) as Box<dyn FrameAnalyzer>)
             }),
         )?;
@@ -698,19 +705,19 @@ fn run_direct_export_complete(
 /// recovery) writing into `project` when one is given. Shared by the
 /// direct-export and staged auto-annotate entry points.
 pub(crate) fn build_detector_analyzer(
+    dirs: &crate::resources::UserDirs,
     project: Option<blurcue_project::ProjectDocument>,
     settings: Settings,
     detector_device: DeviceChoice,
 ) -> Result<DirectAnalyzer, EngineError> {
-    let (model_path, manifest_path) = crate::resources::resolve_detector_for_choice(
-        settings.detector.variant,
-    )
-    .ok_or_else(|| {
-        EngineError::Config(format!(
-            "detector model ({}) missing from resources",
-            settings.detector.variant.as_str()
-        ))
-    })?;
+    let (model_path, manifest_path) = dirs
+        .resolve_detector_for_choice(settings.detector.variant)
+        .ok_or_else(|| {
+            EngineError::Config(format!(
+                "detector model ({}) missing from resources",
+                settings.detector.variant.as_str()
+            ))
+        })?;
     let detector = blurcue_inference::load_detector(&model_path, &manifest_path, detector_device)?;
     log::info!(
         "detector active: provider {} ({})",
@@ -751,7 +758,7 @@ pub(crate) fn build_detector_analyzer(
         }),
         cmc: crate::tracking::CameraMotionEstimator::new(),
         class_ids,
-        recovery: bind_recovery(&settings, detector_device),
+        recovery: bind_recovery(dirs, &settings, detector_device),
         project,
         settings,
     })
@@ -762,7 +769,11 @@ pub(crate) fn build_detector_analyzer(
 /// cached UETrack-S install is the explicit low-resource fallback. Absent
 /// pack → None with a logged reason (box-only mode is a supported state,
 /// never a fallback).
-pub fn bind_recovery(settings: &Settings, device: DeviceChoice) -> Option<TrackRecoveryDriver> {
+pub fn bind_recovery(
+    dirs: &crate::resources::UserDirs,
+    settings: &Settings,
+    device: DeviceChoice,
+) -> Option<TrackRecoveryDriver> {
     if !settings.recovery.enabled {
         log::info!("visual recovery disabled by settings; box-only mode");
         return None;
@@ -777,8 +788,8 @@ pub fn bind_recovery(settings: &Settings, device: DeviceChoice) -> Option<TrackR
         crate::settings::TrackerVariantChoice::Auto => None,
     };
     let resolved = match explicit_kind {
-        Some(kind) => crate::resources::installed_model_pack(kind).map(|dir| (kind, dir)),
-        None => crate::resources::preferred_tracking_pack(),
+        Some(kind) => dirs.installed_model_pack(kind).map(|dir| (kind, dir)),
+        None => dirs.preferred_tracking_pack(),
     };
     let Some((pack_kind, pack_dir)) = resolved else {
         log::info!(

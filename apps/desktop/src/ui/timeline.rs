@@ -18,6 +18,7 @@ use super::thumbnails::{self, ThumbPixels, ThumbnailCache};
 use super::tokens::{self, Palette};
 
 /// One lane (a track) as drawn on the timeline.
+#[derive(Clone, Debug, PartialEq)]
 pub struct TrackLane {
     pub track_id: TrackId,
     pub class_name: String,

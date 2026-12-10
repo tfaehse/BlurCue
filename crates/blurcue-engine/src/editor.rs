@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use blurcue_domain::{
-    ClassId, ClassMap, DocumentId, EditCommand, FrameKey, MediaTime, NormalizedRect, Observation,
-    RevisionId, SourceId, Suppression, Track, TrackId,
+    ClassId, ClassMap, DocumentId, EditCommand, FrameIndex, FrameKey, MediaTime, NormalizedRect,
+    Observation, RevisionId, SourceId, Suppression, Track, TrackId,
 };
 use blurcue_media::SourceReader;
 use blurcue_project::document::ProjectDocument;
@@ -230,11 +230,27 @@ impl EditorSession {
         Ok(self.doc.observations_for_track(track)?)
     }
 
-    pub fn observations_except_track(
+    /// Visible observations of `tracks` (every track when `None`), grouped
+    /// by track, in one SQL pass.
+    pub fn observations_for_tracks(
+        &self,
+        tracks: Option<&[TrackId]>,
+    ) -> Result<std::collections::BTreeMap<TrackId, Vec<Observation>>, EngineError> {
+        Ok(self.doc.observations_for_tracks(tracks)?)
+    }
+
+    /// Visible observations of every track except `exclude` on frames
+    /// `from..=to` of `source` (frame, then track order).
+    pub fn observations_in_frames_except_track(
         &self,
         exclude: TrackId,
+        source: SourceId,
+        from: FrameIndex,
+        to: FrameIndex,
     ) -> Result<Vec<Observation>, EngineError> {
-        Ok(self.doc.observations_except_track(exclude)?)
+        Ok(self
+            .doc
+            .observations_in_frames_except_track(exclude, source, from, to)?)
     }
 
     /// Contiguous stale-coverage ranges at the head revision: derived frames

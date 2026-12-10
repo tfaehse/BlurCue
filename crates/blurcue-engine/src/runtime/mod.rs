@@ -20,6 +20,13 @@
 //!   thread with an intervening-edit check. No sibling database is ever
 //!   created; failure/cancellation keeps the prior generation.
 //!
+//! - JOBS — every background job (exports, analysis, mask batch, overlay
+//!   scan, the index pass, snap/walk/refine waits on the warm workers) runs
+//!   through one [`crate::jobs::executor::JobRegistry`]: a named thread, a
+//!   cancel flag, an event channel drained by `poll_job_event`, a sampled
+//!   progress source, a uniform Terminal outcome and a join on shutdown.
+//!   Each starter only builds its inputs and the job closure.
+//!
 //! What is REAL here today:
 //! - document lifecycle through `crate::editor::EditorSession`
 //!   (open, save-as, queries, edits with expected-base revisions, undo/redo);
@@ -37,17 +44,19 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
 use crate::EngineError;
 use crate::editor::EditorSession;
+use crate::jobs::executor::{
+    JobEnd, JobEvent, JobId, JobRegistry, ProgressSample, ProgressSource, WaitError,
+};
+use crate::pipeline::PipelineTrace;
 use crate::pipeline::analyze as staged_pipeline;
 use crate::pipeline::direct::{DirectExportOptions, run_direct_export};
 use crate::pipeline::render::{RenderOptions, run_reviewed_export};
-use crate::pipeline::{CancelFlag, PipelineTrace};
 use blurcue_domain::{
-    ClassMap, EditCommand, FrameIndex, FrameKey, MediaTime, NormalizedRect, Observation,
-    RevisionId, SourceId, Suppression, Track, TrackId,
+    ClassMap, EditCommand, EditFootprint, FrameIndex, FrameKey, MediaTime, NormalizedRect,
+    Observation, RevisionId, SourceId, Suppression, Track, TrackId,
 };
 
 /// One pending image request as posted to the worker. The worker resolves it
@@ -325,13 +334,16 @@ pub struct EngineRuntime {
     index_reported_len: usize,
     /// Set when an analysis publish replaced the document content in place.
     document_reloaded: bool,
+    /// What changed in the open document since the read model last asked
+    /// ([`EngineRuntime::take_document_changes`]).
+    doc_changes: DocumentChanges,
     /// One-shot failure queued by helper paths (e.g. a preview-session open
     /// failure), drained by `poll_index` so nothing fails silently.
     index_poll: IndexPoll,
     /// Analysis jobs this bridge started, by job id.
     analysis_jobs: BTreeMap<u64, AnalysisJobState>,
-    jobs: BTreeMap<u64, RealJob>,
-    next_job_id: u64,
+    /// Every background job (exports, analysis, index pass, editor jobs).
+    jobs: JobRegistry<JobEventUi>,
     settings: UserSettings,
     /// Why the saved settings could not be loaded at startup (drained once
     /// by the UI and shown; never a silent fallback).
@@ -350,92 +362,54 @@ pub struct EngineRuntime {
     user_dirs: crate::resources::UserDirs,
 }
 
-/// Live atomic progress source sampled directly on `poll_job_event` (no
-/// background sleeping poller thread per job).
-enum ProgressSource {
-    DecodeTrace {
-        trace: Arc<PipelineTrace>,
-        total: Option<u64>,
-    },
-    AnalysisTrace {
-        trace: Arc<PipelineTrace>,
-        total: u64,
-    },
-    AtomicPair {
-        done: Arc<AtomicU64>,
-        total: Arc<AtomicU64>,
-        stage: &'static str,
-    },
-    WalkSteps {
-        fwd: Arc<AtomicU64>,
-        bwd: Arc<AtomicU64>,
-        total: Option<u64>,
-    },
-}
+impl JobEvent for JobEventUi {
+    type Outcome = JobOutcomeUi;
 
-impl ProgressSource {
-    fn sample(&self) -> (u64, Option<u64>, Option<String>) {
-        match self {
-            ProgressSource::DecodeTrace { trace, total } => {
-                (trace.progress().frames_decoded(), *total, None)
-            }
-            ProgressSource::AnalysisTrace { trace, total } => {
-                let progress = trace.progress();
-                let forward_over =
-                    progress.forward_done() || (*total > 0 && progress.frames_analyzed() >= *total);
-                if forward_over {
-                    let (backfill_done, backfill_total) = progress.backfill_tracks();
-                    (
-                        backfill_done,
-                        (backfill_total > 0).then_some(backfill_total),
-                        Some("Backfilling tracks".to_string()),
-                    )
-                } else {
-                    (
-                        progress.frames_analyzed(),
-                        (*total > 0).then_some(*total),
-                        None,
-                    )
-                }
-            }
-            ProgressSource::AtomicPair { done, total, stage } => {
-                let t = total.load(Ordering::SeqCst);
-                (
-                    done.load(Ordering::SeqCst),
-                    (t > 0).then_some(t),
-                    Some((*stage).to_string()),
-                )
-            }
-            ProgressSource::WalkSteps { fwd, bwd, total } => (
-                fwd.load(Ordering::SeqCst) + bwd.load(Ordering::SeqCst),
-                *total,
-                None,
-            ),
+    fn terminal(job: JobId, outcome: JobOutcomeUi) -> Self {
+        JobEventUi::Terminal { job, outcome }
+    }
+
+    fn progress(job: JobId, sample: ProgressSample) -> Self {
+        JobEventUi::Progress {
+            job,
+            completed: sample.completed,
+            total: sample.total,
+            stage: sample.stage,
         }
+    }
+
+    fn failed(message: String) -> JobOutcomeUi {
+        JobOutcomeUi::Failed(message)
     }
 }
 
-struct RealJob {
-    cancel: CancelFlag,
-    events: mpsc::Receiver<JobEventUi>,
-    /// Kept so worker threads can clone a sender for this job.
-    tx: mpsc::Sender<JobEventUi>,
-    progress: Option<ProgressSource>,
-    last_progress: Option<(u64, Option<u64>, Option<String>)>,
-    finished: bool,
-    /// The job's worker thread, joined on shutdown so a quit never cuts a
-    /// job off mid-write.
-    thread: Option<std::thread::JoinHandle<()>>,
+/// The terminal outcome of an engine call that either produced a receipt
+/// or failed (cancellation is its own outcome).
+fn outcome_of<T>(
+    result: Result<T, EngineError>,
+    receipt: impl FnOnce(T) -> JobReceiptUi,
+) -> JobOutcomeUi {
+    match result {
+        Ok(value) => JobOutcomeUi::Completed(receipt(value)),
+        Err(e) => match map_engine_err(e) {
+            BridgeError::Cancelled => JobOutcomeUi::Cancelled,
+            other => JobOutcomeUi::Failed(other.to_string()),
+        },
+    }
 }
 
-impl RealJob {
-    fn running(&self) -> bool {
-        match &self.thread {
-            Some(h) => !h.is_finished(),
-            // Jobs without an own thread run on the warm workers and are
-            // stopped through their cancel flag alone.
-            None => false,
-        }
+/// An empty receipt of `kind` tagged `job_tag` (fields set by the caller).
+fn receipt(kind: JobKindUi, job_tag: String) -> JobReceiptUi {
+    JobReceiptUi {
+        kind,
+        outputs: Vec::new(),
+        output_sha256: Vec::new(),
+        frames_written: 0,
+        audio_packets_written: 0,
+        revision: None,
+        detector_schedule: None,
+        project_label: None,
+        job_tag,
     }
 }
 
@@ -495,6 +469,7 @@ impl EngineRuntime {
             workers: crate::workers::Workers::spawn(
                 crate::DeviceChoice::Auto,
                 shared_frames.clone(),
+                user_dirs.clone(),
             ),
             shared_frames,
             img_worker: None,
@@ -506,10 +481,10 @@ impl EngineRuntime {
             index_check_done: false,
             index_reported_len: 0,
             document_reloaded: false,
+            doc_changes: DocumentChanges::Everything,
             index_poll: IndexPoll::Idle,
             analysis_jobs: BTreeMap::new(),
-            jobs: BTreeMap::new(),
-            next_job_id: 0,
+            jobs: JobRegistry::default(),
             settings,
             settings_load_error,
             delivery: None,
@@ -594,33 +569,19 @@ impl EngineRuntime {
         // The validation job always terminates (it produced the check).
         let outcome = match &check {
             Ok((c, _)) if c.matches() => JobOutcomeUi::Completed(JobReceiptUi {
-                kind: JobKindUi::Indexing,
-                outputs: Vec::new(),
-                output_sha256: Vec::new(),
                 frames_written: c.stored_frames as u64,
-                audio_packets_written: 0,
-                revision: None,
-                detector_schedule: None,
-                project_label: None,
-                job_tag: "frame index check".into(),
+                ..receipt(JobKindUi::Indexing, "frame index check".into())
             }),
-            Ok(_) => JobOutcomeUi::Completed(JobReceiptUi {
-                kind: JobKindUi::Indexing,
-                outputs: Vec::new(),
-                output_sha256: Vec::new(),
-                frames_written: 0,
-                audio_packets_written: 0,
-                revision: None,
-                detector_schedule: None,
-                project_label: None,
-                job_tag: "frame index check (rebuild pending)".into(),
-            }),
+            Ok(_) => JobOutcomeUi::Completed(receipt(
+                JobKindUi::Indexing,
+                "frame index check (rebuild pending)".into(),
+            )),
             Err(e) => JobOutcomeUi::Failed(e.clone()),
         };
+        // The validation job deferred its Terminal to this point.
         if let Some(id) = job {
-            if let Some(record) = self.jobs.get_mut(&id) {
-                let _ = record.tx.send(JobEventUi::Terminal { job: id, outcome });
-            }
+            self.jobs
+                .emit(id, JobEventUi::Terminal { job: id, outcome });
         }
         let Ok((check, fresh)) = check else {
             return IndexPoll::Failed(format!(
@@ -650,6 +611,7 @@ impl EngineRuntime {
                 let mut v = self.times_shared.lock().expect("times lock");
                 *v = Vec::new(); // poller refresh re-reads from the document
                 drop(v);
+                self.doc_changes = DocumentChanges::Everything;
                 IndexPoll::Repaired(format!(
                     "{explanation} — rebuilt {n} frame row(s) from the source; edits untouched"
                 ))
@@ -688,14 +650,10 @@ impl EngineRuntime {
             .unwrap_or_default();
         let validating = !stored.is_empty();
         let video = info.source.path.clone();
-        let id = self.allocate_job();
-        self.times_job = Some(id);
         let (result_tx, result_rx) = mpsc::channel();
         self.times_result_rx = Some(result_rx);
-        let job_tx = self.jobs[&id].tx.clone();
-        let cancel = self.jobs[&id].cancel.clone();
         let shared = self.times_shared.clone();
-        let handle = std::thread::spawn(move || {
+        let id = self.jobs.spawn("index", None, move |ctx| {
             // Real presentation times, one forward demux (container scan
             // fast path; decode fallback only when the container is not
             // trustworthy). Partial times grow into the shared buffer (the
@@ -709,10 +667,14 @@ impl EngineRuntime {
                     shared_len = v.len();
                 }
             };
-            let result =
-                crate::media_index::build_presentation_times(&video, &mut progress, &cancel);
+            let result = crate::media_index::build_presentation_times(
+                &video,
+                &mut progress,
+                ctx.cancel_flag(),
+            );
             // Validation route: compare the fresh scan with the stored rows
-            // and ship the check to the poller (which rebuilds when needed).
+            // and ship the check to the poller, which rebuilds when needed
+            // and delivers this job's Terminal (`finish_index_check`).
             if validating {
                 let check = result.map(|fresh| {
                     let mut first_divergent = None;
@@ -731,29 +693,20 @@ impl EngineRuntime {
                     (c, payload)
                 });
                 let _ = result_tx.send(StoredIndexResult::Check(check.map_err(|e| e.to_string())));
-                return;
+                return JobEnd::Deferred;
             }
-            let frames = result.as_ref().map(|t| t.len()).unwrap_or(0) as u64;
             let outcome = match &result {
                 Ok(times) => JobOutcomeUi::Completed(JobReceiptUi {
-                    kind: JobKindUi::Indexing,
-                    outputs: Vec::new(),
-                    output_sha256: Vec::new(),
                     frames_written: times.len() as u64,
-                    audio_packets_written: 0,
-                    revision: None,
-                    detector_schedule: None,
-                    project_label: None,
-                    job_tag: "frame index".into(),
+                    ..receipt(JobKindUi::Indexing, "frame index".into())
                 }),
                 Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
                 Err(e) => JobOutcomeUi::Failed(e.to_string()),
             };
-            let _ = job_tx.send(JobEventUi::Terminal { job: id, outcome });
-            let _ = frames; // carried on the receipt above
             let _ = result_tx.send(StoredIndexResult::Fresh(result));
+            JobEnd::Outcome(outcome)
         });
-        self.attach_thread(id, handle);
+        self.times_job = Some(id);
     }
 }
 
@@ -914,6 +867,7 @@ impl EngineRuntime {
                 // The UI refreshes caches via `take_document_reloaded`; the
                 // image worker needs a fresh session for the new generation.
                 self.document_reloaded = true;
+                self.doc_changes = DocumentChanges::Everything;
                 self.restart_image_worker();
                 outcome
             }
@@ -988,6 +942,7 @@ impl EngineRuntime {
             frame_count,
         };
         self.info = Some(info.clone());
+        self.doc_changes = DocumentChanges::Everything;
         self.reset_workers();
         Ok(info)
     }
@@ -1015,6 +970,7 @@ impl EngineRuntime {
             frame_count,
         };
         self.info = Some(info.clone());
+        self.doc_changes = DocumentChanges::Everything;
         self.reset_workers();
         Ok(info)
     }
@@ -1024,6 +980,7 @@ impl EngineRuntime {
         let mut info = self.info.clone().ok_or(BridgeError::NoProject)?;
         info.path = dest.to_path_buf();
         self.info = Some(info.clone());
+        self.doc_changes = DocumentChanges::Everything;
         // The preview session resolves snapshots by project path: repoint it.
         self.restart_image_worker();
         Ok(info)
@@ -1049,6 +1006,30 @@ impl EngineRuntime {
         self.session()?
             .observations_for_track(track)
             .map_err(map_engine_err)
+    }
+
+    /// Visible observations of `tracks` (every track when `None`), grouped
+    /// by track, in one SQL pass; same visibility and order as
+    /// [`Self::observations_for_track`]. Tracks without visible
+    /// observations are absent.
+    pub fn observations_for_tracks(
+        &self,
+        tracks: Option<&[TrackId]>,
+    ) -> BridgeResult<std::collections::BTreeMap<TrackId, Vec<Observation>>> {
+        self.session()?
+            .observations_for_tracks(tracks)
+            .map_err(map_engine_err)
+    }
+
+    /// What changed in the open document since the last call: the edits
+    /// committed through this runtime (with what they touched) or
+    /// "everything" (document opened, saved elsewhere, reloaded by an
+    /// analysis publish, index rebuilt). Writers outside the runtime (for
+    /// example a batch job's own session) are not recorded; the read model
+    /// detects them because the head revision no longer matches the
+    /// recorded edits.
+    pub fn take_document_changes(&mut self) -> DocumentChanges {
+        std::mem::take(&mut self.doc_changes)
     }
 
     pub fn stale_spans(&self) -> BridgeResult<Vec<blurcue_domain::StaleSpan>> {
@@ -1216,31 +1197,41 @@ impl EngineRuntime {
         expected_base: RevisionId,
     ) -> BridgeResult<EditAck> {
         let outcome = self.session_mut()?.apply_edit(cmd, expected_base)?;
+        Ok(self.committed(expected_base, outcome))
+    }
+
+    pub fn undo(&mut self, expected_base: RevisionId) -> BridgeResult<EditAck> {
+        let outcome = self.session_mut()?.undo(expected_base)?;
+        Ok(self.committed(expected_base, outcome))
+    }
+
+    pub fn redo(&mut self, expected_base: RevisionId) -> BridgeResult<EditAck> {
+        let outcome = self.session_mut()?.redo(expected_base)?;
+        Ok(self.committed(expected_base, outcome))
+    }
+
+    /// Bookkeeping for an edit committed from `base`: track the new head
+    /// and record what it touched for the read model.
+    fn committed(
+        &mut self,
+        base: RevisionId,
+        outcome: blurcue_project::edits::EditOutcome,
+    ) -> EditAck {
         let ack = EditAck {
             revision: outcome.revision,
             created_tracks: outcome.created_tracks,
             created_suppressions: outcome.created_suppressions,
+            footprint: outcome.footprint,
         };
-        if let Some(info) = self.info.as_mut() {
-            info.head_revision = ack.revision;
-        }
-        Ok(ack)
+        self.record_edit(base, ack.revision, &ack.footprint);
+        ack
     }
 
-    pub fn undo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
-        let outcome = self.session_mut()?.undo(expected_base)?;
+    fn record_edit(&mut self, base: RevisionId, head: RevisionId, footprint: &EditFootprint) {
         if let Some(info) = self.info.as_mut() {
-            info.head_revision = outcome.revision;
+            info.head_revision = head;
         }
-        Ok(outcome.revision)
-    }
-
-    pub fn redo(&mut self, expected_base: RevisionId) -> BridgeResult<RevisionId> {
-        let outcome = self.session_mut()?.redo(expected_base)?;
-        if let Some(info) = self.info.as_mut() {
-            info.head_revision = outcome.revision;
-        }
-        Ok(outcome.revision)
+        self.doc_changes.record_edit(base, head, footprint);
     }
 
     // ---- async images --------------------------------------------------------
@@ -1305,11 +1296,9 @@ impl EngineRuntime {
             // The Complete mode's backward pass honors the SAME saved
             // reverse-pass policy Auto-annotate does (frozen at job start).
             backfill: opts.settings.backfill.options(),
+            user_dirs: self.user_dirs.clone(),
         };
 
-        let id = self.allocate_job();
-        let cancel = self.jobs[&id].cancel.clone();
-        let tx = self.job_tx(id);
         // Total for the determinate bar: the open project's frame count when
         // it matches the exported source (0 -> indeterminate). Live from the
         // open document, for the same reason as the analysis total: the info
@@ -1321,23 +1310,18 @@ impl EngineRuntime {
             .map(|i| live_frame_count(self, &i.source.path))
             .unwrap_or(0);
         let trace = Arc::new(crate::pipeline::PipelineTrace::default());
-        self.set_job_progress(
-            id,
-            ProgressSource::DecodeTrace {
-                trace: Arc::clone(&trace),
-                total: (total > 0).then_some(total),
-            },
-        );
-        let handle = std::thread::spawn(move || {
-            let outcome = match run_direct_export(engine_opts, cancel, trace) {
-                Ok((receipt, _trace)) => JobOutcomeUi::Completed(receipt_to_ui(receipt)),
-                Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
-                Err(e) => JobOutcomeUi::Failed(map_engine_err(e).to_string()),
-            };
-            let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
-        });
-        self.attach_thread(id, handle);
-        Ok(id)
+        let progress = ProgressSource::DecodeTrace {
+            trace: Arc::clone(&trace),
+            total: (total > 0).then_some(total),
+        };
+        Ok(self
+            .jobs
+            .spawn("direct-export", Some(progress), move |ctx| {
+                let result = run_direct_export(engine_opts, ctx.cancel_flag().clone(), trace);
+                JobEnd::Outcome(outcome_of(result, |(receipt, _trace)| {
+                    receipt_to_ui(receipt)
+                }))
+            }))
     }
 
     pub fn start_reviewed_export(&mut self, opts: ReviewedExportUi) -> BridgeResult<u64> {
@@ -1348,80 +1332,54 @@ impl EngineRuntime {
             settings: opts.settings.clone(),
             caps: Default::default(),
         };
-        let id = self.allocate_job();
-        let cancel = self.jobs[&id].cancel.clone();
-        let tx = self.job_tx(id);
         let trace = Arc::new(PipelineTrace::default());
-        let total = engine_total_frames(&engine_opts.project_path);
-        self.set_job_progress(
-            id,
-            ProgressSource::DecodeTrace {
-                trace: Arc::clone(&trace),
-                total,
-            },
-        );
-        let handle = std::thread::spawn(move || {
-            let outcome = match run_reviewed_export(engine_opts, cancel, trace) {
-                Ok(receipt) => JobOutcomeUi::Completed(receipt_to_ui(receipt)),
-                Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
-                Err(e) => JobOutcomeUi::Failed(map_engine_err(e).to_string()),
-            };
-            let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
-        });
-        self.attach_thread(id, handle);
-        Ok(id)
+        let progress = ProgressSource::DecodeTrace {
+            trace: Arc::clone(&trace),
+            total: engine_total_frames(&engine_opts.project_path),
+        };
+        Ok(self
+            .jobs
+            .spawn("reviewed-export", Some(progress), move |ctx| {
+                let result = run_reviewed_export(engine_opts, ctx.cancel_flag().clone(), trace);
+                JobEnd::Outcome(outcome_of(result, receipt_to_ui))
+            }))
     }
 
     pub fn start_mask_batch(&mut self) -> BridgeResult<u64> {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
-        let id = self.allocate_job();
-        let cancel = self.jobs[&id].cancel.clone();
-        let tx = self.job_tx(id);
         let project_path = info.path.clone();
+        let dirs = self.user_dirs.clone();
         let frames_done = Arc::new(AtomicU64::new(0));
         let frames_total = Arc::new(AtomicU64::new(0));
-        self.set_job_progress(
-            id,
-            ProgressSource::AtomicPair {
-                done: Arc::clone(&frames_done),
-                total: Arc::clone(&frames_total),
-                stage: "Refining masks",
-            },
-        );
-        let handle = std::thread::spawn(move || {
-            let frames_done_cb = Arc::clone(&frames_done);
-            let frames_total_cb = Arc::clone(&frames_total);
-            let progress = move |p: crate::pipeline::mask_batch::BatchMaskProgress| {
-                frames_total_cb.store(p.frames_total, Ordering::SeqCst);
-                frames_done_cb.store(p.frames_done, Ordering::SeqCst);
+        let progress = ProgressSource::AtomicPair {
+            done: Arc::clone(&frames_done),
+            total: Arc::clone(&frames_total),
+            stage: "Refining masks",
+        };
+        Ok(self.jobs.spawn("mask-batch", Some(progress), move |ctx| {
+            let report = move |p: crate::pipeline::mask_batch::BatchMaskProgress| {
+                frames_total.store(p.frames_total, Ordering::SeqCst);
+                frames_done.store(p.frames_done, Ordering::SeqCst);
             };
-            let outcome = match crate::pipeline::mask_batch::run_batch_mask_refinement(
+            let result = crate::pipeline::mask_batch::run_batch_mask_refinement(
+                &dirs,
                 &project_path,
                 crate::DeviceChoice::Auto,
-                cancel,
-                Some(&progress),
-            ) {
-                Ok(receipt) => JobOutcomeUi::Completed(JobReceiptUi {
-                    kind: JobKindUi::MaskBatch,
-                    outputs: vec![project_path.clone()],
-                    output_sha256: Vec::new(),
-                    frames_written: receipt.boxes_masked,
-                    audio_packets_written: 0,
-                    revision: None,
-                    detector_schedule: None,
-                    project_label: None,
-                    job_tag: format!(
+                ctx.cancel_flag().clone(),
+                Some(&report),
+            );
+            JobEnd::Outcome(outcome_of(result, |r| JobReceiptUi {
+                outputs: vec![project_path.clone()],
+                frames_written: r.boxes_masked,
+                ..receipt(
+                    JobKindUi::MaskBatch,
+                    format!(
                         "mask-batch-{}of{}-{}frames",
-                        receipt.boxes_masked, receipt.boxes_total, receipt.frames_processed
+                        r.boxes_masked, r.boxes_total, r.frames_processed
                     ),
-                }),
-                Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
-                Err(e) => JobOutcomeUi::Failed(map_engine_err(e).to_string()),
-            };
-            let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
-        });
-        self.attach_thread(id, handle);
-        Ok(id)
+                )
+            }))
+        }))
     }
 
     /// Scan the open video for burned-in on-screen text (dashcam date,
@@ -1429,40 +1387,26 @@ impl EngineRuntime {
     /// Nothing is changed until [`Self::redact_overlays`].
     pub fn start_overlay_scan(&mut self) -> BridgeResult<u64> {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
-        let id = self.allocate_job();
-        let cancel = self.jobs[&id].cancel.clone();
-        let tx = self.job_tx(id);
-        let handle = std::thread::spawn(move || {
-            let outcome =
-                match crate::overlay::detect_overlays(&info.source.path, Some(&info.path), &cancel)
-                {
-                    Ok(found) => {
-                        let regions: Vec<NormalizedRect> = found.iter().map(|r| r.rect).collect();
-                        let n = regions.len() as u64;
-                        let _ = tx.send(JobEventUi::OverlaysFound {
-                            job: id,
-                            document_id: info.document_id.clone(),
-                            regions,
-                        });
-                        JobOutcomeUi::Completed(JobReceiptUi {
-                            kind: JobKindUi::OverlayScan,
-                            outputs: Vec::new(),
-                            output_sha256: Vec::new(),
-                            frames_written: n,
-                            audio_packets_written: 0,
-                            revision: None,
-                            detector_schedule: None,
-                            project_label: None,
-                            job_tag: format!("overlay-scan-{n}"),
-                        })
-                    }
-                    Err(EngineError::Cancelled) => JobOutcomeUi::Cancelled,
-                    Err(e) => JobOutcomeUi::Failed(map_engine_err(e).to_string()),
-                };
-            let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
-        });
-        self.attach_thread(id, handle);
-        Ok(id)
+        Ok(self.jobs.spawn("overlay-scan", None, move |ctx| {
+            let result = crate::overlay::detect_overlays(
+                &info.source.path,
+                Some(&info.path),
+                ctx.cancel_flag(),
+            );
+            JobEnd::Outcome(outcome_of(result, |found| {
+                let regions: Vec<NormalizedRect> = found.iter().map(|r| r.rect).collect();
+                let n = regions.len() as u64;
+                ctx.emit(JobEventUi::OverlaysFound {
+                    job: ctx.id(),
+                    document_id: info.document_id.clone(),
+                    regions,
+                });
+                JobReceiptUi {
+                    frames_written: n,
+                    ..receipt(JobKindUi::OverlayScan, format!("overlay-scan-{n}"))
+                }
+            }))
+        }))
     }
 
     /// Redact confirmed burned-in text regions for the whole clip as one
@@ -1474,13 +1418,19 @@ impl EngineRuntime {
     ) -> BridgeResult<EditAck> {
         let created = crate::overlay::redact_overlays(self.session_mut()?, regions, expected_base)?;
         let revision = self.session()?.head_revision().map_err(map_engine_err)?;
-        if let Some(info) = self.info.as_mut() {
-            info.head_revision = revision;
-        }
+        // The redaction only creates (and holds) new tracks.
+        let footprint = EditFootprint {
+            tracks: created.clone(),
+            track_rows: true,
+            suppressions: false,
+            stale: true,
+        };
+        self.record_edit(expected_base, revision, &footprint);
         Ok(EditAck {
             revision,
             created_tracks: created,
             created_suppressions: Vec::new(),
+            footprint,
         })
     }
 
@@ -1501,12 +1451,8 @@ impl EngineRuntime {
             // backward backfill in one job). Manual editing and per-job
             // opt-outs stay.
             backfill: self.settings.engine.backfill.options(),
+            user_dirs: self.user_dirs.clone(),
         };
-        let id = self.allocate_job();
-        self.analysis_jobs
-            .insert(id, AnalysisJobState { base, staged: None });
-        let cancel = self.jobs[&id].cancel.clone();
-        let tx = self.jobs[&id].tx.clone();
         let trace = Arc::new(crate::pipeline::PipelineTrace::default());
         // Total from the project (or the frame-index pass) when known; the
         // poller sends Progress for every frame the trace records until the
@@ -1521,52 +1467,36 @@ impl EngineRuntime {
         // whole forward pass would run as "123 / ?" even though the
         // timeline already knows the real count.
         let total = live_frame_count(self, &info.source.path);
-        self.set_job_progress(
-            id,
-            ProgressSource::AnalysisTrace {
-                trace: Arc::clone(&trace),
-                total,
-            },
-        );
-        let handle = std::thread::spawn(move || {
-            let mut staged_ready: Option<(PathBuf, u64, u32)> = None;
-            let outcome = match staged_pipeline::run_auto_annotate_staged(opts, cancel, trace) {
-                Ok(staged) => {
-                    staged_ready = Some((
-                        staged.staging_path.clone(),
-                        staged.base_revision.0,
-                        staged.generation,
-                    ));
-                    // The published project is the SAME file (one-project
-                    // analysis; no sibling database).
-                    JobOutcomeUi::Completed(JobReceiptUi {
-                        kind: JobKindUi::Analyze,
-                        outputs: vec![info.path.clone()],
-                        output_sha256: Vec::new(),
-                        frames_written: staged.frames_analyzed,
-                        audio_packets_written: 0,
-                        revision: Some(staged.base_revision.0),
-                        detector_schedule: None,
-                        project_label: None,
-                        job_tag: format!("analyze-gen{}", staged.generation),
-                    })
-                }
-                Err(e) => match map_engine_err(e) {
-                    BridgeError::Cancelled => JobOutcomeUi::Cancelled,
-                    other => JobOutcomeUi::Failed(other.to_string()),
-                },
-            };
-            if let Some((staging_path, base_revision, generation)) = staged_ready {
-                let _ = tx.send(JobEventUi::StagedReady {
-                    job: id,
-                    staging_path,
-                    base_revision,
-                    generation,
+        let progress = ProgressSource::AnalysisTrace {
+            trace: Arc::clone(&trace),
+            total,
+        };
+        let id = self.jobs.spawn("analysis", Some(progress), move |ctx| {
+            let result =
+                staged_pipeline::run_auto_annotate_staged(opts, ctx.cancel_flag().clone(), trace);
+            JobEnd::Outcome(outcome_of(result, |staged| {
+                // Held for publication when the Terminal is drained.
+                ctx.emit(JobEventUi::StagedReady {
+                    job: ctx.id(),
+                    staging_path: staged.staging_path.clone(),
+                    base_revision: staged.base_revision.0,
+                    generation: staged.generation,
                 });
-            }
-            let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
+                // The published project is the SAME file (one-project
+                // analysis; no sibling database).
+                JobReceiptUi {
+                    outputs: vec![info.path.clone()],
+                    frames_written: staged.frames_analyzed,
+                    revision: Some(staged.base_revision.0),
+                    ..receipt(
+                        JobKindUi::Analyze,
+                        format!("analyze-gen{}", staged.generation),
+                    )
+                }
+            }))
         });
-        self.attach_thread(id, handle);
+        self.analysis_jobs
+            .insert(id, AnalysisJobState { base, staged: None });
         Ok(id)
     }
 
@@ -1672,73 +1602,83 @@ impl EngineRuntime {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let pin = crate::session::ResultPin::of(self.session()?).map_err(map_engine_err)?;
         let base = pin.base;
-        // Single SQL pass for tracks + other-track observations (avoids N+1 queries).
-        let (target_class, target_end_frame, target_obs, target_suppressions, others) = {
-            let session = self.session()?;
-            let all_tracks = session.tracks().map_err(map_engine_err)?;
-            let target = all_tracks
-                .iter()
-                .find(|t| t.id == track)
-                .ok_or(BridgeError::UnknownTrack(track))?;
-            let class_by_track: std::collections::HashMap<TrackId, blurcue_domain::ClassId> =
-                all_tracks.iter().map(|t| (t.id, t.class)).collect();
-
-            let mut others = std::collections::BTreeMap::new();
-            for o in session
-                .observations_except_track(track)
-                .map_err(map_engine_err)?
-            {
-                if let Some(&class) = class_by_track.get(&o.track) {
-                    others.entry(o.frame.index.0).or_insert_with(Vec::new).push(
-                        crate::pipeline::retrack::OtherTrackBox {
-                            track: o.track,
-                            class,
-                            rect: o.rect,
-                            anchored: o.anchor.is_some(),
-                        },
-                    );
-                }
-            }
-            let target_obs = session
-                .observations_for_track(track)
-                .map_err(map_engine_err)?
-                .into_iter()
-                .map(|o| {
-                    (
-                        o.frame.index.0,
-                        walk::ObservationInfo {
-                            rect: o.rect,
-                            origin: o.origin,
-                            anchor: o.anchor,
-                            masked: o.mask.is_some(),
-                        },
-                    )
-                })
-                .collect();
-            let target_suppressions = session
-                .suppressions()
-                .map_err(map_engine_err)?
-                .iter()
-                .filter(|s| s.track == track)
-                .map(|s| (s.from.0, s.to.0))
-                .collect();
-            (
-                target.class,
-                target.end_frame().map(|f| f.0),
-                target_obs,
-                target_suppressions,
-                others,
-            )
-        };
-        let snapshot = walk::TrackSnapshot {
+        let session = self.session()?;
+        let all_tracks = session.tracks().map_err(map_engine_err)?;
+        let target = all_tracks
+            .iter()
+            .find(|t| t.id == track)
+            .ok_or(BridgeError::UnknownTrack(track))?;
+        let target_obs = session
+            .observations_for_track(track)
+            .map_err(map_engine_err)?
+            .into_iter()
+            .map(|o| {
+                (
+                    o.frame.index.0,
+                    walk::ObservationInfo {
+                        rect: o.rect,
+                        origin: o.origin,
+                        anchor: o.anchor,
+                        masked: o.mask.is_some(),
+                    },
+                )
+            })
+            .collect();
+        let target_suppressions = session
+            .suppressions()
+            .map_err(map_engine_err)?
+            .iter()
+            .filter(|s| s.track == track)
+            .map(|s| (s.from.0, s.to.0))
+            .collect();
+        let mut snapshot = walk::TrackSnapshot {
             track,
             source: SINGLE_SOURCE,
-            class: target_class,
+            class: target.class,
             observations: target_obs,
             suppressions: target_suppressions,
-            end_frame: target_end_frame,
-            others,
+            end_frame: target.end_frame().map(|f| f.0),
+            others: std::collections::BTreeMap::new(),
         };
+        // The automatic retrack never extends into unseen video: each side
+        // is capped by the tracked extent (existing rows) within the span.
+        // Explicit user walks keep the span bounds only.
+        let retrack_frames = walk::span_retrack_frames(&snapshot, seed_frame);
+        let max_span = crate::tracking::recovery::PROPAGATION_MAX_SPAN;
+        // Other tracks' boxes only matter on frames the walk can visit
+        // (merge checks): load exactly that range, not the whole video.
+        let (reach_back, reach_fwd) = match request {
+            WalkRequestUi::Forward { max_frames, .. } => (0, max_frames),
+            WalkRequestUi::Backward { max_frames, .. } => (max_frames, 0),
+            WalkRequestUi::SpanRetrack => (
+                retrack_frames.1.min(max_span),
+                retrack_frames.0.min(max_span),
+            ),
+        };
+        let class_by_track: std::collections::HashMap<TrackId, blurcue_domain::ClassId> =
+            all_tracks.iter().map(|t| (t.id, t.class)).collect();
+        for o in session
+            .observations_in_frames_except_track(
+                track,
+                SINGLE_SOURCE,
+                FrameIndex(seed_frame.0.saturating_sub(reach_back)),
+                FrameIndex(seed_frame.0.saturating_add(reach_fwd)),
+            )
+            .map_err(map_engine_err)?
+        {
+            if let Some(&class) = class_by_track.get(&o.track) {
+                snapshot
+                    .others
+                    .entry(o.frame.index.0)
+                    .or_default()
+                    .push(walk::OtherTrackBox {
+                        track: o.track,
+                        class,
+                        rect: o.rect,
+                        anchored: o.anchor.is_some(),
+                    });
+            }
+        }
         // The seed box must exist (the UI only offers tracking on a box).
         if snapshot.rect_at(seed_frame.0).is_none() {
             return Err(BridgeError::Job(format!(
@@ -1746,10 +1686,6 @@ impl EngineRuntime {
                 track.0, seed_frame.0
             )));
         }
-        // The automatic retrack never extends into unseen video: each side
-        // is capped by the tracked extent (existing rows) within the span.
-        // Explicit user walks keep the span bounds only.
-        let retrack_frames = walk::span_retrack_frames(&snapshot, seed_frame);
         let policy = crate::tracking::RecoveryPolicy::from_settings(&self.settings.engine.recovery);
         let presentation_times = self
             .session()?
@@ -1775,11 +1711,7 @@ impl EngineRuntime {
             presentation_times: presentation_times.clone(),
         };
 
-        let id = self.allocate_job();
-        let cancel = self.jobs[&id].cancel.clone();
-        let tx = self.jobs[&id].tx.clone();
         let workers = self.workers.clone();
-        let max_span = crate::tracking::recovery::PROPAGATION_MAX_SPAN;
         let fwd_steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let bwd_steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let progress_total: Option<u64> = match request {
@@ -1789,15 +1721,12 @@ impl EngineRuntime {
                 retrack_frames.0.min(max_span) + retrack_frames.1.min(max_span),
             )),
         };
-        self.set_job_progress(
-            id,
-            ProgressSource::WalkSteps {
-                fwd: Arc::clone(&fwd_steps),
-                bwd: Arc::clone(&bwd_steps),
-                total: progress_total,
-            },
-        );
-        let handle = std::thread::spawn(move || {
+        let progress = ProgressSource::WalkSteps {
+            fwd: Arc::clone(&fwd_steps),
+            bwd: Arc::clone(&bwd_steps),
+            total: progress_total,
+        };
+        let id = self.jobs.spawn("walk", Some(progress), move |ctx| {
             let started = std::time::Instant::now();
             let run_one = |forward: bool,
                            max_frames: u32|
@@ -1808,7 +1737,7 @@ impl EngineRuntime {
                 let rx = workers
                     .submit_walk(
                         plan_of(forward, max_frames),
-                        cancel.clone(),
+                        ctx.cancel_flag().clone(),
                         Some(if forward {
                             fwd_steps.clone()
                         } else {
@@ -1816,20 +1745,15 @@ impl EngineRuntime {
                         }),
                     )
                     .map_err(map_engine_err)?;
-                loop {
-                    if cancel.is_cancelled() {
-                        return Err(BridgeError::Cancelled);
+                match ctx.await_reply(&rx) {
+                    Ok(result) => {
+                        let receipt = result.map_err(map_engine_err)?;
+                        let text = receipt.stop_reason_text();
+                        Ok((receipt.accepted, vec![text], receipt.inference_ms))
                     }
-                    match rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(result) => {
-                            let receipt = result.map_err(map_engine_err)?;
-                            let text = receipt.stop_reason_text();
-                            return Ok((receipt.accepted, vec![text], receipt.inference_ms));
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            return Err(BridgeError::Job("tracking worker stopped".into()));
-                        }
+                    Err(WaitError::Cancelled) => Err(BridgeError::Cancelled),
+                    Err(WaitError::WorkerGone) => {
+                        Err(BridgeError::Job("tracking worker stopped".into()))
                     }
                 }
             };
@@ -1866,9 +1790,9 @@ impl EngineRuntime {
                 boxes.sort_by_key(|b| b.frame);
                 Ok((boxes, stop_text, inference_ms))
             })();
-            match outcome {
+            JobEnd::Outcome(match outcome {
                 Ok((boxes, stop_text, inference_ms)) => {
-                    let _ = tx.send(JobEventUi::EditorRaw(crate::session::RawJobResult::walk(
+                    ctx.emit(JobEventUi::EditorRaw(crate::session::RawJobResult::walk(
                         boxes,
                         stop_text,
                         crate::session::ResultTiming {
@@ -1876,7 +1800,7 @@ impl EngineRuntime {
                             total_ms: started.elapsed().as_millis() as u64,
                         },
                     )));
-                    let receipt = JobReceiptUi {
+                    JobOutcomeUi::Completed(JobReceiptUi {
                         kind: JobKindUi::Propagation,
                         outputs: vec![],
                         output_sha256: Vec::new(),
@@ -1890,27 +1814,12 @@ impl EngineRuntime {
                             track.0,
                             if automatic { "retrack" } else { "walk" }
                         ),
-                    };
-                    let _ = tx.send(JobEventUi::Terminal {
-                        job: id,
-                        outcome: JobOutcomeUi::Completed(receipt),
-                    });
+                    })
                 }
-                Err(BridgeError::Cancelled) => {
-                    let _ = tx.send(JobEventUi::Terminal {
-                        job: id,
-                        outcome: JobOutcomeUi::Cancelled,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(JobEventUi::Terminal {
-                        job: id,
-                        outcome: JobOutcomeUi::Failed(e.to_string()),
-                    });
-                }
-            }
+                Err(BridgeError::Cancelled) => JobOutcomeUi::Cancelled,
+                Err(e) => JobOutcomeUi::Failed(e.to_string()),
+            })
         });
-        self.attach_thread(id, handle);
         Ok((id, pin))
     }
 
@@ -1931,72 +1840,34 @@ impl EngineRuntime {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let pin = crate::session::ResultPin::of(self.session()?).map_err(map_engine_err)?;
         let request = snap_request(&info, frame, rect, self.track_takes_centre_point(track)?);
-        let id = self.allocate_job();
-        self.editor_results.register_snap(id, pin, track, frame);
-        let cancel = self.jobs[&id].cancel.clone();
-        let tx = self.jobs[&id].tx.clone();
         let workers = self.workers.clone();
-        let handle = std::thread::spawn(move || {
-            let rx = match workers.submit_snap(request, cancel.clone()) {
+        let id = self.jobs.spawn("snap", None, move |ctx| {
+            let rx = match workers.submit_snap(request, ctx.cancel_flag().clone()) {
                 Ok(rx) => rx,
                 Err(e) => {
-                    let _ = tx.send(JobEventUi::Terminal {
-                        job: id,
-                        outcome: JobOutcomeUi::Failed(map_engine_err(e).to_string()),
-                    });
-                    return;
+                    return JobEnd::Outcome(JobOutcomeUi::Failed(map_engine_err(e).to_string()));
                 }
             };
-            loop {
-                if cancel.is_cancelled() {
-                    let _ = tx.send(JobEventUi::Terminal {
-                        job: id,
-                        outcome: JobOutcomeUi::Cancelled,
-                    });
-                    return;
+            let result = match ctx.await_reply(&rx) {
+                Ok(result) => result,
+                Err(WaitError::Cancelled) => return JobEnd::Outcome(JobOutcomeUi::Cancelled),
+                Err(WaitError::WorkerGone) => {
+                    return JobEnd::Outcome(JobOutcomeUi::Failed("mask worker stopped".into()));
                 }
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(result) => {
-                        let event = JobEventUi::EditorRaw(crate::session::RawJobResult::snap(
-                            result.as_ref().ok().map(|snap| snap.rect),
-                            crate::session::ResultTiming {
-                                inference_ms: result.as_ref().map(|s| s.inference_ms).unwrap_or(0),
-                                total_ms: result.as_ref().map(|s| s.total_ms).unwrap_or(0),
-                            },
-                        ));
-                        let _ = tx.send(event);
-                        let outcome = match result {
-                            Ok(_) => JobOutcomeUi::Completed(JobReceiptUi {
-                                kind: JobKindUi::MaskRefine,
-                                outputs: vec![],
-                                output_sha256: Vec::new(),
-                                frames_written: 1,
-                                audio_packets_written: 0,
-                                revision: None,
-                                detector_schedule: None,
-                                project_label: None,
-                                job_tag: format!("snap-f{}", frame.index.0),
-                            }),
-                            Err(e) => match map_engine_err(e) {
-                                BridgeError::Cancelled => JobOutcomeUi::Cancelled,
-                                other => JobOutcomeUi::Failed(other.to_string()),
-                            },
-                        };
-                        let _ = tx.send(JobEventUi::Terminal { job: id, outcome });
-                        return;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        let _ = tx.send(JobEventUi::Terminal {
-                            job: id,
-                            outcome: JobOutcomeUi::Failed("mask worker stopped".into()),
-                        });
-                        return;
-                    }
-                }
-            }
+            };
+            ctx.emit(JobEventUi::EditorRaw(crate::session::RawJobResult::snap(
+                result.as_ref().ok().map(|snap| snap.rect),
+                crate::session::ResultTiming {
+                    inference_ms: result.as_ref().map(|s| s.inference_ms).unwrap_or(0),
+                    total_ms: result.as_ref().map(|s| s.total_ms).unwrap_or(0),
+                },
+            )));
+            JobEnd::Outcome(outcome_of(result, |_| JobReceiptUi {
+                frames_written: 1,
+                ..receipt(JobKindUi::MaskRefine, format!("snap-f{}", frame.index.0))
+            }))
         });
-        self.attach_thread(id, handle);
+        self.editor_results.register_snap(id, pin, track, frame);
         Ok(id)
     }
 
@@ -2013,114 +1884,46 @@ impl EngineRuntime {
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
         let base = self.session()?.head_revision().map_err(map_engine_err)?;
         let request = snap_request(&info, frame, rect, self.track_takes_centre_point(track)?);
-        let id = self.allocate_job();
-        let cancel = self.jobs[&id].cancel.clone();
-        let tx = self.jobs[&id].tx.clone();
         let workers = self.workers.clone();
         let document_id = info.document_id.clone();
-        let handle = std::thread::spawn(move || {
-            let rx = match workers.submit_refine(request, cancel.clone()) {
+        Ok(self.jobs.spawn("mask-refine", None, move |ctx| {
+            let rx = match workers.submit_refine(request, ctx.cancel_flag().clone()) {
                 Ok(rx) => rx,
                 Err(e) => {
-                    let _ = tx.send(JobEventUi::Terminal {
-                        job: id,
-                        outcome: JobOutcomeUi::Failed(map_engine_err(e).to_string()),
-                    });
-                    return;
+                    return JobEnd::Outcome(JobOutcomeUi::Failed(map_engine_err(e).to_string()));
                 }
             };
-            loop {
-                if cancel.is_cancelled() {
-                    let _ = tx.send(JobEventUi::Terminal {
-                        job: id,
-                        outcome: JobOutcomeUi::Cancelled,
+            JobEnd::Outcome(match ctx.await_reply(&rx) {
+                Ok(Ok(candidate)) => {
+                    ctx.emit(JobEventUi::MaskReady {
+                        job: ctx.id(),
+                        document_id,
+                        base_revision: base.0,
+                        track,
+                        frame,
+                        candidate,
                     });
-                    return;
+                    JobOutcomeUi::Completed(JobReceiptUi {
+                        frames_written: 1,
+                        ..receipt(JobKindUi::MaskRefine, format!("mask-f{}", frame.index.0))
+                    })
                 }
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(result) => {
-                        match result {
-                            Ok(candidate) => {
-                                let _ = tx.send(JobEventUi::MaskReady {
-                                    job: id,
-                                    document_id,
-                                    base_revision: base.0,
-                                    track,
-                                    frame,
-                                    candidate,
-                                });
-                                let _ = tx.send(JobEventUi::Terminal {
-                                    job: id,
-                                    outcome: JobOutcomeUi::Completed(JobReceiptUi {
-                                        kind: JobKindUi::MaskRefine,
-                                        outputs: vec![],
-                                        output_sha256: Vec::new(),
-                                        frames_written: 1,
-                                        audio_packets_written: 0,
-                                        revision: None,
-                                        detector_schedule: None,
-                                        project_label: None,
-                                        job_tag: format!("mask-f{}", frame.index.0),
-                                    }),
-                                });
-                            }
-                            Err(e) => {
-                                let _ = tx.send(JobEventUi::Terminal {
-                                    job: id,
-                                    outcome: JobOutcomeUi::Failed(map_engine_err(e).to_string()),
-                                });
-                            }
-                        }
-                        return;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        let _ = tx.send(JobEventUi::Terminal {
-                            job: id,
-                            outcome: JobOutcomeUi::Failed("mask worker stopped".into()),
-                        });
-                        return;
-                    }
-                }
-            }
-        });
-        self.attach_thread(id, handle);
-        Ok(id)
+                Ok(Err(e)) => JobOutcomeUi::Failed(map_engine_err(e).to_string()),
+                Err(WaitError::Cancelled) => JobOutcomeUi::Cancelled,
+                Err(WaitError::WorkerGone) => JobOutcomeUi::Failed("mask worker stopped".into()),
+            })
+        }))
     }
 
     pub fn poll_job_event(&mut self, job: u64) -> Option<JobEventUi> {
         if let Some(pos) = self.editor_outbox.iter().position(|(j, _)| *j == job) {
             let (_, event) = self.editor_outbox.remove(pos)?;
             if matches!(event, JobEventUi::Terminal { .. }) {
-                if let Some(entry) = self.jobs.get_mut(&job) {
-                    entry.finished = true;
-                }
+                self.jobs.mark_finished(job);
             }
             return Some(event);
         }
-        let entry = self.jobs.get_mut(&job)?;
-        if entry.finished {
-            return None;
-        }
-        let ev = match entry.events.try_recv() {
-            Ok(ev) => ev,
-            Err(_) => {
-                if let Some(src) = entry.progress.as_ref() {
-                    let sample = src.sample();
-                    if entry.last_progress.as_ref() != Some(&sample) {
-                        entry.last_progress = Some(sample.clone());
-                        return Some(JobEventUi::Progress {
-                            job,
-                            completed: sample.0,
-                            total: sample.1,
-                            stage: sample.2,
-                        });
-                    }
-                }
-                return None;
-            }
-        };
-        match ev {
+        match self.jobs.poll(job)? {
             // Internal: the staged pass finished; hold the staging file for
             // publication when the Terminal event is drained. Never surfaced.
             JobEventUi::StagedReady {
@@ -2162,9 +1965,7 @@ impl EngineRuntime {
                     self.editor_outbox.push_back((job, terminal));
                     return Some(event);
                 }
-                if let Some(entry) = self.jobs.get_mut(&job) {
-                    entry.finished = true;
-                }
+                self.jobs.mark_finished(job);
                 Some(terminal)
             }
             other => Some(other),
@@ -2178,58 +1979,34 @@ impl EngineRuntime {
         job: u64,
         settle: crate::session::Settle,
     ) -> Option<JobEventUi> {
+        // Jobs the engine abandons (the still-running sibling leg of a
+        // discarded both-direction run): cancelled and retired here. The UI
+        // ends them from `EditorResult::cancelled_jobs` and stops polling,
+        // so their own Terminal is never drained.
         for other in settle.cancel {
             self.cancel_job(other);
+            self.jobs.mark_finished(other);
         }
         let result = settle.event?;
         if let crate::session::ResultOutcome::Applied(applied) = &result.outcome {
-            if let Some(info) = self.info.as_mut() {
-                info.head_revision = applied.revision;
-            }
+            // An applied result is one edit, exactly one past its pin.
+            let base = RevisionId(applied.revision.0.saturating_sub(1));
+            self.record_edit(base, applied.revision, &applied.footprint);
         }
         Some(JobEventUi::EditorResult { job, result })
-    }
-
-    fn attach_thread(&mut self, job: u64, handle: std::thread::JoinHandle<()>) {
-        if let Some(entry) = self.jobs.get_mut(&job) {
-            entry.thread = Some(handle);
-        }
     }
 
     /// Jobs still running that the user started (the background frame-index
     /// pass is not counted: it is safe to stop at any time).
     pub fn running_user_jobs(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|(id, job)| Some(**id) != self.times_job && job.running())
-            .count()
+        self.jobs.running_count(self.times_job)
     }
 
     /// Cancel every running job and wait (up to `timeout`) for their threads
     /// to unwind, so staged outputs and staging projects are cleaned up by
     /// the jobs themselves. Returns true when every job finished in time.
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
-        for job in self.jobs.values() {
-            if job.running() {
-                job.cancel.cancel();
-            }
-        }
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if !self.jobs.values().any(RealJob::running) {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        for job in self.jobs.values_mut() {
-            if let Some(h) = job.thread.take() {
-                let _ = h.join();
-            }
-        }
-        true
+        self.jobs.shutdown(timeout)
     }
 
     /// Cancel a job. Cancelling either leg of a pending "Track both
@@ -2240,19 +2017,15 @@ impl EngineRuntime {
             .pending_both()
             .and_then(|both| both.sibling(job));
         for id in std::iter::once(job).chain(sibling) {
-            if let Some(entry) = self.jobs.get_mut(&id) {
-                if !entry.finished {
-                    entry.cancel.cancel();
-                }
-            }
+            self.jobs.cancel(id);
         }
     }
 
     pub fn bridge_started_jobs(&self) -> Vec<(u64, JobKindUi, String)> {
-        // The frame-index pass — build OR stored-index validation (plan 5:
-        // indexing is observable like any job).
+        // The frame-index pass — build OR stored-index validation (indexing
+        // is observable like any job).
         match self.times_job {
-            Some(id) if self.jobs.get(&id).map(|j| !j.finished).unwrap_or(false) => {
+            Some(id) if self.jobs.is_live(id) => {
                 vec![(id, JobKindUi::Indexing, "frame index".into())]
             }
             _ => Vec::new(),
@@ -2361,11 +2134,17 @@ impl EngineRuntime {
             self::types::DeviceChoiceUi::Auto => crate::DeviceChoice::Auto,
             self::types::DeviceChoiceUi::Cpu => crate::DeviceChoice::Cpu,
         };
-        std::thread::spawn(move || {
-            let res = crate::diagnostics::probe_detector_batch_size(variant, eng_device)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
+        // A one-shot diagnostic with its own reply channel (not a job: no
+        // cancel, no progress, nothing to join on quit).
+        let dirs = self.user_dirs.clone();
+        std::thread::Builder::new()
+            .name("blurcue-batch-probe".into())
+            .spawn(move || {
+                let res = crate::diagnostics::probe_detector_batch_size(&dirs, variant, eng_device)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            })
+            .expect("spawn batch-size probe");
         rx
     }
 
@@ -2430,35 +2209,6 @@ impl EngineRuntime {
         self.workers.reset();
         self.restart_image_worker();
         self.start_indexing_if_needed();
-    }
-
-    fn allocate_job(&mut self) -> u64 {
-        self.next_job_id += 1;
-        let id = self.next_job_id;
-        let (tx, rx) = mpsc::channel();
-        self.jobs.insert(
-            id,
-            RealJob {
-                cancel: CancelFlag::new(),
-                events: rx,
-                tx,
-                progress: None,
-                last_progress: None,
-                finished: false,
-                thread: None,
-            },
-        );
-        id
-    }
-
-    fn set_job_progress(&mut self, id: u64, progress: ProgressSource) {
-        if let Some(job) = self.jobs.get_mut(&id) {
-            job.progress = Some(progress);
-        }
-    }
-
-    fn job_tx(&self, id: u64) -> mpsc::Sender<JobEventUi> {
-        self.jobs[&id].tx.clone()
     }
 }
 
@@ -2699,6 +2449,81 @@ mod in_app_flow {
         d
     }
 
+    /// A both-direction run whose legs fail (no tracking pack under the
+    /// runtime's OWN user root — the warm workers resolve packs there, not
+    /// in the OS dirs): the first drained leg reports the aborted run, the
+    /// engine cancels the sibling AND retires its job entry (the UI stops
+    /// polling it), so nothing of the sibling is ever delivered or left live.
+    #[test]
+    fn engine_cancelled_sibling_leg_ends_finished() {
+        let work = workdir("both-abort");
+        let project = work.join("both.blurcue");
+        let mut bridge = EngineRuntime::with_user_dirs(crate::resources::UserDirs::at(
+            work.join("empty-user-root"),
+        ));
+        bridge
+            .create_project_for_video(&fixture(), &project)
+            .expect("open video");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while bridge.poll_index() != IndexPoll::Completed {
+            assert!(Instant::now() < deadline, "indexing timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rect = NormalizedRect::new(0.3, 0.3, 0.2, 0.2).unwrap();
+        let base = bridge.head_revision().unwrap();
+        bridge
+            .redact_overlays(&[rect], base)
+            .expect("track to walk");
+        let track = bridge.tracks().unwrap()[0].id;
+        let both = bridge
+            .start_track_both(track, blurcue_domain::FrameIndex(10), rect, 5, 5)
+            .expect("both-direction run starts");
+
+        // Wait until both leg threads are done, then drain the forward leg.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while bridge.running_user_jobs() > 0 {
+            assert!(Instant::now() < deadline, "legs never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut events = Vec::new();
+        while let Some(ev) = bridge.poll_job_event(both.forward) {
+            events.push(ev);
+        }
+        let result = events
+            .iter()
+            .find_map(|ev| match ev {
+                JobEventUi::EditorResult { result, .. } => Some(result.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no editor result: {events:?}"));
+        assert!(
+            matches!(
+                result.outcome,
+                crate::session::ResultOutcome::NoChange {
+                    reason: crate::session::NoChangeReason::BothDirectionsAborted
+                }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(result.cancelled_jobs, vec![both.backward]);
+        match events.last() {
+            Some(JobEventUi::Terminal {
+                outcome: JobOutcomeUi::Failed(message),
+                ..
+            }) => assert!(message.contains("tracking model pack"), "{message}"),
+            other => panic!("leg must fail without a pack: {other:?}"),
+        }
+        assert!(!bridge.jobs.is_live(both.forward));
+        assert!(
+            !bridge.jobs.is_live(both.backward),
+            "the engine-cancelled sibling is retired"
+        );
+        assert!(bridge.poll_job_event(both.backward).is_none());
+        assert_eq!(bridge.pending_both_directions(), None);
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
     #[test]
     fn burned_in_text_tracks_refuse_snap_and_mask_refine() {
         let work = workdir("text-masks");
@@ -2786,7 +2611,7 @@ mod in_app_flow {
             }
             if let Some(ev) = bridge.poll_job_event(job) {
                 match ev {
-                    // Live trace progress (plan 5): drain like the UI does.
+                    // Live trace progress: drain like the UI does.
                     JobEventUi::Progress { .. } => progress_events += 1,
                     JobEventUi::Terminal { .. } => break Some(ev),
                     _ => {}

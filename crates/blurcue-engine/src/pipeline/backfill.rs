@@ -165,7 +165,9 @@ struct TrackPlan {
 /// sees every previously committed prefix as other-track geometry and stops
 /// at the identity-merge boundary instead of overlapping it (forward and
 /// backward claims reconcile through the document, in commit order).
+#[allow(clippy::too_many_arguments)]
 pub fn run_backward_backfill(
+    dirs: &crate::resources::UserDirs,
     project_path: &Path,
     settings: &Settings,
     options: &BackfillOptions,
@@ -181,10 +183,10 @@ pub fn run_backward_backfill(
     // Box-only mode is a supported state: without a tracking pack there is
     // nothing to walk — skip the pass (the forward generation stands) the
     // same way recovery degrades, instead of failing the job.
-    if crate::resources::preferred_tracking_pack().is_none() {
+    let Some((_kind, tracking_pack)) = dirs.preferred_tracking_pack() else {
         log::info!("no tracking pack installed; backward backfill skipped (box-only mode)");
         return Ok(BackfillReport::default());
-    }
+    };
     let mut doc = ProjectDocument::open(project_path)?;
     let source = doc.source()?.clone();
     let presentation_times = doc.presentation_times(SourceId(1))?;
@@ -280,6 +282,7 @@ pub fn run_backward_backfill(
             settings,
             options,
             device,
+            &tracking_pack,
             &mut tracker,
             &mut all_boxes,
             cancel.clone(),
@@ -438,6 +441,7 @@ fn backfill_one_track(
     settings: &Settings,
     options: &BackfillOptions,
     device: DeviceChoice,
+    tracking_pack: &Path,
     tracker: &mut Option<blurcue_inference::tracking::UeTrackGraph>,
     all_boxes: &mut BTreeMap<u32, Vec<OtherTrackBox>>,
     cancel: CancelFlag,
@@ -478,7 +482,7 @@ fn backfill_one_track(
             presentation_times: Vec::new(),
         },
         reader,
-        warm_tracker(tracker, device)?,
+        warm_tracker(tracker, tracking_pack, device)?,
         cancel.clone(),
         trace.map(|t| t.progress().backfill_frames_counter()),
     )?;
@@ -524,7 +528,7 @@ fn backfill_one_track(
                     presentation_times: Vec::new(),
                 },
                 reader,
-                warm_tracker(tracker, device)?,
+                warm_tracker(tracker, tracking_pack, device)?,
                 cancel.clone(),
                 None,
             )?;
@@ -637,15 +641,14 @@ fn consistency_limit(backfilled: &[TrackingPatchBox], verification: &[TrackingPa
 /// Small fallback). Re-opening the verified session per walk cost ~0.7 s
 /// each (whole-pack digest + ORT init) and dominated the phase when short
 /// walks outnumbered long ones.
-fn warm_tracker(
-    tracker: &mut Option<blurcue_inference::tracking::UeTrackGraph>,
+fn warm_tracker<'a>(
+    tracker: &'a mut Option<blurcue_inference::tracking::UeTrackGraph>,
+    pack_dir: &Path,
     device: DeviceChoice,
-) -> Result<&mut blurcue_inference::tracking::UeTrackGraph, EngineError> {
+) -> Result<&'a mut blurcue_inference::tracking::UeTrackGraph, EngineError> {
     if tracker.is_none() {
-        let (_kind, pack_dir) = crate::resources::preferred_tracking_pack()
-            .ok_or_else(|| EngineError::Config("backfill requires a tracking model pack".into()))?;
         *tracker = Some(
-            blurcue_inference::tracking::UeTrackGraph::open_verified(&pack_dir, device)
+            blurcue_inference::tracking::UeTrackGraph::open_verified(pack_dir, device)
                 .map_err(EngineError::from)?,
         );
     }

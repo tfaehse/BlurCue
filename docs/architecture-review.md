@@ -89,3 +89,22 @@ Each action has an ID; work branches and commits reference it.
 
 Agents append one entry per finished item: ID, branch, summary, tests run,
 anything left open.
+
+- **A-FFABI** (43fe3d1): ABI probe mandatory on every path (`cc`-located compiler, MSVC flags); lib-dir override reads majors from headers via `BLURCUE_FFMPEG_INCLUDE_DIR`; wired into Windows CI/candidate. Verified on macOS incl. a real FFmpeg 7.1 and a forged-version negative test. Windows/MSVC not run locally.
+- **A-HYGIENE** (ebbca93): unused deps removed (objc2 x3, image, thiserror, serde, log, cli domain edge); dead SAM3 CUDA tests deleted; stale docs and all out-of-repo spec ids rewritten; `cargo machete` + `--all-targets --features cuda` check in CI.
+- **A-UNDO** (93b5dd6): machine edits (`apply_machine_edits`, `merge_machine_tracks`) for linking, gap bridging and backfill: no undo rows, head unchanged; merges refused for tracks referenced by undo/redo history. Edit log format version (schema v3) + golden decode test.
+- **A-IDENTITY** (c57dd8c): reanalysis reconciles first-sight sessions by class + IoU >= 0.3 within +-2 frames against earlier-generation analysis tracks, never by session number; regression tests incl. the swapped-session repro.
+- **A-USECASE** (4bee2ec): engine `session` module pin-checks, combines both-direction legs and commits snap/walk results; UI presents `EditorResult` outcomes only.
+- **A-SETTINGS** (4688182): one lossless `UserSettings { engine, preferences }` in `settings.toml`; resolution user -> installed desktop.toml -> compiled defaults; no CWD lookup in release; CLI shares it, rejects broken files and unknown option values.
+- **A-PIPESEND** (bb8b9d5): single cancellation-aware `send_until`; typed worker errors; `PipelineProgress` separated from the gate trace.
+- **A-ERRORS / A-ENV** (56fc0c2): typed `ResourceError`/`CatalogError`/`PackImportError`/`DeliveryError::WorkerSpawn`, `EngineError::WorkerGone`, `BridgeError::UnknownTrack`; explicit `UserDirs` replaces the global override and test locks.
+- **A-SPLITAPP** (cdc1bdb): `BlurCueApp` reduced to 12 fields over `DocumentView`, `Playback`, `Selection`, `Jobs`, `Dialogs`.
+- **A-JOBEXEC** (8af9f67): `jobs::JobRegistry`/`JobContext` run every runtime job (cancel, progress, terminal, panic -> Failed, shutdown join); jobs resolve models from the runtime's `UserDirs`.
+- **A-READMODEL** (79bbab7): `EditFootprint` on every edit outcome; bulk/range observation queries; incremental `DocumentView` with surfaced errors; walk snapshot scoped to reachable frames.
+- **Orchestrator**: per-process temp dirs in engine integration tests (c7bfa52); merge conflict in settings UI resolved; `nearest_anchor_frame` logs query errors instead of treating them as "no rows".
+
+### Known remaining items (accepted, not fixed)
+- Windows MSVC path of the ABI probe unverified until a Windows CI run; cross-compiling to a non-executable target now fails by design.
+- Reconciliation thresholds (IoU 0.3, +-2 frames) untuned on real footage.
+- Batch-size probe thread not joined on shutdown; `diagnostics` self-check still reads OS user dirs; mask-refine worker cancellation reported as Failed("cancelled"); `Fetcher` in download.rs still returns `String` errors.
+- Large coordinating methods (`handle_job_event`, `handle_delivery`, draw functions) still live on `BlurCueApp`.

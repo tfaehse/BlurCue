@@ -3,8 +3,7 @@
 //! Entry points:
 //! - `blurcue-desktop` — the native editor.
 //! - `blurcue-desktop --selfcheck --fixture <video> --receipt <path>` — the
-//!   headless installed-artifact selfcheck consumed by the packaging harness
-//!   and the aggregate candidate gate (G9).
+//!   headless installed-artifact selfcheck consumed by the packaging harness.
 
 mod app;
 mod selfcheck;

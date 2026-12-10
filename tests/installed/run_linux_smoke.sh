@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exercise the INSTALLED Linux AppImage:
 #   1. launch through its normal FUSE mount path (extract-fallback is recorded
-#      as additional evidence only and does not satisfy the gate);
+#      in the receipt's launch_mode);
 #   2. headless engine selfcheck through the installed entry point;
 #   3. GUI render evidence under xvfb.
 set -euo pipefail
@@ -40,8 +40,7 @@ MOUNT_MODE="unknown"
 # --- selfcheck: resolve assets from the installed location, cwd elsewhere ---
 # Attempt the normal FUSE mount path first; if the runner cannot mount
 # (hosted containers often expose /dev/fuse without mount rights), retry via
-# the AppImage extract fallback and record the mode honestly — the gate
-# treats extract-fallback as NOT satisfying the normal-mount requirement.
+# the AppImage extract fallback and record the mode honestly in the receipt.
 mkdir -p smoke/cwd
 cd smoke/cwd
 SELF="$APPIMAGE_ABS"

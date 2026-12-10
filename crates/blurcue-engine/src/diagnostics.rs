@@ -4,7 +4,7 @@
 //! resource resolution from the installed location, media probe + decode,
 //! pinned detector load (digest verification) + one batch-one detection,
 //! compositor smoke, and produces the receipt the installed-artifact
-//! harness and aggregate gate consume. Exits nonzero only on failure.
+//! smoke harness consumes. Exits nonzero only on failure.
 
 use std::time::Instant;
 

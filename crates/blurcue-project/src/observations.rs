@@ -10,6 +10,7 @@ use crate::ProjectResult;
 use crate::document::SourceBinding;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use blurcue_domain::{
@@ -857,15 +858,64 @@ pub(crate) fn observations_for_track(
     Ok(rows.into_iter().map(ObsRow::into_domain).collect())
 }
 
-/// All non-suppressed observations belonging to tracks other than `exclude`,
-/// fetched in one SQL pass (avoids N+1 per-track queries when planning a walk).
-pub(crate) fn observations_except_track(
+/// Visible (non-suppressed) observations of several tracks in ONE SQL pass,
+/// grouped by track and ordered by frame exactly like
+/// [`observations_for_track`]. `tracks = None` reads every track. Tracks
+/// without visible observations are absent from the map.
+pub(crate) fn observations_for_tracks(
+    conn: &Connection,
+    tracks: Option<&[TrackId]>,
+) -> ProjectResult<BTreeMap<TrackId, Vec<Observation>>> {
+    const VISIBLE: &str = "NOT EXISTS (
+               SELECT 1 FROM suppressions s
+               WHERE s.track_id = observations.track_id
+                 AND observations.frame_index BETWEEN s.from_frame AND s.to_frame)";
+    let mut out: BTreeMap<TrackId, Vec<Observation>> = BTreeMap::new();
+    let mut push = |row: ObsRow| out.entry(row.track).or_default().push(row.into_domain());
+    match tracks {
+        None => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {OBS_COLS} FROM observations WHERE {VISIBLE}
+                 ORDER BY track_id, frame_index"
+            ))?;
+            for row in stmt.query_map([], read_obs_row)? {
+                push(row?);
+            }
+        }
+        Some(tracks) => {
+            // Bounded parameter lists (SQLite caps bound parameters).
+            for chunk in tracks.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {OBS_COLS} FROM observations
+                     WHERE track_id IN ({placeholders}) AND {VISIBLE}
+                     ORDER BY track_id, frame_index"
+                ))?;
+                let ids = chunk.iter().map(|t| t.0 as i64);
+                for row in stmt.query_map(rusqlite::params_from_iter(ids), read_obs_row)? {
+                    push(row?);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Visible observations of every track other than `exclude` on frames
+/// `from..=to` of `source`, in one SQL pass (frame, then track order). A
+/// walk plans with exactly the frames it can visit instead of the whole
+/// video.
+pub(crate) fn observations_in_frames_except_track(
     conn: &Connection,
     exclude: TrackId,
+    source: SourceId,
+    from: FrameIndex,
+    to: FrameIndex,
 ) -> ProjectResult<Vec<Observation>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {OBS_COLS} FROM observations
-         WHERE track_id != ?1
+         WHERE source_id = ?2 AND frame_index BETWEEN ?3 AND ?4
+           AND track_id != ?1
            AND NOT EXISTS (
                SELECT 1 FROM suppressions s
                WHERE s.track_id = observations.track_id
@@ -873,7 +923,15 @@ pub(crate) fn observations_except_track(
          ORDER BY frame_index, track_id"
     ))?;
     let rows = stmt
-        .query_map(params![exclude.0 as i64], read_obs_row)?
+        .query_map(
+            params![
+                exclude.0 as i64,
+                source.0 as i64,
+                from.0 as i64,
+                to.0 as i64
+            ],
+            read_obs_row,
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows.into_iter().map(ObsRow::into_domain).collect())
 }

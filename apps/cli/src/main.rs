@@ -79,6 +79,8 @@ fn main() {
     // Same resolution as the desktop app: user settings (or --config) over
     // the installed desktop.toml over the compiled-in defaults. A settings
     // file that exists but does not parse is an error, never ignored.
+    // Settings and model packs come from the OS per-user root.
+    let user_dirs = blurcue_engine::resources::UserDirs::from_os();
     let resolved = match &args.config {
         Some(p) => {
             if !p.is_file() {
@@ -89,7 +91,7 @@ fn main() {
                 blurcue_engine::settings::installed_config_path().as_deref(),
             )
         }
-        None => UserSettings::resolve(&blurcue_engine::resources::user_data_dir()),
+        None => UserSettings::resolve(user_dirs.root()),
     };
     let user = resolved.unwrap_or_else(|e| fail(&format!("config error: {e}")));
     let mut settings = user.engine;
@@ -184,6 +186,7 @@ fn main() {
             detector_device: device,
             caps: Default::default(),
             backfill: settings.backfill.options(),
+            user_dirs: user_dirs.clone(),
         };
         println!(
             "→ {} → {} (tracker {})",

@@ -179,6 +179,7 @@ fn track_editor_scenario_passes() {
             detector_device: blurcue_engine::DeviceChoice::Auto,
             caps: Default::default(),
             backfill: Default::default(),
+            user_dirs: blurcue_engine::resources::UserDirs::from_os(),
         },
         CancelFlag::new(),
         Arc::new(PipelineTrace::default()),

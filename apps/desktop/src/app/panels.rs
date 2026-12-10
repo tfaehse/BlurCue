@@ -6,7 +6,7 @@ impl BlurCueApp {
     /// hairline under the tool rail closes the header block.
     pub(super) fn draw_topbar(&mut self, ctx: &egui::Context) {
         let p = Palette::of(ctx);
-        let project_name = self.project.as_ref().map(|proj| {
+        let project_name = self.doc.project.as_ref().map(|proj| {
             proj.path
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
@@ -16,7 +16,7 @@ impl BlurCueApp {
         // head (refresh() keeps it current), recency from this session's
         // autosave mark — cleared on every project switch, so B can never
         // display A's revision.
-        let save = match (&self.project, &self.autosave) {
+        let save = match (&self.doc.project, &self.dialogs.autosave) {
             (None, _) => SaveState::None,
             (Some(p), None) => SaveState::Saved {
                 revision: p.head_revision.0,
@@ -27,9 +27,9 @@ impl BlurCueApp {
                 secs_ago: Some(mark.at.elapsed().as_secs_f32()),
             },
         };
-        let spotlight_annotate = self.project.is_some() && self.tracks.is_empty();
-        let spotlight_export = self.project.is_some() && !self.tracks.is_empty();
-        let reviewed_available = self.project.is_some() && self.analysis_generation > 0;
+        let spotlight_annotate = self.doc.project.is_some() && self.doc.tracks.is_empty();
+        let spotlight_export = self.doc.project.is_some() && !self.doc.tracks.is_empty();
+        let reviewed_available = self.doc.project.is_some() && self.doc.analysis_generation > 0;
         let data = TopBarData {
             project_name: project_name.as_deref(),
             save,
@@ -59,7 +59,7 @@ impl BlurCueApp {
     pub(super) fn draw_activity(&mut self, ctx: &egui::Context) {
         // The pending "Track both directions" run (held by the engine).
         let pending_both = self.bridge.pending_both_directions();
-        let has_activity = !self.jobs.is_empty() || pending_both.is_some();
+        let has_activity = !self.jobs.active.is_empty() || pending_both.is_some();
         if !has_activity {
             return;
         }
@@ -86,6 +86,7 @@ impl BlurCueApp {
             let both_stage_string: Option<String> = pending_both.map(|pending| {
                 let legs: Vec<&JobRecord> = self
                     .jobs
+                    .active
                     .iter()
                     .filter(|j| both_legs.contains(&j.id))
                     .collect();
@@ -117,6 +118,7 @@ impl BlurCueApp {
             let both_stage: Option<&str> = both_stage_string.as_deref();
             let labeled: Vec<(String, &JobRecord)> = self
                 .jobs
+                .active
                 .iter()
                 .filter(|j| j.finished.is_none())
                 .filter(|j| !(both_active && both_legs.contains(&j.id)))
@@ -140,6 +142,7 @@ impl BlurCueApp {
             if let Some(pending) = pending_both {
                 let legs: Vec<&JobRecord> = self
                     .jobs
+                    .active
                     .iter()
                     .filter(|j| both_legs.contains(&j.id))
                     .collect();
@@ -172,10 +175,11 @@ impl BlurCueApp {
             }
             let finished_label: Option<String> = self
                 .jobs
+                .active
                 .iter()
                 .find(|j| j.finished.is_some())
                 .map(|j| self.job_display_label(j));
-            if let Some(j) = self.jobs.iter().find(|j| j.finished.is_some()) {
+            if let Some(j) = self.jobs.active.iter().find(|j| j.finished.is_some()) {
                 let outcome = match j.finished {
                     Some(JobOutcomeUi::Failed(_)) => crate::ui::jobs::RowOutcome::Failed,
                     Some(JobOutcomeUi::Cancelled) => crate::ui::jobs::RowOutcome::Cancelled,
@@ -196,7 +200,7 @@ impl BlurCueApp {
             }
             let data = JobsStripData {
                 rows: &rows,
-                expanded: self.activity_expanded,
+                expanded: self.jobs.activity_expanded,
             };
             match jobs::show(ui, &p, &data) {
                 Some(JobStripAction::Cancel(id)) => {
@@ -207,17 +211,17 @@ impl BlurCueApp {
                     self.toast("Cancelling…", ToastKind::Warn);
                 }
                 Some(JobStripAction::ToggleExpand) => {
-                    self.activity_expanded = !self.activity_expanded;
+                    self.jobs.activity_expanded = !self.jobs.activity_expanded;
                 }
                 Some(JobStripAction::Reveal(path)) => {
                     reveal_in_file_manager(&path);
                 }
                 Some(JobStripAction::RetryAnalysis) => {
-                    self.jobs.retain(|j| j.finished.is_none());
+                    self.jobs.active.retain(|j| j.finished.is_none());
                     self.start_analysis();
                 }
                 Some(JobStripAction::DismissFinished) => {
-                    self.jobs.retain(|j| j.finished.is_none());
+                    self.jobs.active.retain(|j| j.finished.is_none());
                 }
                 None => {}
             }
@@ -231,7 +235,7 @@ impl BlurCueApp {
     /// states what is drawn on the video (overlays off, or masks on this
     /// frame), so nothing needs to sit over the footage itself.
     pub(super) fn draw_tool_rail(&mut self, ctx: &egui::Context) {
-        if self.project.is_none() {
+        if self.doc.project.is_none() {
             return;
         }
         let p = Palette::of(ctx);
@@ -261,7 +265,7 @@ impl BlurCueApp {
             )
             .show(ctx, |ui| {
                 kit::top_hairline(ui, &p);
-                if self.result_mode {
+                if self.selection.result_mode {
                     self.result_rail_row(ui, &p);
                     return;
                 }
@@ -269,16 +273,16 @@ impl BlurCueApp {
                     ui.add_space(tokens::SPACE_M);
                     if kit::button(ui, "Select")
                         .icon(kit::Icon::Select)
-                        .toggle(self.canvas.tool == Tool::Select)
+                        .toggle(self.selection.canvas.tool == Tool::Select)
                         .tooltip(&select_tip)
                         .ui(ui, &p)
                         .clicked()
                     {
-                        self.canvas.tool = Tool::Select;
+                        self.selection.canvas.tool = Tool::Select;
                     }
                     // Active tool: the class and the snap toggle sit right next
                     // to it while drawing.
-                    let draw_active = self.canvas.tool == Tool::DrawBox;
+                    let draw_active = self.selection.canvas.tool == Tool::DrawBox;
                     if kit::button(ui, "Draw box")
                         .icon(kit::Icon::DrawBox)
                         .toggle(draw_active)
@@ -286,25 +290,40 @@ impl BlurCueApp {
                         .ui(ui, &p)
                         .clicked()
                     {
-                        self.canvas.tool = Tool::DrawBox;
+                        self.selection.canvas.tool = Tool::DrawBox;
                     }
                     if draw_active {
                         egui::ComboBox::from_id_salt("draw-class")
-                            .selected_text(self.class_map.name(self.draw_class).unwrap_or("?"))
+                            .selected_text(
+                                self.doc
+                                    .class_map
+                                    .name(self.selection.draw_class)
+                                    .unwrap_or("?"),
+                            )
                             .width(96.0)
                             .show_ui(ui, |ui| {
-                                for (i, name) in self.class_map.names().iter().enumerate() {
+                                for (i, name) in self.doc.class_map.names().iter().enumerate() {
                                     if ui
-                                        .selectable_label(self.draw_class.0 == i as u8, name)
+                                        .selectable_label(
+                                            self.selection.draw_class.0 == i as u8,
+                                            name,
+                                        )
                                         .clicked()
                                     {
-                                        self.draw_class = ClassId(i as u8);
+                                        self.selection.draw_class = ClassId(i as u8);
                                     }
                                 }
                             });
                         // Automatic box snapping is an opt-out product default.
-                        if ui.checkbox(&mut self.auto_snap, "Snap").changed() {
-                            log::info!("auto-snap {}", if self.auto_snap { "on" } else { "off" });
+                        if ui.checkbox(&mut self.selection.auto_snap, "Snap").changed() {
+                            log::info!(
+                                "auto-snap {}",
+                                if self.selection.auto_snap {
+                                    "on"
+                                } else {
+                                    "off"
+                                }
+                            );
                         }
                     }
 
@@ -312,7 +331,7 @@ impl BlurCueApp {
                         ui.add_space(tokens::SPACE_M);
                         // The REDACTION PREVIEW switch: renders the actual
                         // composited output instead of the raw frame.
-                        let preview_on = self.preview_redaction;
+                        let preview_on = self.playback.preview_redaction;
                         if kit::button(ui, "Redaction preview")
                             .icon(kit::Icon::Mosaic)
                             .toggle(preview_on)
@@ -320,22 +339,22 @@ impl BlurCueApp {
                             .ui(ui, &p)
                             .clicked()
                         {
-                            self.preview_redaction = !preview_on;
-                            self.requested_image = None;
+                            self.playback.preview_redaction = !preview_on;
+                            self.playback.requested_image = None;
                         }
                         // Dense footage first: box identity labels follow the
                         // selection and the pointer; every label is opt-in.
-                        ui.checkbox(&mut self.show_all_labels, "All labels")
+                        ui.checkbox(&mut self.selection.show_all_labels, "All labels")
                             .on_hover_text(
                                 "Name every box (off: only the selected and hovered boxes)",
                             );
                         // The eye controls ONLY annotation visibility — it
                         // never changes what gets redacted or exported.
-                        ui.checkbox(&mut self.show_overlays, "Boxes")
+                        ui.checkbox(&mut self.selection.show_overlays, "Boxes")
                             .on_hover_text("Show or hide the boxes (never affects the export)");
                         // What is drawn on the video, stated here instead of
                         // over the picture.
-                        if !self.show_overlays {
+                        if !self.selection.show_overlays {
                             ui.label(tokens::faint("Overlays off", &p));
                         } else if masks_here > 0 {
                             ui.label(tokens::faint(
@@ -361,9 +380,9 @@ impl BlurCueApp {
         ui.horizontal(|ui| {
             ui.add_space(tokens::SPACE_M);
             // Status line from the REAL outcome + enabled classes.
-            let status = match self.analysis_result.as_ref() {
+            let status = match self.jobs.analysis_result.as_ref() {
                 Some(crate::ui::dock::ResultOutcome::Succeeded) => {
-                    if self.tracks.is_empty() {
+                    if self.doc.tracks.is_empty() {
                         crate::ui::dock::zero_detection_message(
                             &self.model_settings.engine.detector.selected_classes,
                         )
@@ -376,7 +395,7 @@ impl BlurCueApp {
                 None => "Auto-annotate complete".to_string(),
             };
             let failed = matches!(
-                self.analysis_result,
+                self.jobs.analysis_result,
                 Some(crate::ui::dock::ResultOutcome::Failed(_))
             );
             kit::status(ui, status, if failed { p.error } else { p.ok });
@@ -389,11 +408,11 @@ impl BlurCueApp {
                     .ui(ui, p)
                     .clicked()
                 {
-                    self.result_mode = false;
-                    self.dock.details_focus = false;
+                    self.selection.result_mode = false;
+                    self.selection.dock.details_focus = false;
                 }
                 // The Redacted toggle: the result/preview switch.
-                let preview_on = self.preview_redaction;
+                let preview_on = self.playback.preview_redaction;
                 if kit::button(ui, if preview_on { "Redacted" } else { "Original" })
                     .icon(kit::Icon::Mosaic)
                     .toggle(preview_on)
@@ -401,8 +420,8 @@ impl BlurCueApp {
                     .ui(ui, p)
                     .clicked()
                 {
-                    self.preview_redaction = !preview_on;
-                    self.requested_image = None;
+                    self.playback.preview_redaction = !preview_on;
+                    self.playback.requested_image = None;
                 }
             });
         });
@@ -418,7 +437,7 @@ impl BlurCueApp {
     /// timeline can never paint into it and no transport target is
     /// partially hidden (painting, focus and hit-testing share one rect).
     pub(super) fn draw_transport_panel(&mut self, ctx: &egui::Context) {
-        if self.project.is_none() {
+        if self.doc.project.is_none() {
             return;
         }
         let p = Palette::of(ctx);
@@ -438,16 +457,16 @@ impl BlurCueApp {
     }
 
     pub(super) fn transport_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let duration = self.source_info().map(|s| s.duration_seconds);
+        let duration = self.doc.source_info().map(|s| s.duration_seconds);
         let data = TransportData {
-            playhead: self.playhead,
+            playhead: self.playback.playhead,
             frame_count: self.frame_count(),
-            media_time: self.media_time_at(self.playhead),
+            media_time: self.doc.media_time_at(self.playback.playhead),
             duration_seconds: duration,
-            playing: self.playing,
-            speed: self.speed,
-            decoding: self.decoding,
-            canvas_zoom: (self.canvas.zoom * 100.0).round() as u32,
+            playing: self.playback.playing,
+            speed: self.playback.speed,
+            decoding: self.playback.decoding,
+            canvas_zoom: (self.selection.canvas.zoom * 100.0).round() as u32,
         };
         let action = show_transport(ui, p, &data);
         if let Some(action) = action {
@@ -460,13 +479,7 @@ impl BlurCueApp {
             TransportAction::PlayPause => self.toggle_play(),
             TransportAction::StepBack => self.step(-1),
             TransportAction::StepForward => self.step(1),
-            TransportAction::SetSpeed(s) => {
-                self.speed = s;
-                self.play_anchor = Some(PlayAnchor {
-                    started: Instant::now(),
-                    index: self.playhead,
-                });
-            }
+            TransportAction::SetSpeed(s) => self.playback.set_speed(s),
             TransportAction::JumpPrevKeyframe => self.jump_keyframe(false),
             TransportAction::JumpNextKeyframe => self.jump_keyframe(true),
         }
@@ -476,7 +489,7 @@ impl BlurCueApp {
     /// (the single side panel of the redesign; replaces the old left track
     /// list + right inspector pair).
     pub(super) fn draw_dock(&mut self, ctx: &egui::Context) {
-        if self.project.is_none() {
+        if self.doc.project.is_none() {
             return;
         }
         let p = Palette::of(ctx);
@@ -496,8 +509,8 @@ impl BlurCueApp {
                     )),
             )
             .show(ctx, |ui| {
-                let selected_id = self.selected;
-                let track = selected_id.and_then(|id| self.tracks.iter().find(|t| t.id == id));
+                let selected_id = self.selection.selected;
+                let track = selected_id.and_then(|id| self.doc.tracks.iter().find(|t| t.id == id));
                 let is_manual = track.map(|t| t.is_manual()).unwrap_or(false);
                 let obs_here = selected_id.and_then(|id| {
                     self.observations_here()
@@ -510,15 +523,16 @@ impl BlurCueApp {
                 let redaction_label = effect.as_str();
                 // The post-analysis FIRST SCREEN: the dock shows the result
                 // panel (cloned outcome — the panel borrows only classes).
-                let outcome = self.analysis_result.clone();
-                let result = if self.result_mode {
+                let outcome = self.jobs.analysis_result.clone();
+                let result = if self.selection.result_mode {
                     outcome.map(|outcome| {
-                        let duration_seconds = self.source_info().map(|s| s.duration_seconds);
+                        let duration_seconds = self.doc.source_info().map(|s| s.duration_seconds);
                         crate::ui::dock::ResultPanel {
                             outcome,
                             classes: self.model_settings.engine.detector.selected_classes.clone(),
-                            tracks: self.tracks.len(),
+                            tracks: self.doc.tracks.len(),
                             revision: self
+                                .doc
                                 .project
                                 .as_ref()
                                 .map(|p| p.head_revision.0)
@@ -533,16 +547,16 @@ impl BlurCueApp {
                 // dock; 1440×900 and wider keep the list+details layout.
                 let compact = ctx.content_rect().width() < 1200.0;
                 let data = DockData {
-                    tracks: &self.tracks,
-                    spans: &self.spans,
-                    class_map: &self.class_map,
-                    selected: self.selected,
-                    hidden: &self.hidden,
-                    playhead: self.playhead,
+                    tracks: &self.doc.tracks,
+                    spans: &self.doc.spans,
+                    class_map: &self.doc.class_map,
+                    selected: self.selection.selected,
+                    hidden: &self.selection.hidden,
+                    playhead: self.playback.playhead,
                     observation_here: obs_here.as_ref(),
-                    suppressions: &self.suppressions,
-                    stale: &self.stale,
-                    times: &self.times,
+                    suppressions: &self.doc.suppressions,
+                    stale: &self.doc.stale,
+                    times: &self.doc.times,
                     caps: &caps,
                     masks_enabled: self.model_settings.engine.masks.enabled,
                     redaction_label,
@@ -550,9 +564,9 @@ impl BlurCueApp {
                     compact,
                     result,
                 };
-                let mut dock = std::mem::take(&mut self.dock);
+                let mut dock = std::mem::take(&mut self.selection.dock);
                 let action = crate::ui::dock::show(ui, &mut dock, &p, &data);
-                self.dock = dock;
+                self.selection.dock = dock;
                 if let Some(a) = action {
                     self.apply_dock_action(a);
                 }
@@ -569,7 +583,7 @@ impl BlurCueApp {
                 .unwrap_or(false)
         });
         // No project: the centered Open target owns the window.
-        if self.project.is_none() {
+        if self.doc.project.is_none() {
             let caps = self.cached_caps.clone();
             let det_variant = self.model_settings.engine.detector.variant;
             let statuses = self.bridge.delivery_statuses();
@@ -644,7 +658,7 @@ impl BlurCueApp {
                             }
                         }
                         Some(EmptyAction::OpenModelSettings) => {
-                            self.settings_page.last_category = Some(3);
+                            self.dialogs.settings_page.last_category = Some(3);
                             self.open_settings_dialog(ctx);
                         }
                         None => {}
@@ -661,9 +675,10 @@ impl BlurCueApp {
                 let obs = self.canvas_observations();
                 let mask_inspector = self.mask_inspector_payload();
                 let images_ok = self.bridge.images_available();
-                let preview_unavailable = !images_ok && !self.decoding;
-                let texture = self.texture.as_ref();
+                let preview_unavailable = !images_ok && !self.playback.decoding;
+                let texture = self.playback.texture.as_ref();
                 let frame_size = self
+                    .doc
                     .source_info()
                     .map(|s| (s.display_width, s.display_height))
                     .unwrap_or((16, 9));
@@ -671,14 +686,17 @@ impl BlurCueApp {
                 // decides — only when the previewed frame is the displayed one
                 // (the bitmap lives in that frame's pixel coordinates). The
                 // silhouette texture is built lazily on first paint.
-                if let Some(preview) = self.mask_preview.as_mut() {
+                if let Some(preview) = self.dialogs.mask_preview.as_mut() {
                     if preview.overlay_texture.is_none() {
                         preview.overlay_texture =
                             Self::candidate_texture(ui.ctx(), &preview.candidate);
                     }
                 }
-                let mask_overlay = self.mask_preview.as_ref().and_then(|preview| {
-                    let displayed = self.displayed_frame.unwrap_or(frame_key_at(self.playhead));
+                let mask_overlay = self.dialogs.mask_preview.as_ref().and_then(|preview| {
+                    let displayed = self
+                        .playback
+                        .displayed_frame
+                        .unwrap_or(frame_key_at(self.playback.playhead));
                     if displayed != preview.frame {
                         return None;
                     }
@@ -695,6 +713,7 @@ impl BlurCueApp {
                     })
                 });
                 let overlay_suggestions: Vec<NormalizedRect> = self
+                    .dialogs
                     .overlay_preview
                     .as_ref()
                     .map(|p| {
@@ -708,13 +727,13 @@ impl BlurCueApp {
                     .unwrap_or_default();
                 let data = CanvasData {
                     observations: &obs,
-                    class_map: &self.class_map,
-                    selected: self.selected,
-                    show_overlays: self.show_overlays,
+                    class_map: &self.doc.class_map,
+                    selected: self.selection.selected,
+                    show_overlays: self.selection.show_overlays,
                     // Hover labels use the previous frame's pointer (one
                     // frame behind at worst; labels are advisory).
-                    pointer_norm: self.canvas.last_pointer_norm,
-                    show_all_labels: self.show_all_labels,
+                    pointer_norm: self.selection.canvas.last_pointer_norm,
+                    show_all_labels: self.selection.show_all_labels,
                     frame_size,
                     texture,
                     preview_unavailable,
@@ -723,28 +742,28 @@ impl BlurCueApp {
                     overlay_suggestions: &overlay_suggestions,
                     mask_overlay,
                 };
-                let mut canvas_state = std::mem::take(&mut self.canvas);
+                let mut canvas_state = std::mem::take(&mut self.selection.canvas);
                 canvas_state.mask_inspector = mask_inspector;
                 let action = canvas::show(ui, &mut canvas_state, &p, &data);
-                self.canvas = canvas_state;
+                self.selection.canvas = canvas_state;
                 match action {
                     Some(CanvasAction::SelectTrack(id)) => {
                         // Clicking a box is an editing act: leave the result
                         // first screen, keep the frame, show the tracking
                         // controls (compact: inspector forward).
-                        self.result_mode = false;
-                        self.selected = Some(id);
-                        self.dock.sync_defaults(self.playhead);
-                        self.canvas.tool = Tool::Select;
-                        self.dock.details_focus = true;
+                        self.selection.result_mode = false;
+                        self.selection.selected = Some(id);
+                        self.selection.dock.sync_defaults(self.playback.playhead);
+                        self.selection.canvas.tool = Tool::Select;
+                        self.selection.dock.details_focus = true;
                         self.reveal_selected_lane();
                     }
-                    Some(CanvasAction::Deselect) => self.selected = None,
+                    Some(CanvasAction::Deselect) => self.selection.selected = None,
                     Some(CanvasAction::CommitNewBox(rect)) => {
                         let frame = self.edit_frame();
                         let cmd = EditCommand::CreateManualTrack {
                             frame,
-                            class: self.draw_class,
+                            class: self.selection.draw_class,
                             rect,
                         };
                         // Keep DrawBox mode sticky (CVAT/Label Studio parity:
@@ -773,8 +792,8 @@ impl BlurCueApp {
                     }
                     Some(CanvasAction::ContextAction(track, cmd)) => {
                         use crate::ui::canvas::CanvasContextCmd;
-                        self.result_mode = false;
-                        self.selected = Some(track);
+                        self.selection.result_mode = false;
+                        self.selection.selected = Some(track);
                         let frame = self.edit_frame();
                         match cmd {
                             CanvasContextCmd::ExcludeFrame => {
@@ -790,13 +809,13 @@ impl BlurCueApp {
                             CanvasContextCmd::RefineMask => self.start_mask_refine(track),
                             CanvasContextCmd::TrackForward => self.start_track_action(
                                 true,
-                                self.dock.until_loss,
-                                self.dock.propagate_span.max(1),
+                                self.selection.dock.until_loss,
+                                self.selection.dock.propagate_span.max(1),
                             ),
                             CanvasContextCmd::TrackBackward => self.start_track_action(
                                 false,
-                                self.dock.until_loss,
-                                self.dock.propagate_span.max(1),
+                                self.selection.dock.until_loss,
+                                self.selection.dock.propagate_span.max(1),
                             ),
                             CanvasContextCmd::SplitHere => {
                                 self.apply_dock_action(DockAction::SplitAt(frame.index.0));
@@ -815,7 +834,7 @@ impl BlurCueApp {
                                     EditCommand::DeleteTrack { track },
                                     "Object deleted",
                                 );
-                                self.selected = None;
+                                self.selection.selected = None;
                             }
                         }
                     }
@@ -827,7 +846,7 @@ impl BlurCueApp {
     /// The timeline: its own panel spanning the FULL window width (the dock
     /// stops above it), with vertically scrollable, click-selectable lanes.
     pub(super) fn draw_timeline_panel(&mut self, ctx: &egui::Context) {
-        if self.project.is_none() {
+        if self.doc.project.is_none() {
             return;
         }
         let p = Palette::of(ctx);
@@ -853,8 +872,9 @@ impl BlurCueApp {
             .show(ctx, |ui| {
                 // Lazy thumbnail requests for the visible window (bounded
                 // batch per frame; replies matched by slot in the drain).
-                if self.timeline.thumbs.enabled && self.frame_count() > 0 {
+                if self.selection.timeline.thumbs.enabled && self.frame_count() > 0 {
                     let view = self
+                        .selection
                         .timeline
                         .view
                         .unwrap_or(crate::ui::models::TimelineView::new(0, 16));
@@ -863,55 +883,55 @@ impl BlurCueApp {
                         view.first_index
                             .saturating_add(view.frames_visible.saturating_sub(1)),
                     );
-                    for slot in self.timeline.thumbs.drain_requests(
+                    for slot in self.selection.timeline.thumbs.drain_requests(
                         visible,
-                        self.playhead,
+                        self.playback.playhead,
                         self.frame_count(),
                     ) {
-                        self.thumb_tag += 1;
+                        self.playback.thumb_tag += 1;
                         self.bridge.request_image(
                             frame_key_at(slot),
                             ImageKind::Thumbnail { slot },
-                            self.thumb_tag,
+                            self.playback.thumb_tag,
                         );
                     }
                 }
                 let timeline_data = TimelineData {
                     frame_count: self.frame_count(),
-                    playhead: self.playhead,
-                    lanes: &self.lanes,
-                    suppressions: &self.suppressions,
-                    selected: self.selected,
-                    keyframes: &self.keyframes,
-                    updating_spans: &self.updating_spans,
-                    stale_spans: &self.stale,
-                    times: &self.times,
-                    playing: self.playing,
+                    playhead: self.playback.playhead,
+                    lanes: &self.doc.lanes,
+                    suppressions: &self.doc.suppressions,
+                    selected: self.selection.selected,
+                    keyframes: &self.doc.keyframes,
+                    updating_spans: &self.jobs.updating_spans,
+                    stale_spans: &self.doc.stale,
+                    times: &self.doc.times,
+                    playing: self.playback.playing,
                 };
-                let mut timeline_state = std::mem::take(&mut self.timeline);
+                let mut timeline_state = std::mem::take(&mut self.selection.timeline);
                 let action = timeline::show(ui, &mut timeline_state, &p, &timeline_data);
-                self.timeline = timeline_state;
+                self.selection.timeline = timeline_state;
                 match action {
                     Some(TimelineAction::Seek(idx)) => self.set_playhead(idx),
                     Some(TimelineAction::SelectTrack(id)) => {
                         // Clicking a lane selects the same track everywhere
                         // (canvas, dock, timeline share one selection) and
                         // leaves the result first screen.
-                        self.result_mode = false;
-                        self.selected = Some(id);
-                        self.dock.sync_defaults(self.playhead);
-                        self.dock.details_focus = true;
+                        self.selection.result_mode = false;
+                        self.selection.selected = Some(id);
+                        self.selection.dock.sync_defaults(self.playback.playhead);
+                        self.selection.dock.details_focus = true;
                         self.reveal_selected_lane();
                     }
                     Some(TimelineAction::KeyframeJump(frame, id)) => {
                         // Clicking a keyframe glyph jumps to its TRUE frame
                         // and selects its track (glyph clicks take precedence
                         // over the lane's plain select).
-                        self.result_mode = false;
-                        if self.selected != Some(id) {
-                            self.selected = Some(id);
-                            self.dock.sync_defaults(self.playhead);
-                            self.dock.details_focus = true;
+                        self.selection.result_mode = false;
+                        if self.selection.selected != Some(id) {
+                            self.selection.selected = Some(id);
+                            self.selection.dock.sync_defaults(self.playback.playhead);
+                            self.selection.dock.details_focus = true;
                             self.reveal_selected_lane();
                         }
                         self.set_playhead(frame);
@@ -924,10 +944,12 @@ impl BlurCueApp {
     /// The toast: a neutral surface, a semantic dot, 180 ms fade and a 6 px
     /// rise in, a 200 ms fade out before it goes.
     pub(super) fn draw_toast(&mut self, ctx: &egui::Context) {
-        let Some(toast) = &self.toast else { return };
+        let Some(toast) = &self.dialogs.toast else {
+            return;
+        };
         let elapsed = toast.at.elapsed().as_secs_f64();
         if elapsed > TOAST_TTL {
-            self.toast = None;
+            self.dialogs.toast = None;
             return;
         }
         let p = Palette::of(ctx);

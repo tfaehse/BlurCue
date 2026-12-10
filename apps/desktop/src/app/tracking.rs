@@ -22,8 +22,8 @@ impl BlurCueApp {
             // Manual drawing is independent of snapping: nothing here blocks
             // the edit. The pack request opens once per session.
             let missing = Self::missing_packs_for(&caps, false, false, true);
-            if !missing.is_empty() && !self.delivery.snap_prompted {
-                self.delivery.snap_prompted = true;
+            if !missing.is_empty() && !self.jobs.delivery.snap_prompted {
+                self.jobs.delivery.snap_prompted = true;
                 self.defer_for_packs(
                     "Box snapping",
                     missing,
@@ -34,24 +34,14 @@ impl BlurCueApp {
         }
         match self.bridge.start_box_snap(track, frame, rect) {
             Ok(job) => {
-                self.known_jobs.insert(job);
-                self.jobs.push(JobRecord {
-                    id: job,
-                    kind: JobKindUi::MaskRefine,
-                    label: "Snap box".into(),
-                    completed: 0,
-                    total: Some(1),
-                    stage: None,
-                    started: Instant::now(),
-                    finished: None,
-                    finished_at: None,
-                    project: None,
-                    output: None,
-                });
-                let job_project = self.project_label();
-                if let Some(j) = self.jobs.last_mut() {
-                    j.project = job_project;
-                }
+                self.jobs.known.insert(job);
+                self.jobs.push_started(JobRecord::started(
+                    job,
+                    JobKindUi::MaskRefine,
+                    "Snap box".into(),
+                    Some(1),
+                    self.doc.project_label(),
+                ));
             }
             Err(e) => {
                 log::info!("box snap unavailable: {e}");
@@ -68,7 +58,7 @@ impl BlurCueApp {
             );
             return;
         }
-        let Some(frame) = self.displayed_frame else {
+        let Some(frame) = self.playback.displayed_frame else {
             self.toast("Wait for the frame to display", ToastKind::Warn);
             return;
         };
@@ -96,24 +86,14 @@ impl BlurCueApp {
         }
         match self.bridge.start_mask_refine(track, frame, obs.rect) {
             Ok(job) => {
-                self.known_jobs.insert(job);
-                self.jobs.push(JobRecord {
-                    id: job,
-                    kind: JobKindUi::MaskRefine,
-                    label: "Refine to mask".into(),
-                    completed: 0,
-                    total: Some(1),
-                    stage: None,
-                    started: Instant::now(),
-                    finished: None,
-                    finished_at: None,
-                    project: None,
-                    output: None,
-                });
-                let job_project = self.project_label();
-                if let Some(j) = self.jobs.last_mut() {
-                    j.project = job_project;
-                }
+                self.jobs.known.insert(job);
+                self.jobs.push_started(JobRecord::started(
+                    job,
+                    JobKindUi::MaskRefine,
+                    "Refine to mask".into(),
+                    Some(1),
+                    self.doc.project_label(),
+                ));
                 self.toast("Refining to a mask…", ToastKind::Info);
             }
             Err(e) => {
@@ -133,11 +113,11 @@ impl BlurCueApp {
     /// leaving the view, a plausibility rejection, or a merge into another
     /// track — the precise stop frame and reason surface on completion.
     pub(super) fn start_track_action(&mut self, forward: bool, until_loss: bool, span: u32) {
-        let Some(track) = self.selected else {
+        let Some(track) = self.selection.selected else {
             self.toast("Select an object to track from", ToastKind::Warn);
             return;
         };
-        let Some(frame) = self.displayed_frame else {
+        let Some(frame) = self.playback.displayed_frame else {
             self.toast("Wait for the frame to display", ToastKind::Warn);
             return;
         };
@@ -198,7 +178,7 @@ impl BlurCueApp {
                 false,
                 true,
                 false,
-                self.delivery.tracking_base_declined,
+                self.jobs.delivery.tracking_base_declined,
             );
             if !missing.is_empty() {
                 self.defer_for_packs(
@@ -219,11 +199,11 @@ impl BlurCueApp {
             .start_track_walk(track, frame.index, obs.rect, request)
         {
             Ok(job) => {
-                self.known_jobs.insert(job);
-                self.jobs.push(JobRecord {
-                    id: job,
-                    kind: JobKindUi::Propagation,
-                    label: format!(
+                self.jobs.known.insert(job);
+                self.jobs.push_started(JobRecord::started(
+                    job,
+                    JobKindUi::Propagation,
+                    format!(
                         "Track {} from frame {} ({})",
                         if forward { "forward" } else { "backward" },
                         frame.index.0,
@@ -233,23 +213,13 @@ impl BlurCueApp {
                             crate::ui::export::count(max_frames, "frame", "frames")
                         }
                     ),
-                    completed: 0,
-                    total: if until_loss {
+                    if until_loss {
                         None
                     } else {
                         Some(u64::from(max_frames))
                     },
-                    stage: None,
-                    started: Instant::now(),
-                    finished: None,
-                    finished_at: None,
-                    project: None,
-                    output: None,
-                });
-                let job_project = self.project_label();
-                if let Some(j) = self.jobs.last_mut() {
-                    j.project = job_project;
-                }
+                    self.doc.project_label(),
+                ));
             }
             Err(e) => {
                 self.toast(format!("Tracking is unavailable: {e}"), ToastKind::Warn);
@@ -270,11 +240,11 @@ impl BlurCueApp {
             );
             return;
         }
-        let Some(track) = self.selected else {
+        let Some(track) = self.selection.selected else {
             self.toast("Select an object to track from", ToastKind::Warn);
             return;
         };
-        let Some(frame) = self.displayed_frame else {
+        let Some(frame) = self.playback.displayed_frame else {
             self.toast("Wait for the frame to display", ToastKind::Warn);
             return;
         };
@@ -331,7 +301,7 @@ impl BlurCueApp {
                 false,
                 true,
                 false,
-                self.delivery.tracking_base_declined,
+                self.jobs.delivery.tracking_base_declined,
             );
             if !missing.is_empty() {
                 // ONE deferred operation: the whole bidirectional request
@@ -365,8 +335,8 @@ impl BlurCueApp {
             .start_track_both(track, seed, rect, max_fwd, max_bwd)
         {
             Ok(legs) => {
-                self.known_jobs.insert(legs.forward);
-                self.known_jobs.insert(legs.backward);
+                self.jobs.known.insert(legs.forward);
+                self.jobs.known.insert(legs.backward);
                 for (job, label, total) in [
                     (
                         legs.forward,
@@ -379,23 +349,13 @@ impl BlurCueApp {
                         Some(u64::from(max_bwd)),
                     ),
                 ] {
-                    self.jobs.push(JobRecord {
-                        id: job,
-                        kind: JobKindUi::Propagation,
+                    self.jobs.push_started(JobRecord::started(
+                        job,
+                        JobKindUi::Propagation,
                         label,
-                        completed: 0,
                         total,
-                        stage: None,
-                        started: Instant::now(),
-                        finished: None,
-                        finished_at: None,
-                        project: None,
-                        output: None,
-                    });
-                    let job_project = self.project_label();
-                    if let Some(j) = self.jobs.last_mut() {
-                        j.project = job_project;
-                    }
+                        self.doc.project_label(),
+                    ));
                 }
                 self.toast(
                     "Tracking both directions. The result arrives as one edit you can undo",
@@ -430,25 +390,18 @@ impl BlurCueApp {
         for t in &timings {
             let sample = (t.inference_ms, t.total_ms);
             if is_snap {
-                self.latency.snap.push(sample);
+                self.jobs.latency.snap.push(sample);
             } else {
-                self.latency.walk.push(sample);
+                self.jobs.latency.walk.push(sample);
             }
         }
         // Legs the engine cancelled as a consequence end here (their own
         // terminal events are no longer drained).
         for job in cancelled_jobs {
-            if let Some(rec) = self
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == job && j.finished.is_none())
-            {
-                rec.finished = Some(JobOutcomeUi::Cancelled);
-                rec.finished_at = Some(Instant::now());
-            }
+            self.jobs.mark_cancelled(job);
         }
         if !is_snap {
-            self.updating_spans.retain(|(_, j, _)| *j != id);
+            self.jobs.clear_updating_span(id);
         }
         log::info!(
             "[editor result] job {id}, track {}: {kind:?} -> {outcome:?}",
@@ -488,9 +441,10 @@ impl BlurCueApp {
                 self.after_engine_commit(if automatic { "Span retracked" } else { "track" });
                 // Edit-to-updated-span latency (edit commit → patch).
                 let now = Instant::now();
-                self.latency.pending_edits.retain(|(t, at)| {
+                self.jobs.latency.pending_edits.retain(|(t, at)| {
                     if *t == track {
-                        self.latency
+                        self.jobs
+                            .latency
                             .edit_to_span
                             .push((now - *at).as_millis() as u64);
                         false
@@ -588,23 +542,10 @@ impl BlurCueApp {
         }
         // Supersede any in-flight retrack for this track: cancel it; its
         // result is revision-pinned and would be dropped anyway.
-        let superseded: Vec<u64> = self
-            .updating_spans
-            .iter()
-            .filter(|(t, _, _)| *t == track)
-            .map(|(_, job, _)| *job)
-            .collect();
-        for job in superseded {
+        for job in self.jobs.retracks_of(track) {
             self.bridge.cancel_job(job);
-            self.updating_spans.retain(|(_, j, _)| *j != job);
-            if let Some(rec) = self
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == job && j.finished.is_none())
-            {
-                rec.finished = Some(JobOutcomeUi::Cancelled);
-                rec.finished_at = Some(Instant::now());
-            }
+            self.jobs.clear_updating_span(job);
+            self.jobs.mark_cancelled(job);
         }
         match self.bridge.start_track_walk(
             track,
@@ -613,38 +554,31 @@ impl BlurCueApp {
             blurcue_engine::runtime::WalkRequestUi::SpanRetrack,
         ) {
             Ok(job) => {
-                self.known_jobs.insert(job);
-                self.jobs.push(JobRecord {
-                    id: job,
-                    kind: JobKindUi::Propagation,
-                    label: format!("Retrack Object #{}", track.0),
-                    completed: 0,
-                    total: None,
-                    stage: None,
-                    started: Instant::now(),
-                    finished: None,
-                    finished_at: None,
-                    project: None,
-                    output: None,
-                });
-                let job_project = self.project_label();
-                if let Some(j) = self.jobs.last_mut() {
-                    j.project = job_project;
-                }
-                self.updating_spans.push((track, job, (lo, hi)));
-                self.latency.pending_edits.push((track, Instant::now()));
+                self.jobs.known.insert(job);
+                self.jobs.push_started(JobRecord::started(
+                    job,
+                    JobKindUi::Propagation,
+                    format!("Retrack Object #{}", track.0),
+                    None,
+                    self.doc.project_label(),
+                ));
+                self.jobs.updating_spans.push((track, job, (lo, hi)));
+                self.jobs
+                    .latency
+                    .pending_edits
+                    .push((track, Instant::now()));
             }
             Err(e) => {
                 // A missing tracking pack leaves manual edits usable; the
                 // unavailable action is explained once per session.
-                if !self.explained_missing_tracker {
+                if !self.jobs.explained_missing_tracker {
                     self.toast(
                         format!(
                             "Neighboring frames were not retracked: {e}. Drawing, moving and undoing still work; install the tracking model pack to retrack spans"
                         ),
                         ToastKind::Warn,
                     );
-                    self.explained_missing_tracker = true;
+                    self.jobs.explained_missing_tracker = true;
                 } else {
                     log::info!("span retrack unavailable: {e}");
                 }
@@ -658,6 +592,7 @@ impl BlurCueApp {
     /// (None = track not cached or no dependent rows on either side).
     pub(super) fn retrack_window(&self, track: TrackId, seed: FrameIndex) -> Option<(u32, u32)> {
         let marks = self
+            .doc
             .keyframes
             .iter()
             .find(|(t, _)| *t == track)
@@ -730,10 +665,13 @@ impl BlurCueApp {
     /// preview is open invalidates the candidate — its bitmap lives in the
     /// old pixel coordinates).
     pub(super) fn accept_mask_preview(&mut self) {
-        let Some(preview) = self.mask_preview.take() else {
+        let Some(preview) = self.dialogs.mask_preview.take() else {
             return;
         };
-        if !self.result_pin_matches(&preview.document_id, preview.base_revision) {
+        if !self
+            .doc
+            .result_pin_matches(&preview.document_id, preview.base_revision)
+        {
             self.toast(
                 "The mask preview is out of date: the document changed. Run Refine to mask again",
                 ToastKind::Warn,
@@ -783,7 +721,7 @@ impl BlurCueApp {
 
     /// Discard the refine-to-mask preview: keep the box redaction.
     pub(super) fn discard_mask_preview(&mut self) {
-        if self.mask_preview.take().is_some() {
+        if self.dialogs.mask_preview.take().is_some() {
             self.toast("Mask discarded. The box was kept", ToastKind::Info);
         }
     }
@@ -793,7 +731,7 @@ impl BlurCueApp {
     // -----------------------------------------------------------------------
 
     pub(super) fn open_propagate_dialog(&mut self) {
-        let Some(track) = self.selected else {
+        let Some(track) = self.selection.selected else {
             self.toast(
                 "Select an object first, then hold its box or interpolate",
                 ToastKind::Info,
@@ -807,8 +745,8 @@ impl BlurCueApp {
             );
             return;
         };
-        self.propagate_anchor = Some(anchor);
-        self.propagate = PropagateDialogState {
+        self.dialogs.propagate_anchor = Some(anchor);
+        self.dialogs.propagate = PropagateDialogState {
             error: None,
             open: true,
             direction: Default::default(),
@@ -822,18 +760,18 @@ impl BlurCueApp {
     pub(super) fn apply_dock_action(&mut self, action: DockAction) {
         match action {
             DockAction::Select(id) => {
-                self.selected = Some(id);
-                self.dock.sync_defaults(self.playhead);
+                self.selection.selected = Some(id);
+                self.selection.dock.sync_defaults(self.playback.playhead);
                 self.reveal_selected_lane();
                 // A selection is an editing act: leave the result first
                 // screen and (at compact width) put the inspector forward.
-                self.result_mode = false;
-                self.dock.details_focus = true;
+                self.selection.result_mode = false;
+                self.selection.dock.details_focus = true;
             }
             DockAction::EditAnnotations => {
                 // The result first screen's way into editing.
-                self.result_mode = false;
-                self.dock.details_focus = false;
+                self.selection.result_mode = false;
+                self.selection.dock.details_focus = false;
             }
             DockAction::ResultExport => {
                 self.open_export_dialog(None);
@@ -843,21 +781,22 @@ impl BlurCueApp {
             }
             DockAction::ToggleVisible(id, now_visible) => {
                 if now_visible {
-                    self.hidden.retain(|h| *h != id);
+                    self.selection.hidden.retain(|h| *h != id);
                 } else {
-                    self.hidden.push(id);
+                    self.selection.hidden.push(id);
                 }
             }
             DockAction::JumpToTrack(track) => {
                 // Reveal: jump to the track's first appearance and select it.
                 if let Some((lo, _)) = self
+                    .doc
                     .spans
                     .iter()
                     .find(|(t, _)| *t == track)
                     .and_then(|(_, s)| *s)
                 {
-                    self.selected = Some(track);
-                    self.dock.sync_defaults(lo);
+                    self.selection.selected = Some(track);
+                    self.selection.dock.sync_defaults(lo);
                     self.set_playhead(lo);
                     self.reveal_selected_lane();
                 }
@@ -867,7 +806,7 @@ impl BlurCueApp {
                 until_loss,
                 span,
             } => {
-                self.selected = match self.selected {
+                self.selection.selected = match self.selection.selected {
                     Some(t) => Some(t),
                     None => return,
                 };
@@ -880,14 +819,18 @@ impl BlurCueApp {
                 self.open_propagate_dialog();
             }
             DockAction::RequestMask => {
-                let Some(track) = self.selected else { return };
+                let Some(track) = self.selection.selected else {
+                    return;
+                };
                 // Explicit refine-to-mask: probe on the warm mask worker,
                 // preview, accept/discard (the button is only enabled when
                 // the segmentation pack is present).
                 self.start_mask_refine(track);
             }
             DockAction::RevertMask => {
-                let Some(track) = self.selected else { return };
+                let Some(track) = self.selection.selected else {
+                    return;
+                };
                 self.commit_edit(
                     EditCommand::RevertMaskToBox {
                         track,
@@ -897,7 +840,9 @@ impl BlurCueApp {
                 );
             }
             DockAction::SuppressSpan { from, to } => {
-                let Some(track) = self.selected else { return };
+                let Some(track) = self.selection.selected else {
+                    return;
+                };
                 let span = FrameSpan::new(FrameIndex(from), FrameIndex(to));
                 self.commit_edit(EditCommand::SuppressSpan { track, span }, "Span excluded");
             }
@@ -910,7 +855,9 @@ impl BlurCueApp {
                 );
             }
             DockAction::SplitAt(at) => {
-                let Some(track) = self.selected else { return };
+                let Some(track) = self.selection.selected else {
+                    return;
+                };
                 self.commit_edit(
                     EditCommand::SplitTrack {
                         track,
@@ -920,14 +867,18 @@ impl BlurCueApp {
                 );
             }
             DockAction::MergeFrom(source) => {
-                let Some(target) = self.selected else { return };
+                let Some(target) = self.selection.selected else {
+                    return;
+                };
                 self.commit_edit(
                     EditCommand::MergeTracks { target, source },
                     "Objects merged",
                 );
             }
             DockAction::EndHere(at) => {
-                let Some(track) = self.selected else { return };
+                let Some(track) = self.selection.selected else {
+                    return;
+                };
                 // "End here": keep through `at`, remove the boxes after it.
                 self.commit_edit(
                     EditCommand::TrimTrack {
@@ -939,9 +890,11 @@ impl BlurCueApp {
                 );
             }
             DockAction::DeleteTrackConfirmed => {
-                let Some(track) = self.selected else { return };
+                let Some(track) = self.selection.selected else {
+                    return;
+                };
                 self.commit_edit(EditCommand::DeleteTrack { track }, "Object deleted");
-                self.selected = None;
+                self.selection.selected = None;
             }
             DockAction::RemoveSuppression(id) => {
                 self.commit_edit(
@@ -950,11 +903,15 @@ impl BlurCueApp {
                 );
             }
             DockAction::SetClass(class) => {
-                let Some(track) = self.selected else { return };
+                let Some(track) = self.selection.selected else {
+                    return;
+                };
                 self.commit_edit(EditCommand::SetTrackClass { track, class }, "Class changed");
             }
             DockAction::Rename(label) => {
-                let Some(track) = self.selected else { return };
+                let Some(track) = self.selection.selected else {
+                    return;
+                };
                 self.commit_edit(EditCommand::SetTrackLabel { track, label }, "Label set");
             }
         }

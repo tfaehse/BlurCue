@@ -5,26 +5,6 @@ impl BlurCueApp {
     // Async draining (images + jobs) — never blocks
     // -----------------------------------------------------------------------
 
-    pub(super) fn desired_image(&self) -> Option<(blurcue_domain::FrameKey, ImageKind)> {
-        self.project.as_ref()?;
-        // Fresh video-backed projects have an empty frame index until the
-        // first analysis; the canvas still shows the video (the preview
-        // session serves any presentation index from the source).
-        let kind = if self.preview_redaction {
-            ImageKind::Preview
-        } else {
-            ImageKind::Raw
-        };
-        Some((frame_key_at(self.playhead), kind))
-    }
-
-    /// The frame edits bind to: the pixels actually displayed. Never the
-    /// playhead — it can run ahead while a seek decodes.
-    pub(super) fn edit_frame(&self) -> blurcue_domain::FrameKey {
-        self.displayed_frame
-            .unwrap_or_else(|| frame_key_at(self.playhead))
-    }
-
     /// Apply a canvas edit; if the frame is still decoding, hold it until
     /// the requested pixels arrive (deferred-draw rule) instead of binding
     /// to a frame the user is no longer looking at. Returns the ack on
@@ -34,9 +14,9 @@ impl BlurCueApp {
         cmd: EditCommand,
         describe: &'static str,
     ) -> Option<EditAck> {
-        if self.decoding && self.requested_image.is_some() {
-            let target = frame_key_at(self.playhead);
-            self.pending_canvas_edit = Some((target, cmd, describe));
+        if self.playback.decoding && self.playback.requested_image.is_some() {
+            let target = frame_key_at(self.playback.playhead);
+            self.playback.pending_canvas_edit = Some((target, cmd, describe));
             self.toast(
                 "The edit is queued until the frame is displayed",
                 ToastKind::Info,
@@ -50,21 +30,21 @@ impl BlurCueApp {
         // Frame display needs a working image path (mock bridge or, once it
         // lands, the engine preview facade).
         if !self.bridge.images_available() {
-            self.decoding = false;
-            self.requested_image = None;
+            self.playback.decoding = false;
+            self.playback.requested_image = None;
             return;
         }
         // Issue a request when the desired (frame, kind) changed.
         if let Some(desired) = self.desired_image() {
-            if self.requested_image != Some(desired) {
-                self.image_tag += 1;
+            if self.playback.requested_image != Some(desired) {
+                self.playback.image_tag += 1;
                 self.bridge
-                    .request_image(desired.0, desired.1, self.image_tag);
-                self.requested_image = Some(desired);
-                self.decoding = true;
+                    .request_image(desired.0, desired.1, self.playback.image_tag);
+                self.playback.requested_image = Some(desired);
+                self.playback.decoding = true;
             }
         } else {
-            self.requested_image = None;
+            self.playback.requested_image = None;
         }
         // Drain replies; only a reply answering the LATEST tag, for the
         // CURRENT frame, from the CURRENT document, may paint. Composited
@@ -74,12 +54,12 @@ impl BlurCueApp {
             // Thumbnail replies bypass the display stale-protection: they
             // are matched by slot + document identity, not display tag.
             if let blurcue_engine::runtime::ImageKind::Thumbnail { slot } = reply.kind {
-                let doc_id = self.project.as_ref().map(|p| p.document_id.as_str());
+                let doc_id = self.doc.document_id();
                 if doc_id != Some(reply.document_id.as_str()) {
                     continue;
                 }
                 if reply.error.is_none() && !reply.pixels.is_empty() {
-                    self.timeline.thumbs.provide(
+                    self.selection.timeline.thumbs.provide(
                         slot,
                         crate::ui::thumbnails::ThumbPixels {
                             rgb: reply.pixels,
@@ -88,31 +68,31 @@ impl BlurCueApp {
                         },
                     );
                 } else {
-                    self.timeline.thumbs.mark_unavailable(slot);
+                    self.selection.timeline.thumbs.mark_unavailable(slot);
                 }
                 continue;
             }
             let latest = self.desired_image();
             let head = self.bridge.head_revision().map(|r| r.0).unwrap_or(0);
-            let doc_id = self.project.as_ref().map(|p| p.document_id.clone());
+            let doc_id = self.doc.project.as_ref().map(|p| p.document_id.clone());
             let ok = latest
                 .map(|(key, kind)| {
-                    accept_image_reply(self.image_tag, key, &reply)
+                    accept_image_reply(self.playback.image_tag, key, &reply)
                         && doc_id.as_deref() == Some(reply.document_id.as_str())
                         && (kind == ImageKind::Raw || reply.document_revision >= head)
                 })
                 .unwrap_or(false);
             if ok {
-                self.decoding = false;
+                self.playback.decoding = false;
                 if let Some(err) = reply.error {
-                    self.texture = None;
+                    self.playback.texture = None;
                     self.toast(
                         format!("Frame {}: {err}", reply.key.index.0),
                         ToastKind::Warn,
                     );
                 } else {
                     // The pixels on screen are now authoritative for edits.
-                    self.displayed_frame = Some(reply.key);
+                    self.playback.displayed_frame = Some(reply.key);
                     self.apply_texture(ctx, &reply);
                 }
             }
@@ -120,23 +100,23 @@ impl BlurCueApp {
         // A gesture that completed mid-seek stays queued while the target
         // frame is still decoding; once displayed, commit it. Only drop if
         // the user actually navigated away to a different frame.
-        if let Some((target, _, _)) = &self.pending_canvas_edit {
+        if let Some((target, _, _)) = &self.playback.pending_canvas_edit {
             let target = *target;
-            if frame_key_at(self.playhead) != target {
-                self.pending_canvas_edit = None;
+            if frame_key_at(self.playback.playhead) != target {
+                self.playback.pending_canvas_edit = None;
                 self.toast(
                     "The edit was discarded because you moved to another frame",
                     ToastKind::Warn,
                 );
-            } else if !self.decoding && self.displayed_frame == Some(target) {
-                if let Some((_, cmd, describe)) = self.pending_canvas_edit.take() {
+            } else if !self.playback.decoding && self.playback.displayed_frame == Some(target) {
+                if let Some((_, cmd, describe)) = self.playback.pending_canvas_edit.take() {
                     self.commit_edit(cmd, describe);
                 }
             }
         }
         // Nothing pending anymore (e.g. project closed): clear decode state.
-        if self.requested_image.is_none() {
-            self.decoding = false;
+        if self.playback.requested_image.is_none() {
+            self.playback.decoding = false;
         }
     }
 
@@ -149,14 +129,14 @@ impl BlurCueApp {
             [reply.width as usize, reply.height as usize],
             &reply.pixels,
         );
-        match &mut self.texture {
+        match &mut self.playback.texture {
             Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
             None => {
-                self.texture =
+                self.playback.texture =
                     Some(ctx.load_texture("source-frame", image, egui::TextureOptions::LINEAR));
             }
         }
-        if let Some(info) = self.project.as_mut() {
+        if let Some(info) = self.doc.project.as_mut() {
             // Cache the actual decoded dimensions (display space).
             info.source.display_width = reply.width;
             info.source.display_height = reply.height;
@@ -167,89 +147,22 @@ impl BlurCueApp {
         // Jobs the bridge itself started (frame-index pass) register once so
         // their events drain through the same bookkeeping.
         for (id, kind, label) in self.bridge.bridge_started_jobs() {
-            if self.known_jobs.insert(id) {
-                self.jobs.push(JobRecord {
+            if self.jobs.known.insert(id) {
+                self.jobs.push_started(JobRecord::started(
                     id,
                     kind,
                     label,
-                    completed: 0,
-                    total: None,
-                    stage: None,
-                    started: Instant::now(),
-                    finished: None,
-                    finished_at: None,
-                    project: None,
-                    output: None,
-                });
-                let job_project = self.project_label();
-                if let Some(j) = self.jobs.last_mut() {
-                    j.project = job_project;
-                }
+                    None,
+                    self.doc.project_label(),
+                ));
             }
         }
-        let ids: Vec<u64> = self
-            .jobs
-            .iter()
-            .filter(|j| j.finished.is_none())
-            .map(|j| j.id)
-            .collect();
-        for id in ids {
+        for id in self.jobs.running_ids() {
             while let Some(event) = self.bridge.poll_job_event(id) {
                 self.handle_job_event(id, event);
             }
         }
-        // Move finished jobs to the bounded history (diagnostics view) —
-        // except the MOST RECENT one, which stays in the strip with its
-        // outcome (Reveal file / Retry) until dismissed or replaced.
-        let mut finished: Vec<JobRecord> = self
-            .jobs
-            .iter()
-            .filter(|j| j.finished.is_some())
-            .cloned()
-            .collect();
-        if !finished.is_empty() {
-            finished.sort_by_key(|j| j.id);
-            let keep = finished.pop();
-            self.jobs.retain(|j| j.finished.is_none());
-            if let Some(j) = keep {
-                self.jobs.push(j);
-            }
-            self.job_history.extend(finished);
-            if self.job_history.len() > 20 {
-                let excess = self.job_history.len() - 20;
-                self.job_history.drain(0..excess);
-            }
-        }
-        // A new active job clears a stale finished row (one surface; the new
-        // foreground job takes it).
-        if self.jobs.iter().any(|j| j.finished.is_none())
-            && self.jobs.iter().any(|j| j.finished.is_some())
-        {
-            self.jobs.retain(|j| j.finished.is_none());
-        }
-        // Completed background indexing RECEDES: after a short dwell its
-        // strip row moves to history on its own (the operator never has to
-        // dismiss routine bookkeeping; failures stay until replaced).
-        let receded: Vec<JobRecord> = self
-            .jobs
-            .iter()
-            .filter(|j| {
-                matches!(j.kind, JobKindUi::Indexing)
-                    && matches!(j.finished, Some(JobOutcomeUi::Completed(_)))
-                    && j.finished_at
-                        .is_some_and(|t| t.elapsed().as_secs_f64() >= 4.0)
-            })
-            .cloned()
-            .collect();
-        if !receded.is_empty() {
-            let ids: Vec<u64> = receded.iter().map(|j| j.id).collect();
-            self.jobs.retain(|j| !ids.contains(&j.id));
-            self.job_history.extend(receded);
-            if self.job_history.len() > 20 {
-                let excess = self.job_history.len() - 20;
-                self.job_history.drain(0..excess);
-            }
-        }
+        self.jobs.retire_finished();
     }
 
     pub(super) fn handle_job_event(&mut self, id: u64, event: JobEventUi) {
@@ -260,14 +173,14 @@ impl BlurCueApp {
                 stage,
                 ..
             } => {
-                if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                if let Some(job) = self.jobs.active.iter_mut().find(|j| j.id == id) {
                     job.completed = completed;
                     job.total = total;
                     job.stage = stage;
                 }
-                if self.export_dialog.running_job == Some(id) {
-                    self.export_dialog.progress_completed = completed;
-                    self.export_dialog.progress_total = total;
+                if self.dialogs.export_dialog.running_job == Some(id) {
+                    self.dialogs.export_dialog.progress_completed = completed;
+                    self.dialogs.export_dialog.progress_total = total;
                 }
             }
             // Bridge-internal staged-analysis handoff: consumed by the real
@@ -280,9 +193,7 @@ impl BlurCueApp {
             } => {
                 // Regions describe the source video, not a revision: only a
                 // document switch invalidates them.
-                if self.project.as_ref().map(|p| p.document_id.as_str())
-                    != Some(document_id.as_str())
-                {
+                if self.doc.document_id() != Some(document_id.as_str()) {
                     return;
                 }
                 if regions.is_empty() {
@@ -293,7 +204,7 @@ impl BlurCueApp {
                     return;
                 }
                 self.push_dialog(OwnedDialog::OverlayPreview, self.ctx_focus());
-                self.overlay_preview = Some(OverlayPreviewState {
+                self.dialogs.overlay_preview = Some(OverlayPreviewState {
                     chosen: vec![true; regions.len()],
                     regions,
                     document_id,
@@ -315,7 +226,7 @@ impl BlurCueApp {
                 frame,
                 candidate,
             } => {
-                if !self.result_pin_matches(&document_id, base_revision) {
+                if !self.doc.result_pin_matches(&document_id, base_revision) {
                     log::info!("late mask probe dropped (document moved)");
                     return;
                 }
@@ -327,7 +238,7 @@ impl BlurCueApp {
                     .map(|o| o.rect)
                     .unwrap_or_default();
                 self.push_dialog(OwnedDialog::MaskPreview, self.ctx_focus());
-                self.mask_preview = Some(MaskPreviewState {
+                self.dialogs.mask_preview = Some(MaskPreviewState {
                     track,
                     frame,
                     box_rect,
@@ -340,16 +251,12 @@ impl BlurCueApp {
                 });
             }
             JobEventUi::Terminal { outcome, .. } => {
-                let kind = self.jobs.iter().find(|j| j.id == id).map(|j| j.kind);
-                if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
-                    job.finished = Some(outcome.clone());
-                    job.finished_at = Some(Instant::now());
-                }
+                let kind = self.jobs.finish(id, &outcome);
                 let was_analysis = kind == Some(JobKindUi::Analyze);
                 // A snap job that failed keeps the drawn box (the drawn box
                 // is the committed geometry; snap is an optimization).
                 if kind == Some(JobKindUi::MaskRefine) {
-                    self.updating_spans.retain(|(_, j, _)| *j != id);
+                    self.jobs.clear_updating_span(id);
                     if let JobOutcomeUi::Failed(msg) = &outcome {
                         // Snap/refine failures explain themselves: empty
                         // mask → the box is kept by rule.
@@ -371,11 +278,13 @@ impl BlurCueApp {
                     // stale in the document (persisted), the timeline keeps
                     // them hatched, and a reviewed export refuses the exact
                     // range until a retrack lands or the edit is undone.
-                    let range =
-                        self.updating_spans.iter().find(|(_, j, _)| *j == id).map(
-                            |(t, _, (lo, hi))| format!("Object #{}, frames {}–{}", t.0, lo, hi),
-                        );
-                    self.updating_spans.retain(|(_, j, _)| *j != id);
+                    let range = self
+                        .jobs
+                        .updating_spans
+                        .iter()
+                        .find(|(_, j, _)| *j == id)
+                        .map(|(t, _, (lo, hi))| format!("Object #{}, frames {}–{}", t.0, lo, hi));
+                    self.jobs.clear_updating_span(id);
                     if let JobOutcomeUi::Cancelled = outcome {
                         if let Some(range) = range {
                             self.toast(
@@ -385,31 +294,32 @@ impl BlurCueApp {
                         }
                     }
                 }
-                if self.export_dialog.running_job == Some(id) {
-                    self.export_dialog.running_job = None;
-                    self.export_dialog.started_at = None;
+                if self.dialogs.export_dialog.running_job == Some(id) {
+                    self.dialogs.export_dialog.running_job = None;
+                    self.dialogs.export_dialog.started_at = None;
                     match &outcome {
                         JobOutcomeUi::Completed(receipt) => {
                             // The Activity strip's Reveal file uses the real
                             // output path from the receipt.
-                            if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                            if let Some(job) = self.jobs.active.iter_mut().find(|j| j.id == id) {
                                 job.output = receipt.outputs.first().map(|p| p.to_path_buf());
                             }
-                            self.export_dialog.receipt = Some(receipt.clone());
+                            self.dialogs.export_dialog.receipt = Some(receipt.clone());
                         }
                         JobOutcomeUi::Cancelled => {
-                            self.export_dialog.error =
+                            self.dialogs.export_dialog.error =
                                 Some("cancelled — partial output discarded".into());
                         }
                         JobOutcomeUi::Failed(msg) => {
-                            self.export_dialog.error = Some(msg.clone());
+                            self.dialogs.export_dialog.error = Some(msg.clone());
                         }
                     }
                 } else if kind == Some(JobKindUi::Indexing) {
                     // The frame-index pass reports through the same jobs
                     // system; a clean completion RECEDES into the Activity
-                    // strip (no toast — the plan calls this out). Failures
-                    // and repairs still speak, via poll_index below.
+                    // strip with no toast: indexing is routine bookkeeping
+                    // the operator never has to acknowledge. Failures and
+                    // repairs still speak, via poll_index in `update`.
                 } else if was_analysis {
                     // The analysis FIRST SCREEN owns the outcome (distinct
                     // completed / failed / cancelled panels) — no generic
@@ -461,7 +371,7 @@ impl BlurCueApp {
                     // put. Failure and cancellation land on their own
                     // distinct panels; the zero-detection wording comes
                     // from the enabled detection classes.
-                    self.analysis_result = Some(match &outcome {
+                    self.jobs.analysis_result = Some(match &outcome {
                         JobOutcomeUi::Completed(_) => crate::ui::dock::ResultOutcome::Succeeded,
                         JobOutcomeUi::Cancelled => crate::ui::dock::ResultOutcome::Cancelled,
                         JobOutcomeUi::Failed(msg) => {
@@ -471,10 +381,10 @@ impl BlurCueApp {
                     if matches!(outcome, JobOutcomeUi::Completed(_)) {
                         // Show the rendered result (the operator can toggle
                         // back to the raw frame at any time).
-                        self.preview_redaction = true;
-                        self.requested_image = None;
+                        self.playback.preview_redaction = true;
+                        self.playback.requested_image = None;
                     }
-                    self.result_mode = true;
+                    self.selection.result_mode = true;
                 }
             }
         }
@@ -490,15 +400,16 @@ impl BlurCueApp {
         // exported (the engine pins the saved head when the job starts);
         // a moved head is surfaced before the export is authorized.
         let current_head = self
+            .doc
             .project
             .as_ref()
             .map(|p| p.head_revision.0)
             .unwrap_or(0);
-        if self.export_dialog.revision_moved.is_none()
-            && self.export_dialog.preflight_revision != current_head
+        if self.dialogs.export_dialog.revision_moved.is_none()
+            && self.dialogs.export_dialog.preflight_revision != current_head
         {
-            self.export_dialog.revision_moved = Some(current_head);
-            self.export_dialog.preflight_revision = current_head;
+            self.dialogs.export_dialog.revision_moved = Some(current_head);
+            self.dialogs.export_dialog.preflight_revision = current_head;
             self.toast(
                 format!(
                     "The document moved to revision {current_head}. Start exports that revision; press Start again"
@@ -512,8 +423,9 @@ impl BlurCueApp {
                 // Finish valid pending work first: a retrack in flight would
                 // pin the pre-recompute revision. The engine refuses stale
                 // ranges outright; this names them before the job starts.
-                if !self.updating_spans.is_empty() {
+                if !self.jobs.updating_spans.is_empty() {
                     let ranges = self
+                        .jobs
                         .updating_spans
                         .iter()
                         .map(|(t, _, (lo, hi))| {
@@ -533,11 +445,11 @@ impl BlurCueApp {
                     );
                     return;
                 }
-                if !self.stale.is_empty() {
+                if !self.doc.stale.is_empty() {
                     self.toast(
                         format!(
                             "Export blocked: stale coverage on {}",
-                            blurcue_engine::pipeline::render::format_stale_ranges(&self.stale)
+                            blurcue_engine::pipeline::render::format_stale_ranges(&self.doc.stale)
                         ),
                         ToastKind::Warn,
                     );
@@ -545,6 +457,7 @@ impl BlurCueApp {
                 }
                 let opts = ReviewedExportUi {
                     project_path: self
+                        .doc
                         .project
                         .as_ref()
                         .map(|p| p.path.clone())
@@ -562,6 +475,7 @@ impl BlurCueApp {
             ExportMode::Direct => {
                 let opts = DirectExportUi {
                     source_video: self
+                        .doc
                         .source_info()
                         .map(|s| s.path.clone())
                         .unwrap_or_default(),
@@ -583,38 +497,28 @@ impl BlurCueApp {
         // binds the finished export to the exact project + revision it
         // consumed (a receipt outlives its dialog and still says what it
         // exported).
-        self.export_dialog.running_job = self.jobs.last().map(|j| j.id);
-        self.export_dialog.started_at = Some(std::time::Instant::now());
-        self.export_dialog.receipt = None;
-        self.export_dialog.error = None;
-        self.export_dialog.progress_completed = 0;
-        self.export_dialog.progress_total = Some(self.frame_count());
-        self.export_dialog.receipt_label = Some(format!(
+        self.dialogs.export_dialog.running_job = self.jobs.active.last().map(|j| j.id);
+        self.dialogs.export_dialog.started_at = Some(std::time::Instant::now());
+        self.dialogs.export_dialog.receipt = None;
+        self.dialogs.export_dialog.error = None;
+        self.dialogs.export_dialog.progress_completed = 0;
+        self.dialogs.export_dialog.progress_total = Some(self.frame_count());
+        self.dialogs.export_dialog.receipt_label = Some(format!(
             "{} at saved rev {}",
-            self.project_label().unwrap_or_else(|| "project".into()),
+            self.doc.project_label().unwrap_or_else(|| "project".into()),
             current_head
         ));
     }
 
     pub(super) fn register_job(&mut self, id: u64, kind: JobKindUi, request: ExportRequest) {
-        self.known_jobs.insert(id);
-        self.jobs.push(JobRecord {
+        self.jobs.known.insert(id);
+        self.jobs.push_started(JobRecord::started(
             id,
             kind,
-            label: request.output_video.display().to_string(),
-            completed: 0,
-            total: Some(self.frame_count()),
-            stage: None,
-            started: Instant::now(),
-            finished: None,
-            finished_at: None,
-            project: None,
-            output: None,
-        });
-        let job_project = self.project_label();
-        if let Some(j) = self.jobs.last_mut() {
-            j.project = job_project;
-        }
+            request.output_video.display().to_string(),
+            Some(self.frame_count()),
+            self.doc.project_label(),
+        ));
     }
 
     /// One-click batch refinement of every unmasked box observation into an
@@ -624,20 +528,14 @@ impl BlurCueApp {
     pub(super) fn start_overlay_scan(&mut self) {
         match self.bridge.start_overlay_scan() {
             Ok(id) => {
-                self.known_jobs.insert(id);
-                self.jobs.push(JobRecord {
+                self.jobs.known.insert(id);
+                self.jobs.push_started(JobRecord::started(
                     id,
-                    kind: JobKindUi::OverlayScan,
-                    label: "Find burned-in text".into(),
-                    completed: 0,
-                    total: None,
-                    stage: None,
-                    started: Instant::now(),
-                    finished: None,
-                    finished_at: None,
-                    project: self.project_label(),
-                    output: None,
-                });
+                    JobKindUi::OverlayScan,
+                    "Find burned-in text".into(),
+                    None,
+                    self.doc.project_label(),
+                ));
             }
             Err(e) => self.toast(
                 format!("Could not look for burned-in text: {e}"),
@@ -654,7 +552,7 @@ impl BlurCueApp {
                 false,
                 false,
                 true,
-                self.delivery.tracking_base_declined,
+                self.jobs.delivery.tracking_base_declined,
             );
             if !missing.is_empty() {
                 self.defer_for_packs(
@@ -667,24 +565,14 @@ impl BlurCueApp {
         }
         match self.bridge.start_mask_batch() {
             Ok(id) => {
-                self.known_jobs.insert(id);
-                self.jobs.push(JobRecord {
+                self.jobs.known.insert(id);
+                self.jobs.push_started(JobRecord::started(
                     id,
-                    kind: JobKindUi::MaskBatch,
-                    label: "Refine all boxes to masks".into(),
-                    completed: 0,
-                    total: None,
-                    stage: None,
-                    started: Instant::now(),
-                    finished: None,
-                    finished_at: None,
-                    project: None,
-                    output: None,
-                });
-                let job_project = self.project_label();
-                if let Some(j) = self.jobs.last_mut() {
-                    j.project = job_project;
-                }
+                    JobKindUi::MaskBatch,
+                    "Refine all boxes to masks".into(),
+                    None,
+                    self.doc.project_label(),
+                ));
                 self.toast("Batch mask refinement started", ToastKind::Info);
             }
             Err(e) => self.toast(
@@ -704,7 +592,7 @@ impl BlurCueApp {
             true,
             true,
             false,
-            self.delivery.tracking_base_declined,
+            self.jobs.delivery.tracking_base_declined,
             det_variant,
         );
         if !missing.is_empty() {
@@ -719,25 +607,15 @@ impl BlurCueApp {
             Ok(id) => {
                 // A new run retires the previous result panel (its outcome
                 // is superseded the moment this job publishes).
-                self.analysis_result = None;
-                self.known_jobs.insert(id);
-                self.jobs.push(JobRecord {
+                self.jobs.analysis_result = None;
+                self.jobs.known.insert(id);
+                self.jobs.push_started(JobRecord::started(
                     id,
-                    kind: JobKindUi::Analyze,
-                    label: "Auto-annotate".into(),
-                    completed: 0,
-                    total: Some(self.frame_count()),
-                    stage: None,
-                    started: Instant::now(),
-                    finished: None,
-                    finished_at: None,
-                    project: None,
-                    output: None,
-                });
-                let job_project = self.project_label();
-                if let Some(j) = self.jobs.last_mut() {
-                    j.project = job_project;
-                }
+                    JobKindUi::Analyze,
+                    "Auto-annotate".into(),
+                    Some(self.frame_count()),
+                    self.doc.project_label(),
+                ));
                 self.toast("Auto-annotate started", ToastKind::Info);
             }
             Err(e) => self.toast(format!("Auto-annotate failed: {e}"), ToastKind::Error),
@@ -765,7 +643,7 @@ impl BlurCueApp {
                 self.record_recent_project(path);
                 self.reset_view_state();
                 let hdr = info.source.hdr_tone_mapped;
-                self.project = Some(info);
+                self.doc.project = Some(info);
                 self.refresh();
                 if hdr {
                     self.toast(
@@ -789,7 +667,7 @@ impl BlurCueApp {
     /// source. A mismatch or unreadable file opens the relink dialog — the
     /// recorded path is never silently replaced.
     pub(super) fn check_source_fingerprint(&mut self) {
-        let Some(info) = self.project.as_ref() else {
+        let Some(info) = self.doc.project.as_ref() else {
             return;
         };
         let stored = crate::ui::relink::StoredSource {
@@ -808,7 +686,7 @@ impl BlurCueApp {
                     None,
                 );
                 self.push_dialog(OwnedDialog::Relink, self.ctx_focus());
-                self.relink = Some(d);
+                self.dialogs.relink = Some(d);
             }
             Err(e) => {
                 let mut d = crate::ui::relink::RelinkDialog::missing(stored.clone());
@@ -820,7 +698,7 @@ impl BlurCueApp {
                     Some(e.to_string()),
                 );
                 self.push_dialog(OwnedDialog::Relink, self.ctx_focus());
-                self.relink = Some(d);
+                self.dialogs.relink = Some(d);
             }
         }
     }
@@ -829,7 +707,7 @@ impl BlurCueApp {
     /// source; an unverified relink requires the dialog's explicit mismatch
     /// confirmation and updates the recorded fingerprint.
     pub(super) fn handle_relink(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = self.relink.as_mut() else {
+        let Some(dialog) = self.dialogs.relink.as_mut() else {
             return;
         };
         let Some(action) = crate::ui::relink::show_relink_dialog(ctx, dialog) else {
@@ -838,7 +716,7 @@ impl BlurCueApp {
         match action {
             crate::ui::relink::RelinkAction::ProbeCandidate(path) => {
                 let fp = self.bridge.probe_fingerprint(&path);
-                if let Some(d) = self.relink.as_mut() {
+                if let Some(d) = self.dialogs.relink.as_mut() {
                     d.set_candidate_result(
                         crate::ui::relink::Candidate {
                             fingerprint: fp.as_ref().ok().cloned(),
@@ -851,10 +729,14 @@ impl BlurCueApp {
             crate::ui::relink::RelinkAction::RelinkVerified(path) => {
                 // The fingerprint already verified against the record; the
                 // engine re-verifies with the stored value.
-                let stored = self.relink.as_ref().map(|d| d.stored.fingerprint.clone());
+                let stored = self
+                    .dialogs
+                    .relink
+                    .as_ref()
+                    .map(|d| d.stored.fingerprint.clone());
                 match self.bridge.relink_source(&path, stored.as_deref(), false) {
                     Ok(_) => {
-                        self.relink = None;
+                        self.dialogs.relink = None;
                         self.refresh();
                         self.toast("Source relinked. The file is the same", ToastKind::Info);
                     }
@@ -862,7 +744,11 @@ impl BlurCueApp {
                 }
             }
             crate::ui::relink::RelinkAction::RelinkUnverified(path) => {
-                let cand = self.relink.as_ref().and_then(|d| d.candidate.clone());
+                let cand = self
+                    .dialogs
+                    .relink
+                    .as_ref()
+                    .and_then(|d| d.candidate.clone());
                 let Some(cand) = cand else {
                     return;
                 };
@@ -871,7 +757,7 @@ impl BlurCueApp {
                     .relink_source(&path, cand.fingerprint.as_deref(), true)
                 {
                     Ok(_) => {
-                        self.relink = None;
+                        self.dialogs.relink = None;
                         self.refresh();
                         self.toast(
                             "Source relinked to a different file. The recorded fingerprint was updated",
@@ -882,7 +768,7 @@ impl BlurCueApp {
                 }
             }
             crate::ui::relink::RelinkAction::Cancel => {
-                self.relink = None;
+                self.dialogs.relink = None;
             }
         }
     }
@@ -1000,8 +886,8 @@ impl BlurCueApp {
             ),
             ToastKind::Warn,
         );
-        self.delivery.pending = Some(intent);
-        self.delivery.request = Some(crate::ui::model_delivery::MissingPackRequest {
+        self.jobs.delivery.pending = Some(intent);
+        self.jobs.delivery.request = Some(crate::ui::model_delivery::MissingPackRequest {
             context: context.to_owned(),
             packs: missing,
         });
@@ -1057,7 +943,7 @@ impl BlurCueApp {
             // AND every pack the action needs has installed (the three
             // Installed events arrive in sequence — resuming on the first
             // would re-defer and lose the intent).
-            if let Some(intent) = self.delivery.pending.clone() {
+            if let Some(intent) = self.jobs.delivery.pending.clone() {
                 let caps = self.bridge.capabilities();
                 let (need_det, need_trk, need_seg) = match &intent {
                     crate::ui::model_delivery::PendingIntent::Analysis => (true, true, false),
@@ -1075,12 +961,12 @@ impl BlurCueApp {
                 if !satisfied {
                     continue; // keep the intent pending for the next event
                 }
-                self.delivery.pending = None;
+                self.jobs.delivery.pending = None;
                 if self.pending_intent_still_valid(&intent) {
                     log::info!("delivery: resuming deferred action: {}", intent.describe());
                     self.resume_pending_intent(intent);
                 } else {
-                    self.delivery.pending = None;
+                    self.jobs.delivery.pending = None;
                     self.toast(
                         "The video or the selected box changed during the download. \
                          Run the action again"
@@ -1090,12 +976,12 @@ impl BlurCueApp {
                 }
             }
             // All requested packs done → close the request window.
-            if let Some(req) = &self.delivery.request {
+            if let Some(req) = &self.jobs.delivery.request {
                 if req
                     .outstanding_ids(&self.bridge.delivery_statuses())
                     .is_empty()
                 {
-                    self.delivery.request = None;
+                    self.jobs.delivery.request = None;
                 }
             }
         }
@@ -1110,7 +996,7 @@ impl BlurCueApp {
         }
 
         // The request dialog + its actions.
-        if let Some(mut request) = self.delivery.request.take() {
+        if let Some(mut request) = self.jobs.delivery.request.take() {
             let statuses = self.bridge.delivery_statuses();
             match crate::ui::model_delivery::show_missing_pack_dialog(ctx, &mut request, &statuses)
             {
@@ -1130,7 +1016,7 @@ impl BlurCueApp {
                         ),
                     }
                     // Keep the window open to show progress.
-                    self.delivery.request = Some(request);
+                    self.jobs.delivery.request = Some(request);
                 }
                 Some(crate::ui::model_delivery::RequestAction::Import(pack_id)) => {
                     if let Some(dir) = rfd::FileDialog::new()
@@ -1160,14 +1046,14 @@ impl BlurCueApp {
                             ),
                         }
                     }
-                    self.delivery.request = Some(request);
+                    self.jobs.delivery.request = Some(request);
                 }
                 Some(crate::ui::model_delivery::RequestAction::Cancel) => {
                     for s in statuses {
                         self.bridge.cancel_pack_download(&s.pack_id);
                     }
-                    self.delivery.pending = None;
-                    self.delivery.request = None;
+                    self.jobs.delivery.pending = None;
+                    self.jobs.delivery.request = None;
                     self.toast(
                         "Download cancelled. Run the action again when you are ready",
                         ToastKind::Warn,
@@ -1183,15 +1069,15 @@ impl BlurCueApp {
                         .iter()
                         .all(|p| p.id == "tracking-base" && p.fallback_note.is_some())
                     {
-                        self.delivery.tracking_base_declined = true;
+                        self.jobs.delivery.tracking_base_declined = true;
                     }
-                    self.delivery.request = None;
+                    self.jobs.delivery.request = None;
                 }
                 Some(crate::ui::model_delivery::RequestAction::ProceedWithFallback) => {
                     // Run the action now with the installed fallback pack
                     // (e.g. UETrack-S while UETrack-B is not downloaded).
-                    self.delivery.request = None;
-                    if let Some(intent) = self.delivery.pending.take() {
+                    self.jobs.delivery.request = None;
+                    if let Some(intent) = self.jobs.delivery.pending.take() {
                         if self.pending_intent_still_valid(&intent) {
                             log::info!(
                                 "delivery: proceeding with installed fallback: {}",
@@ -1207,7 +1093,7 @@ impl BlurCueApp {
                         }
                     }
                 }
-                None => self.delivery.request = Some(request),
+                None => self.jobs.delivery.request = Some(request),
             }
         }
 
@@ -1231,7 +1117,7 @@ impl BlurCueApp {
     ) -> bool {
         // The project must still be open (any document change re-binds
         // revisions; a different video invalidates every seed).
-        if self.project.is_none() {
+        if self.doc.project.is_none() {
             return false;
         }
         match intent {
@@ -1273,7 +1159,7 @@ impl BlurCueApp {
             } => {
                 // Resume the ORIGINAL bidirectional request (the seed box
                 // must still exist — pending_intent_still_valid checked it).
-                self.selected = Some(track);
+                self.selection.selected = Some(track);
                 self.start_track_both_at(track, seed, rect, until_loss, span);
             }
             crate::ui::model_delivery::PendingIntent::BoxSnap { track, frame, rect } => {
@@ -1297,24 +1183,14 @@ impl BlurCueApp {
     ) {
         match self.bridge.start_track_walk(track, seed, rect, request) {
             Ok(job) => {
-                self.known_jobs.insert(job);
-                self.jobs.push(JobRecord {
-                    id: job,
-                    kind: JobKindUi::Propagation,
-                    label: format!("Track from frame {}", seed.0),
-                    completed: 0,
-                    total: None,
-                    stage: None,
-                    started: Instant::now(),
-                    finished: None,
-                    finished_at: None,
-                    project: None,
-                    output: None,
-                });
-                let job_project = self.project_label();
-                if let Some(j) = self.jobs.last_mut() {
-                    j.project = job_project;
-                }
+                self.jobs.known.insert(job);
+                self.jobs.push_started(JobRecord::started(
+                    job,
+                    JobKindUi::Propagation,
+                    format!("Track from frame {}", seed.0),
+                    None,
+                    self.doc.project_label(),
+                ));
             }
             Err(e) => self.toast(format!("Tracking is unavailable: {e}"), ToastKind::Warn),
         }
@@ -1358,7 +1234,7 @@ impl BlurCueApp {
             Ok(info) => {
                 self.reset_view_state();
                 let hdr = info.source.hdr_tone_mapped;
-                self.project = Some(info);
+                self.doc.project = Some(info);
                 self.refresh();
                 if hdr {
                     self.toast(
@@ -1396,7 +1272,7 @@ impl BlurCueApp {
         };
         match self.bridge.save_as(&dest) {
             Ok(info) => {
-                self.project = Some(info);
+                self.doc.project = Some(info);
                 self.toast(format!("Copy saved to {}", dest.display()), ToastKind::Info);
             }
             Err(e) => self.toast(format!("Save as failed: {e}"), ToastKind::Error),
@@ -1404,56 +1280,29 @@ impl BlurCueApp {
     }
 
     pub(super) fn reset_view_state(&mut self) {
-        self.selected = None;
-        self.hidden.clear();
-        self.playhead = 0;
-        self.playing = false;
-        self.play_anchor = None;
-        self.texture = None;
-        self.requested_image = None;
-        self.displayed_frame = None;
-        self.pending_canvas_edit = None;
-        self.canvas.reset_view();
-        self.timeline.view = None;
-        self.timeline.thumbs.clear();
-        self.cached_revision = None;
-        self.cached_mask_inspect = None;
-        // Per-document overlays and flows do not survive a document switch.
-        self.propagate.open = false;
-        self.propagate_anchor = None;
-        self.dock = DockState {
-            until_loss: true,
-            ..DockState::default()
-        };
-        self.relink = None;
-        // The post-analysis first screen belongs to the previous document.
-        self.result_mode = false;
-        self.analysis_result = None;
+        self.playback.reset_for_document();
         // Editor defaults from Settings (overlays-on-open, draw-snap): the
         // saved values seed each new session; the rail toggles remain the
         // live overrides for the rest of it.
         let saved = self.bridge.settings();
-        self.show_overlays = saved.engine.render.review_overlays_default;
-        self.auto_snap = saved.preferences.snap_new_boxes;
-        // Keyframe-editor state is per-document: previews, updating ranges,
-        // supersede markers and latency samples reset; in-flight jobs are
-        // cancelled (their results are document-pinned and would be dropped
-        // anyway — cancelling frees the workers promptly).
-        self.mask_preview = None;
-        self.updating_spans.clear();
-        self.latency.clear();
-        self.explained_missing_tracker = false;
-        // Project identity is authoritative: the save line, the export
-        // draft and its receipt belonged to the PREVIOUS document and must
-        // never bleed into this one.
-        self.autosave = None;
-        self.export_dialog = ExportDialogState::default();
+        self.selection.reset_for_document(&saved);
+        self.doc.forget_revision();
+        // Per-document dialogs (propagate, relink, mask preview) and the
+        // save line / export draft of the PREVIOUS document never bleed
+        // into this one.
+        self.dialogs.reset_for_document();
+        // Keyframe-editor state is per-document: the result panel,
+        // updating ranges, supersede markers and latency samples reset.
+        self.jobs.reset_for_document();
         // Jobs are scoped to the project that started them. Document-pinned
-        // jobs (they publish into the OPEN session) are cancelled; pure
-        // file-output jobs (reviewed render, direct export) keep running and
-        // stay in the labeled activity history under their own project.
+        // jobs (they publish into the OPEN session) are cancelled — their
+        // results are document-pinned and would be dropped anyway, and
+        // cancelling frees the workers promptly; pure file-output jobs
+        // (reviewed render, direct export) keep running and stay in the
+        // labeled activity history under their own project.
         let job_ids: Vec<u64> = self
             .jobs
+            .active
             .iter()
             .filter(|j| j.finished.is_none() && j.kind.is_document_pinned())
             .map(|j| j.id)

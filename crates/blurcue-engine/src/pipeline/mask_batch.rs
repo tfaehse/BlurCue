@@ -128,6 +128,7 @@ struct PendingRow {
 /// Refine every unmasked box observation in the document at its head
 /// revision and commit the masks as one grouped edit (one undo step).
 pub fn run_batch_mask_refinement(
+    dirs: &crate::resources::UserDirs,
     project_path: &Path,
     device: DeviceChoice,
     cancel: CancelFlag,
@@ -136,14 +137,11 @@ pub fn run_batch_mask_refinement(
     // The pack is required: batch refinement IS the segmentation model at
     // work (the desktop gates the action on the pack and defers until it is
     // installed; this is the engine-side assertion).
-    let (_kind, pack_dir) =
-        crate::resources::installed_model_pack(crate::resources::PackKind::Segmentation)
-            .map(|dir| (crate::resources::PackKind::Segmentation, dir))
-            .ok_or_else(|| {
-                EngineError::Config(
-                    "batch mask refinement requires the segmentation model pack".into(),
-                )
-            })?;
+    let pack_dir = dirs
+        .installed_model_pack(crate::resources::PackKind::Segmentation)
+        .ok_or_else(|| {
+            EngineError::Config("batch mask refinement requires the segmentation model pack".into())
+        })?;
     let mut session = EfficientSam::open_verified(&pack_dir, device)
         .map_err(|e| EngineError::Config(format!("segmentation pack failed to activate: {e}")))?;
     run_batch_mask_refinement_with(&mut session, project_path, device, cancel, progress)

@@ -210,7 +210,7 @@ pub fn draw(
     }
 }
 
-/// Upper bound on painted shapes per inspected mask (G7 resource bounds).
+/// Upper bound on painted shapes per inspected mask (bounds UI paint cost).
 pub const MAX_CELLS_PER_SIDE: u32 = 48;
 
 fn draw_quality_chip(painter: &egui::Painter, preferred_x: f32, y: f32, bounds: Rect, text: &str) {

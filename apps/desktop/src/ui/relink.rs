@@ -1,5 +1,4 @@
-//! Fingerprint-checked media relink UI (completion plan step 2, editor
-//! items; track-editor plan: relink moved media).
+//! Fingerprint-checked media relink UI: point a project at moved media.
 //!
 //! Contract (mirrors the project store's `set_source_path` semantics):
 //!

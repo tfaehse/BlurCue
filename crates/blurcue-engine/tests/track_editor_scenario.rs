@@ -5,7 +5,7 @@
 // export with pixel verification -> reopen with stable IDs.
 //
 // Runs on the committed CFR fixture (no external media required); the
-// "detector" is a deterministic fake analyzer that reproduces the plan's
+// "detector" is a deterministic fake analyzer that reproduces a
 // late-detection scenario: a plate-like object first detected at frame 30,
 // frames 28-29 recovered by hand.
 

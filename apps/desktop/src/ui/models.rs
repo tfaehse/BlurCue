@@ -354,7 +354,7 @@ pub fn capitalize(word: &str) -> String {
 
 /// Decide whether an image reply may paint: it must answer the LATEST issued
 /// tag AND belong to the currently displayed frame. A stale async result is
-/// dropped (G6: a stale result must never paint).
+/// dropped: a stale result must never paint.
 pub fn accept_image_reply(
     latest_tag: u64,
     current_key: blurcue_domain::FrameKey,

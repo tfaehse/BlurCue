@@ -640,10 +640,6 @@ impl ProjectDocument {
         edits::apply_user_edit(&mut self.conn, cmd, expected_base)
     }
 
-    /// Applies a sequence of edit commands in ONE SQLite transaction. Fails
-    /// with [`ProjectError::StaleEdit`] unless the head equals `expected_base`
-    /// at start; otherwise each command advances the head revision and records
-    /// its inverse in order.
     /// Applies `cmds` in ONE transaction as ONE edit: one revision and one
     /// undo step for the whole group (e.g. "Refine all boxes to masks").
     pub fn apply_edits_grouped(
@@ -654,6 +650,10 @@ impl ProjectDocument {
         edits::apply_user_edits_grouped(&mut self.conn, cmds, expected_base)
     }
 
+    /// Applies a sequence of edit commands in ONE SQLite transaction. Fails
+    /// with [`ProjectError::StaleEdit`] unless the head equals `expected_base`
+    /// at start; otherwise each command advances the head revision and records
+    /// its inverse in order.
     pub fn apply_edits_batch(
         &mut self,
         cmds: Vec<blurcue_domain::EditCommand>,

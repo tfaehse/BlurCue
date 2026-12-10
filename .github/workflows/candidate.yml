@@ -1,6 +1,6 @@
 name: Candidate
 
-# Candidate qualification workflow (G9): builds the three native packages from
+# Candidate qualification workflow: builds the three native packages from
 # ONE explicit revision, uploads them, then clean-install smoke jobs consume
 # those exact bytes.
 #
@@ -172,6 +172,7 @@ jobs:
       - name: Configure FFmpeg environment
         run: |
           echo "BLURCUE_FFMPEG_LIB_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\lib" >> $env:GITHUB_ENV
+          echo "BLURCUE_FFMPEG_INCLUDE_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\include" >> $env:GITHUB_ENV
       - uses: dtolnay/rust-toolchain@1.93.0
       - uses: Swatinem/rust-cache@v2
         with:

@@ -228,7 +228,7 @@ fn golden_reference_parity() {
 
 /// CPU session smoke: load with a CPU device report, verify the digest is
 /// surfaced, and run one real inference asserting the contract shapes and
-/// finite outputs (G3/G8 device evidence on the CPU path).
+/// finite outputs on the CPU path.
 #[test]
 #[cfg_attr(
     not(has_detector_model),

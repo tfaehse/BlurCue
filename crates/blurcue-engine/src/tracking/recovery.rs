@@ -9,7 +9,7 @@
 
 use blurcue_domain::{FrameIndex, NormalizedRect};
 
-/// Policy knobs; thresholds are calibrated against labeled clips (G5) and
+/// Policy knobs; thresholds are calibrated against labeled clips and
 /// frozen before tuning. Defaults are conservative: a rejected step always
 /// surfaces the gap for review rather than guessing.
 #[derive(Clone, Debug)]

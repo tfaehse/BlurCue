@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Workspace architecture checks (G1).
+"""Workspace architecture checks.
 
 Validates from `cargo metadata --locked --format-version 1`:
   1. Every workspace package sets publish = false.
-  2. Internal dependency edges match the section-4 workspace graph exactly:
+  2. Internal dependency edges match the layered workspace graph exactly:
        blurcue-domain      -> (none)
        blurcue-media       -> blurcue-domain
        blurcue-project     -> blurcue-domain
        blurcue-inference   -> blurcue-domain
        blurcue-engine      -> domain, media, project, inference
        blurcue-desktop     -> blurcue-engine, blurcue-domain
-       blurcue-cli         -> blurcue-engine, blurcue-domain
+       blurcue-cli         -> blurcue-engine
      Target-specific edges are included in the check.
   3. No workspace-internal dependency outside this graph (the graph IS the
      dependency direction rule).
@@ -34,7 +34,7 @@ ALLOWED_EDGES: dict[str, set[str]] = {
         "blurcue-inference",
     },
     "blurcue-desktop": {"blurcue-engine", "blurcue-domain"},
-    "blurcue-cli": {"blurcue-engine", "blurcue-domain"},
+    "blurcue-cli": {"blurcue-engine"},
 }
 
 REQUIRED_MEMBERS = set(ALLOWED_EDGES)
@@ -95,7 +95,7 @@ def main() -> int:
         return 1
     print(
         "workspace architecture check passed: "
-        f"{len(packages)} packages, edges match section-4 graph, publish=false everywhere"
+        f"{len(packages)} packages, edges match the layered graph, publish=false everywhere"
     )
     return 0
 

@@ -14,7 +14,5 @@ path = "src/main.rs"
 
 [dependencies]
 blurcue-engine = { workspace = true }
-blurcue-domain = { workspace = true }
 clap = { workspace = true }
 env_logger = { workspace = true }
-log = { workspace = true }

@@ -1,7 +1,7 @@
 //! Application shell: menus, layout, state, autosave status, keyboard
 //! shortcuts, async event draining and job bookkeeping.
 //!
-//! Responsibilities (plan 5-E, F05/F06/F07):
+//! Responsibilities:
 //! - open/save/reopen documents through the Bridge (engine session ops)
 //! - edits via domain commands with the CURRENT head revision as expected
 //!   base; on StaleEdit the state is refreshed and the conflict surfaced
@@ -56,8 +56,7 @@ struct PlayheadObsCache {
     observations: Vec<Observation>,
 }
 
-/// The egui application. Generic over the bridge so the mock and the real
-/// engine adapter are interchangeable.
+/// The egui application. Talks to the engine only through `EngineRuntime`.
 pub struct BlurCueApp {
     bridge: blurcue_engine::runtime::EngineRuntime,
     /// Project to open on the first frame (CLI argument; None otherwise).
@@ -132,7 +131,7 @@ pub struct BlurCueApp {
     canvas: CanvasState,
     timeline: TimelineState,
 
-    // ---- propagate dialog (plan 3, third action) ---------------------------------
+    // ---- propagate dialog -------------------------------------------------------
     propagate: PropagateDialogState,
     /// Anchor frame the dialog was opened from (frozen at open time).
     propagate_anchor: Option<u32>,
@@ -809,7 +808,7 @@ impl BlurCueApp {
                 Some(ack)
             }
             Err(BridgeError::StaleEdit { expected, head }) => {
-                // G6: refresh state and surface the conflict.
+                // Stale base: refresh state and surface the conflict.
                 log::warn!("edit refused (stale): {describe} expected {expected}, head {head}");
                 self.refresh();
                 self.toast(

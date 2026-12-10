@@ -11,8 +11,8 @@
 //!
 //! The same golden fixture, tolerances and top-40 pair protocol as
 //! `detector_golden.rs` (CPU), loaded in STRICT CUDA mode: a CPU fallback is
-//! a hard failure and the device report must name the CUDA provider. This is
-//! the G3/G4 accelerated-parity evidence for the detector lane.
+//! a hard failure and the device report must name the CUDA provider, so a
+//! pass proves the detector really ran (and matched) on the GPU.
 
 use std::path::{Path, PathBuf};
 
@@ -41,11 +41,7 @@ fn model_paths() -> (PathBuf, PathBuf) {
 }
 
 #[test]
-#[cfg_attr(
-    not(has_detector_model),
-    ignore = "detector model absent; run ./tools/ci/assemble_detector.sh"
-)]
-#[ignore = "requires CUDA hardware; run with --ignored"]
+#[ignore = "requires CUDA hardware and the assembled detector; run with --ignored"]
 fn cuda_detector_matches_golden_reference() {
     let reference: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(fixture_dir().join("reference.json")).expect("read reference"),

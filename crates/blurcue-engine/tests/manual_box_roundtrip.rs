@@ -1,4 +1,4 @@
-//! End-to-end manual-box slice (plan B2, G6, G8): open a video, draw one
+//! End-to-end manual-box slice: open a video, draw one
 //! manual box, save, reopen, and export the exact edited frames WITHOUT any
 //! detector, tracker or SAM involvement. Also proves preview/export pixel
 //! equality at the same resolution and revision pinning under concurrent

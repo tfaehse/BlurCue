@@ -3,7 +3,7 @@
 //! over the open file atomically — one project, no sibling database, and the
 //! prior generation survives failure, cancellation and intervening edits.
 //!
-//! Contract (desktop-completion plan step 2, one-project analysis):
+//! Contract (one-project analysis):
 //! - submission pins `base_revision` = the open document's head; the job
 //!   starts only if the head still matches, and [`crate::editor::
 //!   EditorSession::publish_staged`] re-checks at publish time. Any edit in

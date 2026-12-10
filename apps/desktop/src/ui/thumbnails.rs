@@ -1,4 +1,4 @@
-//! Lazy bounded timeline thumbnails (track-editor plan §2).
+//! Lazy bounded timeline thumbnails.
 //!
 //! Design rules, all enforced here and unit tested without a GPU:
 //!

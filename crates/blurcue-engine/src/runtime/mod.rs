@@ -1,4 +1,4 @@
-//! Real engine-backed bridge (feature `engine`).
+//! Engine runtime: the desktop app's in-process bridge to the engine.
 //!
 //! Threading model (nothing decode/composite-shaped runs on the UI thread):
 //! - IMAGE WORKER — owns the engine's `PreviewSession` (source reader +

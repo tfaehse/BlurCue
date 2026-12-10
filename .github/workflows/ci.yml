@@ -67,11 +67,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace architecture check
         run: python3 tools/ci/check_workspace.py
+      - name: Unused dependencies (cargo machete)
+        # 0.9.1 is the newest release that builds on the pinned 1.93 toolchain.
+        run: |
+          cargo install cargo-machete --version 0.9.1 --locked
+          cargo machete
       - name: Tests
         run: cargo test --workspace
       - name: Feature combination builds
         run: |
-          cargo check -p blurcue-inference --features cuda
+          cargo check -p blurcue-inference --all-targets --features cuda
           cargo check -p blurcue-inference --no-default-features
       - name: License audit self-test
         run: python3 tools/ci/audit_bundle_licenses.py --self-test

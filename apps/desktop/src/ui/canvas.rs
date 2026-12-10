@@ -834,7 +834,7 @@ pub fn show(
     }
 
     // SAM snap preview: the mask-tight rectangle as a dashed overlay while
-    // the user accepts or discards the adjustment (plan 3, second action).
+    // the user accepts or discards the adjustment.
     if let Some(tight) = data.snap_preview {
         let screen = norm_rect_to_screen(tight, draw_rect);
         draw_dashed_rect(&painter, screen, tokens::ORIGIN_RECOVERED, 2.0);

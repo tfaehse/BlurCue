@@ -1,7 +1,7 @@
 use super::*;
 
 impl BlurCueApp {
-    /// Propagate modal (plan 3, third action): direction/extent/mode with an
+    /// Propagate modal: direction/extent/mode with an
     /// apply-on-confirm summary; the apply is ONE undoable edit command.
     pub(super) fn draw_propagate_dialog(&mut self, ctx: &egui::Context) {
         if !self.propagate.open {

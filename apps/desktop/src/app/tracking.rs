@@ -697,7 +697,7 @@ impl BlurCueApp {
     }
 
     // -----------------------------------------------------------------------
-    // Propagate dialog (plan 3, third action)
+    // Propagate dialog
     // -----------------------------------------------------------------------
 
     pub(super) fn open_propagate_dialog(&mut self) {

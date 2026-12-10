@@ -190,7 +190,7 @@ pub enum TrackOrigin {
 pub enum TrackEndReason {
     /// Tracker ended the ID after its bounded search window expired.
     RetiredWindowExpired,
-    /// SAM recovery was attempted and failed; the boundary is marked for review.
+    /// UETrack recovery was attempted and failed; the boundary is marked for review.
     RetiredRecoveryFailed,
     /// SAM unavailable; box-only policy ended the track after the gap window.
     RetiredBoxOnly,

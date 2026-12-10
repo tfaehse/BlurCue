@@ -36,7 +36,7 @@ pub struct DirectExportOptions {
     pub project_output: Option<PathBuf>,
     pub settings: Settings,
     pub detector_device: DeviceChoice,
-    /// Queue capacities (exposed for the G7 backpressure tests).
+    /// Queue capacities (exposed for the bounded-queue backpressure tests).
     pub caps: QueueCaps,
     /// Offline reverse pass policy (the same settings Auto-annotate honors;
     /// frozen at job start).

@@ -31,7 +31,7 @@ Primary language is Rust (edition 2024). There is no Python/Node/HTTP backend.
 
 ## Environment setup
 - Rust: 1.93.0 (pinned in `rust-toolchain.toml`)
-- FFmpeg dev libraries (pkg-config): LGPL source build via `packaging/macos/build_ffmpeg_lgpl.sh` (`brew install openh264 pkg-config nasm`) for macOS packaging (Homebrew's `ffmpeg` formula is GPLv3 and must never be bundled), LGPL source build on Linux via `packaging/linux/build_ffmpeg_lgpl.sh` (CI links and tests against this LGPL 7.1.1 build on Linux and macOS; distro 6.1+ packages still build locally but are no longer covered by CI), vcpkg `ffmpeg[core,avcodec,avformat,swresample,swscale,openh264]` on Windows (`BLURCUE_FFMPEG_LIB_DIR` override supported).
+- FFmpeg dev libraries (pkg-config): LGPL source build via `packaging/macos/build_ffmpeg_lgpl.sh` (`brew install openh264 pkg-config nasm`) for macOS packaging (Homebrew's `ffmpeg` formula is GPLv3 and must never be bundled), LGPL source build on Linux via `packaging/linux/build_ffmpeg_lgpl.sh` (CI links and tests against this LGPL 7.1.1 build on Linux and macOS; distro 6.1+ packages still build locally but are no longer covered by CI), vcpkg `ffmpeg[core,avcodec,avformat,swresample,swscale,openh264]` on Windows (`BLURCUE_FFMPEG_LIB_DIR` + optional `BLURCUE_FFMPEG_INCLUDE_DIR` override supported; the build-time ABI probe needs a C compiler).
 
 ## Common commands
 - Build desktop: `cargo build --release -p blurcue-desktop` (or `cargo build` from the root — desktop is the default member)

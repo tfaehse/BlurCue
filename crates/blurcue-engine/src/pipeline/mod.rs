@@ -3,8 +3,8 @@
 //!
 //! The pipeline is generic over engine-local traits; concrete adapters bind
 //! the media, project and inference crates at the engine entry points, while
-//! deterministic tests drive the same code with fakes. The G2/G3 pipeline
-//! assertions trace boundaries here:
+//! deterministic tests drive the same code with fakes. The pipeline
+//! invariants traced at these boundaries:
 //!   - exactly one decode delivery, one tracker tick and one encoder
 //!     submission per source frame, in presentation order;
 //!   - the first encoder submission happens before input EOF (rendering

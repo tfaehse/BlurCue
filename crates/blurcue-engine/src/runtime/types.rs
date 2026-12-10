@@ -4,7 +4,7 @@
 //! the lower-level engine crates directly. Implemented by
 //! [`super::EngineRuntime`].
 //!
-//! Async contract (G6/G7): image requests and jobs are fire-and-forget; the
+//! Async contract: image requests and jobs are fire-and-forget; the
 //! UI polls every frame and NEVER blocks. Image results carry the request tag
 //! they answer; the UI drops any reply whose tag is no longer the latest, so
 //! a stale async result can never paint.
@@ -89,7 +89,7 @@ pub struct EditAck {
 /// Mirror of the engine's job kinds; `Propagation`/`MaskRefine` are
 /// constructed by the real bridge once those engine entry points land.
 /// `Indexing` is desktop-only: the frame-index/counting pass the bridge
-/// starts itself after opening a video (plan 5: indexing is observable).
+/// starts itself after opening a video, so indexing is observable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum JobKindUi {
@@ -132,8 +132,8 @@ impl JobKindUi {
         }
     }
 
-    /// Stage label for the active-jobs strip (plan 5: the stage the job is
-    /// in, e.g. "indexing", "analyzing", "exporting").
+    /// Stage label for the active-jobs strip: the stage the job is in, e.g.
+    /// "indexing", "analyzing", "exporting".
     pub const fn stage_label(self) -> &'static str {
         match self {
             JobKindUi::DirectExport | JobKindUi::Render => "Export",
@@ -593,7 +593,7 @@ pub enum DeliveryEventUi {
 pub use crate::capabilities::PackCapability as PackCapabilityUi;
 
 /// Why a bridge call failed. `StaleEdit` is surfaced distinctly: the UI must
-/// refresh state and show the conflict (G6).
+/// refresh state and show the conflict.
 /// Error surface of the bridge; several variants are produced only by the
 /// real engine bridge (media/job/i/o paths).
 #[derive(Debug, thiserror::Error, Clone, PartialEq)]

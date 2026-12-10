@@ -2,7 +2,7 @@
 //!
 //! One compositor serves preview, direct export and reviewed export so a
 //! reviewed preview and the final render agree pixel-for-pixel at the same
-//! resolution (G6). Effects apply inside the union of visible regions: a
+//! resolution. Effects apply inside the union of visible regions: a
 //! pixel covered by multiple shapes is processed exactly once, in shape
 //! order. All reads come from a pre-effect snapshot, making every effect
 //! deterministic for a given configuration regardless of shape overlap.

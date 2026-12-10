@@ -1,6 +1,6 @@
 //! The edit engine: materialized commands, exact inverses, undo/redo.
 //!
-//! Model (see plan section 4 "Project format"):
+//! Model:
 //!
 //! * Every committed edit - user edit, undo, redo - is a row in `edits` whose
 //!   forward command folds onto the previous head. Folding *all* rows therefore

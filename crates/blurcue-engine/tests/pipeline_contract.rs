@@ -1,5 +1,6 @@
 //! Pipeline contract tests: drive the generic three-worker topology with
-//! deterministic fakes and assert the G2/G3 boundary invariants.
+//! deterministic fakes and assert the per-frame boundary invariants
+//! (one decode, one tracker tick, one encode per frame, in order).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

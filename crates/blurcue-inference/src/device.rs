@@ -34,7 +34,7 @@ pub enum DeviceChoice {
 }
 
 /// Report of what a session (or the machine, for [`probe_devices`]) actually
-/// uses, surfaced to diagnostics and the F08 acceleration gate.
+/// uses, surfaced to diagnostics and the acceleration checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceReport {
     /// The choice that was requested.

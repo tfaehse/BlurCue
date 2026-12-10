@@ -595,8 +595,7 @@ pub(super) fn export_section(
             edited = true;
         }
         // Dependent fields stay VISIBLE but disabled when their effect is
-        // not active (the plan's dependent-control rule; the value
-        // persists so a switch back re-enables the previous number).
+        // not active (the value persists so a switch back re-enables the previous number).
         let blur_on = d.render.effect.is_blur();
         let pixel_on = d.render.effect == EffectUi::Pixelate;
         let resp = number_row(

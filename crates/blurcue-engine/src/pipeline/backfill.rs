@@ -579,17 +579,14 @@ fn backfill_one_track(
         });
     }
     if !accepted.is_empty() {
-        // The patch lands as an edit; unverified prefix frames beyond
-        // consistency_limit are left out of `accepted`.
-        let head = doc.head_revision().map_err(EngineError::from)?;
-        doc.apply_edit(
-            EditCommand::ApplyTrackingPatch {
-                track,
-                seed: FrameKey::new(plan.source_id, FrameIndex(seed_frame)),
-                boxes: accepted.clone(),
-            },
-            head,
-        )?;
+        // The patch lands as a machine change (analysis-internal, not an
+        // undo step); unverified prefix frames beyond consistency_limit are
+        // left out of `accepted`.
+        doc.apply_machine_edits(vec![EditCommand::ApplyTrackingPatch {
+            track,
+            seed: FrameKey::new(plan.source_id, FrameIndex(seed_frame)),
+            boxes: accepted.clone(),
+        }])?;
         for b in &accepted {
             all_boxes.entry(b.frame.0).or_default().push(OtherTrackBox {
                 track,

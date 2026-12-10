@@ -7,14 +7,16 @@
 //!
 //! 1. **Tracklet linking**: same-class tracklets split by a brief occlusion,
 //!    motion blur, or recovery retirement (`1..=MAX_LINK_GAP_FRAMES`) whose
-//!    extrapolated motion and scale agree are merged via
-//!    [`EditCommand::MergeTracks`]. A track a person created is never
+//!    extrapolated motion and scale agree are merged with the row effects of
+//!    [`EditCommand::MergeTracks`] as a machine change
+//!    ([`ProjectDocument::merge_machine_tracks`]: not on the undo stack). A
+//!    track a person created is never
 //!    linked: it stays its own stable track however closely a machine
 //!    tracklet follows it, and bridging or merging it is the person's call.
 //! 2. **Interior gap bridging**: short missing interior spans within any track
 //!    (including gaps created by tracklet linking) are linearly interpolated
-//!    and committed in a single batched transaction via
-//!    [`ProjectDocument::apply_edits_batch`], respecting suppressions and
+//!    and committed in a single transaction as machine changes via
+//!    [`ProjectDocument::apply_machine_edits`], respecting suppressions and
 //!    existing anchors/masks.
 
 use std::collections::{BTreeMap, HashMap};
@@ -254,9 +256,11 @@ pub fn run_tracklet_linking(project_path: &Path, cancel: CancelFlag) -> Result<u
         if target == source {
             continue;
         }
-        let head = doc.head_revision()?;
-        match doc.apply_edit(EditCommand::MergeTracks { target, source }, head) {
-            Ok(_) => {
+        // A machine merge, not an edit: the person's undo must never
+        // un-merge an automatic link (and refuses tracks their history
+        // still refers to).
+        match doc.merge_machine_tracks(target, source) {
+            Ok(()) => {
                 canonical.insert(source, target);
                 merged_pairs += 1;
             }
@@ -351,8 +355,8 @@ pub fn run_bridge_and_smooth(
         }
     }
     if !batch.is_empty() {
-        let head = doc.head_revision()?;
-        doc.apply_edits_batch(batch, head)?;
+        // Analysis-internal: no undo steps (one per bridged frame otherwise).
+        doc.apply_machine_edits(batch)?;
     }
 
     // --- 3. Zero-phase RTS Kalman smoothing over machine-origin spans -------
@@ -593,10 +597,9 @@ mod tests {
         doc
     }
 
-    #[test]
-    fn links_fragmented_tracklets_and_bridges_interior_gap() {
-        let path = temp_project("link");
-        let mut doc = make_doc(&path, 30);
+    /// Two same-class tracklets along one trajectory: session 1 on frames
+    /// 0..10, a 5-frame occlusion, session 2 on frames 15..25.
+    fn ingest_fragmented_tracklets(doc: &mut ProjectDocument) {
         // Session track 1 moves right from x=0.10 at frame 0 to x=0.19 at frame 9.
         for f in 0..10u32 {
             let x = 0.10 + 0.01 * f as f32;
@@ -658,6 +661,13 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn links_fragmented_tracklets_and_bridges_interior_gap() {
+        let path = temp_project("link");
+        let mut doc = make_doc(&path, 30);
+        ingest_fragmented_tracklets(&mut doc);
         doc.finish_generation().unwrap();
         doc.close().unwrap();
         drop(doc);
@@ -675,6 +685,97 @@ mod tests {
         let mid = obs.iter().find(|o| o.frame.index.0 == 12).unwrap();
         assert_eq!(mid.origin, ObservationOrigin::Interpolated);
         assert!((mid.rect.x - 0.22).abs() < 0.005);
+    }
+
+    /// Auto-annotate's linking, bridging and smoothing are machine changes:
+    /// after them the person's first undo reverts THEIR last edit (here the
+    /// manual track drawn before analysis), never an automatic merge or a
+    /// bridged frame, and the head revision does not move.
+    #[test]
+    fn analysis_refinement_never_lands_on_the_undo_stack() {
+        let path = temp_project("undo");
+        let mut doc = make_doc(&path, 30);
+        ingest_fragmented_tracklets(&mut doc);
+        doc.finish_generation().unwrap();
+        let head = doc.head_revision().unwrap();
+        let manual = doc
+            .apply_edit(
+                EditCommand::CreateManualTrack {
+                    frame: FrameKey::new(SourceId(1), FrameIndex(3)),
+                    class: ClassId(0),
+                    rect: NormalizedRect::new(0.70, 0.70, 0.05, 0.05).unwrap(),
+                },
+                head,
+            )
+            .unwrap()
+            .created_tracks[0];
+        let base = doc.head_revision().unwrap();
+        doc.close().unwrap();
+        drop(doc);
+
+        let report = run_offline_refine(&path, &CancelFlag::new()).expect("refine");
+        assert_eq!(report.merged_pairs, 1);
+        assert_eq!(report.bridged_frames, 5);
+
+        let mut doc = ProjectDocument::open(&path).unwrap();
+        assert_eq!(
+            doc.head_revision().unwrap(),
+            base,
+            "machine changes keep the head"
+        );
+        doc.undo(base).expect("undo the person's edit");
+        let tracks = doc.tracks().unwrap();
+        assert!(
+            tracks.iter().all(|t| t.id != manual),
+            "undo removed the manual track"
+        );
+        assert_eq!(tracks.len(), 1, "the automatic merge survives the undo");
+        assert_eq!(doc.observations_for_track(tracks[0].id).unwrap().len(), 25);
+        let head = doc.head_revision().unwrap();
+        assert!(
+            matches!(
+                doc.undo(head),
+                Err(blurcue_project::ProjectError::InvalidEdit(_))
+            ),
+            "nothing else to undo"
+        );
+    }
+
+    /// A machine merge never consumes a track the person's history refers
+    /// to: the recorded inverse must keep applying.
+    #[test]
+    fn tracks_in_the_undo_history_are_not_auto_merged() {
+        let path = temp_project("undo-ref");
+        let mut doc = make_doc(&path, 30);
+        ingest_fragmented_tracklets(&mut doc);
+        doc.finish_generation().unwrap();
+        let later = doc
+            .tracks()
+            .unwrap()
+            .into_iter()
+            .max_by_key(|t| t.id)
+            .unwrap()
+            .id;
+        let head = doc.head_revision().unwrap();
+        doc.apply_edit(
+            EditCommand::SetTrackLabel {
+                track: later,
+                label: "cyclist".into(),
+            },
+            head,
+        )
+        .unwrap();
+        let base = doc.head_revision().unwrap();
+        doc.close().unwrap();
+        drop(doc);
+
+        let report = run_offline_refine(&path, &CancelFlag::new()).expect("refine");
+        assert_eq!(report.merged_pairs, 0);
+
+        let mut doc = ProjectDocument::open(&path).unwrap();
+        doc.undo(base).expect("the label edit still undoes");
+        let track = doc.tracks().unwrap().into_iter().find(|t| t.id == later);
+        assert_eq!(track.and_then(|t| t.label), None);
     }
 
     #[test]

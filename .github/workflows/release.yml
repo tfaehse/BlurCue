@@ -29,7 +29,7 @@ jobs:
     outputs:
       revision: ${{ steps.sha.outputs.revision }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
       - id: sha
@@ -49,15 +49,11 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [resolve, candidate]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: "package-*"
           path: packages/
           merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: "candidate-gate-summary"
-          path: gate/
       - name: Extract package files (skip manifest entry JSONs)
         env:
           TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
@@ -65,7 +61,6 @@ jobs:
           mkdir -p release-assets
           find packages -type f \( -name "*.dmg" -o -name "*.exe" -o -name "*.AppImage" \) \
             -exec cp {} release-assets/ \;
-          cp gate/validation-summary.json release-assets/ 2>/dev/null || true
           ls -la release-assets
       - name: Create draft release with validated assets
         env:

@@ -24,14 +24,14 @@ Primary language is Rust (edition 2024). There is no Python/Node/HTTP backend.
 - `models/sam/`: pack provenance metadata; weights install into OS user dirs, never this repo.
 - `tests/fixtures/`: redistributable clips + scripted tracker traces (see their READMEs).
 - `tests/installed/`: per-OS clean-install smoke harnesses.
-- `tools/ci/`: dependency-graph check, artifact verifier, aggregate gate.
+- `tools/ci/`: dependency-graph check, detector assembly, bundle license audit.
 - `tools/model-export/`: dev-only Python (model probing/export); never the product inference path.
 - `packaging/{macos,windows,linux}/`: native installer recipes.
 - `docs/`: user guide and README visual assets.
 
 ## Environment setup
 - Rust: 1.93.0 (pinned in `rust-toolchain.toml`)
-- FFmpeg dev libraries (pkg-config): LGPL source build via `packaging/macos/build_ffmpeg_lgpl.sh` (`brew install openh264 pkg-config nasm`) for macOS packaging (Homebrew's `ffmpeg` formula is GPLv3 and must never be bundled), LGPL source build on Linux (6.1+ distro packages for dev/tests), vcpkg `ffmpeg[core,avcodec,avformat,swresample,swscale,openh264]` on Windows (`BLURCUE_FFMPEG_LIB_DIR` override supported).
+- FFmpeg dev libraries (pkg-config): LGPL source build via `packaging/macos/build_ffmpeg_lgpl.sh` (`brew install openh264 pkg-config nasm`) for macOS packaging (Homebrew's `ffmpeg` formula is GPLv3 and must never be bundled), LGPL source build on Linux via `packaging/linux/build_ffmpeg_lgpl.sh` (CI links and tests against this LGPL 7.1.1 build on Linux and macOS; distro 6.1+ packages still build locally but are no longer covered by CI), vcpkg `ffmpeg[core,avcodec,avformat,swresample,swscale,openh264]` on Windows (`BLURCUE_FFMPEG_LIB_DIR` override supported).
 
 ## Common commands
 - Build desktop: `cargo build --release -p blurcue-desktop` (or `cargo build` from the root — desktop is the default member)

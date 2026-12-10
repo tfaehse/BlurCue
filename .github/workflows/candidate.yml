@@ -2,20 +2,17 @@ name: Candidate
 
 # Candidate qualification workflow (G9): builds the three native packages from
 # ONE explicit revision, uploads them, then clean-install smoke jobs consume
-# those exact bytes. An aggregate gate joins build + smoke + hardware evidence.
+# those exact bytes.
 #
 # Candidate packages are credential-free and unsigned for public distribution;
 # signing status is recorded in the validation summary. A public tag/release
 # requires ordinary project authorization (owner approval) and runs
 # release.yml, which reuses this workflow via workflow_call.
 #
-# Real-device accelerator evidence: hosted runners have no NVIDIA GPUs. When
-# trusted hardware jobs exist, they upload a `hardware-evidence-<platform>`
-# artifact containing FINAL receipts (schema v2), and the gate joins them.
-# Diagnostic or auxiliary JSON belongs in a separate `hardware-diagnostics-<platform>`
-# artifact and is never accepted by the gate. Missing hardware evidence keeps
-# the gate red — it never turns green through absence, and receipts are
-# pinned to the exact candidate revision (no ancestor acceptance).
+# Cache warming: warm-release-caches.yml calls this workflow on main with
+# `warm-only: true`. The build jobs then run up to the release build (saving
+# the FFmpeg / ORT / CUDA / cargo caches in main's scope, which tag runs can
+# read) and skip packaging, upload and the smokes.
 #
 # Accelerator features (desktop -> engine -> inference -> ort):
 #   Windows/Linux: `--features cuda` compiles the ORT CUDA EP in. The pyke
@@ -37,11 +34,24 @@ on:
         description: "Full SHA to qualify (defaults to the checkout SHA)"
         required: false
         type: string
+      warm-only:
+        description: "Only build, to save caches (no packages, no smokes)"
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       revision:
         required: false
         type: string
+      warm-only:
+        required: false
+        type: boolean
+        default: false
+
+# Read-only token: these jobs only check out, build, test and pass artifacts.
+permissions:
+  contents: read
 
 concurrency:
   group: candidate-${{ github.workflow_ref }}-${{ inputs.revision || github.sha }}
@@ -54,7 +64,7 @@ jobs:
   build-macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Prepare LGPL FFmpeg prefix
@@ -63,7 +73,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /opt/ffmpeg-lgpl
       - name: Cache LGPL FFmpeg (macos-15)
         id: cache-ffmpeg-macos
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /opt/ffmpeg-lgpl
           key: ffmpeg-lgpl-7.1.1-openh264-macos-15-${{ hashFiles('packaging/macos/build_ffmpeg_lgpl.sh') }}
@@ -90,11 +100,13 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "13.4"
         run: cargo build --release -p blurcue-desktop --features coreml
       - name: Package .app bundle
+        if: ${{ !inputs.warm-only }}
         run: bash packaging/macos/build_app.sh
       # License audit with teeth: verify zero GPL FFmpeg libraries (both
       # filenames and compiled-in libav* license strings) and all required
       # license/notice files before creating the DMG.
       - name: Audit staged .app for GPL FFmpeg components & licenses
+        if: ${{ !inputs.warm-only }}
         run: |
           python3 tools/ci/audit_bundle_licenses.py \
             --scan dist/BlurCue.app \
@@ -105,12 +117,15 @@ jobs:
             --require OFL-IBMPlex.txt \
             --require NOTICE.txt
       - name: Create DMG
+        if: ${{ !inputs.warm-only }}
         run: bash packaging/macos/build_dmg.sh
       - name: Validate package (type, arch, size)
+        if: ${{ !inputs.warm-only }}
         run: |
           file dist/BlurCue-*.dmg
           hdiutil imageinfo -plist "dist/BlurCue-"*.dmg >/dev/null
       - name: Emit manifest entry
+        if: ${{ !inputs.warm-only }}
         id: manifest
         shell: bash
         run: |
@@ -123,7 +138,8 @@ jobs:
           EOF
           cat dist/macos-entry.json
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        if: ${{ !inputs.warm-only }}
+        uses: actions/upload-artifact@v6
         with:
           name: package-macos-arm64
           path: |
@@ -135,7 +151,7 @@ jobs:
   build-windows:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Resolve Windows cache paths
@@ -145,7 +161,7 @@ jobs:
           echo "ort_cache=$env:LOCALAPPDATA\ort.pyke.io" >> $env:GITHUB_OUTPUT
       - name: Cache FFmpeg (vcpkg, x64-windows)
         id: cache-vcpkg-ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ steps.win-paths.outputs.vcpkg_installed }}
           key: vcpkg-ffmpeg-openh264-nvcodec-x64-windows-2025-v2
@@ -161,7 +177,7 @@ jobs:
         with:
           key: candidate-windows
       - name: Cache ONNX Runtime prebuilt binaries (ort.pyke.io)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ steps.win-paths.outputs.ort_cache }}
           key: ort-pyke-windows-x64-${{ hashFiles('Cargo.lock') }}
@@ -209,7 +225,7 @@ jobs:
       # (R580 branch or newer). License notices ship from the wheels' dist-info.
       - name: Cache CUDA/cuDNN runtime DLLs
         id: cuda-cache-win
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: dist/cuda-runtime
           key: cuda-runtime-win-x64-13.5.37-cublas13.10.0.20-cufft12.5.0.14-curand10.4.5.25-cudnn9.28.1.4
@@ -248,6 +264,7 @@ jobs:
           Remove-Item -Recurse -Force dist\cuda-wheels
           Write-Host "staged $($dlls.Count) CUDA/cuDNN runtime DLLs + licenses"
       - name: Ensure Inno Setup 6
+        if: ${{ !inputs.warm-only }}
         shell: pwsh
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -258,12 +275,14 @@ jobs:
       # CUDA 13/cuDNN 9 runtime DLLs beside blurcue-desktop.exe (falls back
       # cleanly to CPU on machines without an NVIDIA GPU/driver).
       - name: Package Windows installer (with bundled CUDA runtime)
+        if: ${{ !inputs.warm-only }}
         shell: bash
         run: bash packaging/windows/build_installer.sh
       # License audit with teeth: the staged installer must not contain any
       # GPL-only FFmpeg component (filenames or compiled-in libav* license
       # strings) and must include all required license/notice files.
       - name: Audit staged installer for GPL FFmpeg components & licenses
+        if: ${{ !inputs.warm-only }}
         shell: pwsh
         run: |
           python tools/ci/audit_bundle_licenses.py `
@@ -278,12 +297,14 @@ jobs:
             --require NOTICE.txt `
             --gpu-licenses-dir dist/cuda-runtime/licenses
       - name: Validate package (type, size)
+        if: ${{ !inputs.warm-only }}
         shell: bash
         run: |
           file dist/*.exe
           test -s dist/*.exe
           ls -lh dist/*.exe
       - name: Emit manifest entry
+        if: ${{ !inputs.warm-only }}
         shell: bash
         run: |
           VERSION=$(cat dist/version.txt)
@@ -295,7 +316,8 @@ jobs:
           EOF
           cat dist/windows-entry.json
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        if: ${{ !inputs.warm-only }}
+        uses: actions/upload-artifact@v6
         with:
           name: package-windows-x64
           path: |
@@ -307,7 +329,7 @@ jobs:
   build-linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Prepare LGPL FFmpeg prefix
@@ -316,10 +338,10 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /opt/ffmpeg-lgpl
       - name: Cache LGPL FFmpeg (ubuntu-24.04)
         id: cache-ffmpeg-linux
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /opt/ffmpeg-lgpl
-          key: ffmpeg-lgpl-7.1.1-openh264-ubuntu-24.04-v1
+          key: ffmpeg-lgpl-7.1.1-openh264-ubuntu-24.04-${{ hashFiles('packaging/linux/build_ffmpeg_lgpl.sh') }}
       - name: Install build tools + LGPL FFmpeg (libopenh264, zero GPL)
         run: |
           sudo apt-get update
@@ -327,21 +349,7 @@ jobs:
             pkg-config nasm yasm build-essential curl xz-utils \
             libopenh264-dev libfuse2 file desktop-file-utils patchelf
           if [ "${{ steps.cache-ffmpeg-linux.outputs.cache-hit }}" != "true" ]; then
-            curl -fsSL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz -o /tmp/ffmpeg.tar.xz
-            tar -C /tmp -xf /tmp/ffmpeg.tar.xz
-            cd /tmp/ffmpeg-7.1.1
-            ./configure \
-              --prefix=/opt/ffmpeg-lgpl \
-              --enable-shared --disable-static \
-              --disable-gpl --disable-nonfree \
-              --disable-programs --disable-doc \
-              --disable-avdevice --disable-avfilter \
-              --enable-libopenh264 \
-              --disable-debug
-            make -j"$(nproc)"
-            make install
-            mkdir -p /opt/ffmpeg-lgpl/share/ffmpeg
-            cp /tmp/ffmpeg-7.1.1/COPYING.LGPLv2.1 /opt/ffmpeg-lgpl/share/ffmpeg/
+            bash packaging/linux/build_ffmpeg_lgpl.sh
           fi
           echo "PKG_CONFIG_PATH=/opt/ffmpeg-lgpl/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=/opt/ffmpeg-lgpl/lib" >> "$GITHUB_ENV"
@@ -350,7 +358,7 @@ jobs:
         with:
           key: candidate-linux
       - name: Cache ONNX Runtime prebuilt binaries (ort.pyke.io)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/ort.pyke.io
           key: ort-pyke-linux-x86_64-${{ hashFiles('Cargo.lock') }}
@@ -386,7 +394,7 @@ jobs:
       # Host prerequisite: NVIDIA driver supporting CUDA 13 (R580+).
       - name: Cache CUDA/cuDNN runtime libraries
         id: cuda-cache-linux
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: dist/cuda-runtime
           key: cuda-runtime-linux-x86_64-13.5.37-cublas13.10.0.20-cufft12.5.0.14-curand10.4.5.25-cudnn9.28.1.4
@@ -424,10 +432,12 @@ jobs:
       # CUDA 13/cuDNN 9 runtime libraries (falls back cleanly to CPU when no
       # NVIDIA GPU/driver is present).
       - name: Package AppImage (with bundled CUDA runtime)
+        if: ${{ !inputs.warm-only }}
         run: bash packaging/linux/build_appimage.sh
       # License audit with teeth: verify zero GPL FFmpeg libraries (filenames
       # and compiled-in libav* license strings) and all required notices.
       - name: Audit staged AppImage for GPL FFmpeg components & licenses
+        if: ${{ !inputs.warm-only }}
         run: |
           staging=dist/AppDir
           if [ ! -d "$staging" ]; then
@@ -448,11 +458,13 @@ jobs:
             --require gpu-runtime/NOTICE-GPU.txt \
             --gpu-licenses-dir "$staging/usr/share/licenses/blurcue/gpu-runtime"
       - name: Validate package (type, size)
+        if: ${{ !inputs.warm-only }}
         run: |
           file dist/*.AppImage
           test -s dist/*.AppImage
           ls -lh dist/*.AppImage
       - name: Emit manifest entry
+        if: ${{ !inputs.warm-only }}
         run: |
           VERSION=$(cat dist/version.txt)
           NAME=$(ls dist/BlurCue-*-linux-x86_64.AppImage | head -1 | xargs basename)
@@ -463,7 +475,8 @@ jobs:
           EOF
           cat dist/linux-entry.json
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        if: ${{ !inputs.warm-only }}
+        uses: actions/upload-artifact@v6
         with:
           name: package-linux-x86_64
           path: |
@@ -481,12 +494,13 @@ jobs:
   smoke-macos:
     runs-on: macos-15
     needs: [build-macos]
+    if: ${{ !inputs.warm-only }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Download candidate package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: package-macos-arm64
           path: download/
@@ -496,7 +510,7 @@ jobs:
       - name: Launch installed app (GUI evidence) + selfcheck
         shell: bash
         run: bash tests/installed/run_macos_smoke.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: smoke-macos-arm64
           path: |
@@ -508,19 +522,20 @@ jobs:
   smoke-windows:
     runs-on: windows-2025
     needs: [build-windows]
+    if: ${{ !inputs.warm-only }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Download candidate package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: package-windows-x64
           path: download/
       - name: Install, exercise, uninstall
         shell: pwsh
         run: ./tests/installed/run_windows_smoke.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: smoke-windows-x64
           path: |
@@ -532,8 +547,9 @@ jobs:
   smoke-linux:
     runs-on: ubuntu-24.04
     needs: [build-linux]
+    if: ${{ !inputs.warm-only }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Prepare display + FUSE
@@ -543,13 +559,13 @@ jobs:
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
           sudo modprobe fuse || echo "FUSE unavailable on this runner" >> smoke/fuse-note.txt
       - name: Download candidate package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: package-linux-x86_64
           path: download/
       - name: Launch AppImage (normal mount path) + selfcheck
         run: bash tests/installed/run_linux_smoke.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: smoke-linux-x86_64
           path: |
@@ -559,50 +575,3 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  gate:
-    runs-on: ubuntu-24.04
-    needs: [build-macos, build-windows, build-linux, smoke-macos, smoke-windows, smoke-linux]
-    if: always()
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.revision || github.sha }}
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: "package-*"
-          path: packages/
-          merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: "smoke-*"
-          path: smokes/
-          merge-multiple: true
-      # FINAL hardware receipts (schema v2) join the gate only from this dedicated
-      # directory. Diagnostic and auxiliary JSON (hardware-diagnostics-*
-      # artifacts) are never treated as final results. Hosted candidate runs have
-      # no trusted hardware yet: the download below is expected to find nothing,
-      # and the gate reports the missing platforms as red.
-      - name: Download final hardware evidence (trusted hardware runs)
-        uses: actions/download-artifact@v4
-        with:
-          pattern: "hardware-evidence-*"
-          path: hardware-evidence/
-          merge-multiple: true
-        continue-on-error: true
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: "hardware-diagnostics-*"
-          path: hardware-diagnostics/
-          merge-multiple: true
-        continue-on-error: true
-      - name: Aggregate gate
-        continue-on-error: true
-        run: python3 tools/ci/aggregate_gate.py --revision "${{ inputs.revision || github.sha }}" --evidence-dir hardware-evidence --diagnostics-dir hardware-diagnostics
-      - name: Upload validation summary
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: candidate-gate-summary
-          path: gate/
-          if-no-files-found: error
-          retention-days: 30

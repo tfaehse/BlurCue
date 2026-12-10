@@ -1,6 +1,6 @@
 //! Headless selfcheck entry point: thin wrapper over the engine's
 //! diagnostics selfcheck. Writes the receipt consumed by the
-//! installed-artifact harness and the aggregate candidate gate.
+//! installed-artifact smoke harness.
 
 use std::io::Write as _;
 use std::path::PathBuf;

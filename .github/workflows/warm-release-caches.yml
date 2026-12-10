@@ -1,0 +1,38 @@
+name: Warm release caches
+
+# Caches saved by a run on a tag can only be read by runs on that same tag,
+# so every Release run used to start cold: LGPL FFmpeg built from source,
+# ONNX Runtime and the CUDA/cuDNN wheels downloaded again, and a cold release
+# cargo build. Tag runs CAN read caches saved on the default branch, so this
+# runs the Candidate build jobs on main in warm-only mode (no packaging, no
+# uploads, no smokes) to save those caches where releases find them.
+#
+# It runs when something that changes a cache key lands on main, and weekly
+# so the caches are not evicted (GitHub drops caches unused for 7 days).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "rust-toolchain.toml"
+      - "packaging/**"
+      - ".github/workflows/candidate.yml"
+      - ".github/workflows/warm-release-caches.yml"
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-release-caches
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    uses: ./.github/workflows/candidate.yml
+    with:
+      warm-only: true

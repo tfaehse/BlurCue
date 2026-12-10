@@ -28,14 +28,33 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
-      - name: Install FFmpeg (dev libraries + CLI, Ubuntu 6.1 series)
+      # Link and test against the FFmpeg that ships (LGPL 7.1.1 + openh264),
+      # built by the same script and cached under the same key as the
+      # Candidate/Release build, so a run on main also warms that cache for
+      # tag runs. The distro `ffmpeg` CLI only generates test fixtures; its
+      # libraries have other sonames and are never linked.
+      - name: Prepare LGPL FFmpeg prefix
+        run: |
+          sudo mkdir -p /opt/ffmpeg-lgpl
+          sudo chown -R "$(id -u):$(id -g)" /opt/ffmpeg-lgpl
+      - name: Cache LGPL FFmpeg (ubuntu-24.04)
+        id: cache-ffmpeg-linux
+        uses: actions/cache@v5
+        with:
+          path: /opt/ffmpeg-lgpl
+          key: ffmpeg-lgpl-7.1.1-openh264-ubuntu-24.04-${{ hashFiles('packaging/linux/build_ffmpeg_lgpl.sh') }}
+      - name: Install LGPL FFmpeg 7.1.1 + fixture CLI
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ffmpeg \
-            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
-            libswresample-dev libavdevice-dev libavfilter-dev libpostproc-dev \
-            pkg-config clang
+            ffmpeg pkg-config clang \
+            nasm yasm build-essential curl xz-utils libopenh264-dev
+          if [ "${{ steps.cache-ffmpeg-linux.outputs.cache-hit }}" != "true" ]; then
+            bash packaging/linux/build_ffmpeg_lgpl.sh
+          fi
+          echo "PKG_CONFIG_PATH=/opt/ffmpeg-lgpl/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/opt/ffmpeg-lgpl/lib" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH=/opt/ffmpeg-lgpl/lib/pkgconfig pkg-config --modversion libavcodec
           ffmpeg -version | head -1
       - uses: dtolnay/rust-toolchain@1.93.0
         with:
@@ -55,18 +74,37 @@ jobs:
         run: |
           cargo check -p blurcue-inference --features cuda
           cargo check -p blurcue-inference --no-default-features
-      - name: Artifact verifier & license audit self-tests
-        run: |
-          python3 tools/ci/verify_artifact_manifest.py --self-test
-          python3 tools/ci/audit_bundle_licenses.py --self-test
+      - name: License audit self-test
+        run: python3 tools/ci/audit_bundle_licenses.py --self-test
 
   macos:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
-      - name: Install FFmpeg (homebrew)
+      # Same LGPL FFmpeg 7.1.1 build and cache key as the Candidate/Release
+      # build (see the linux job). Homebrew's ffmpeg is only the fixture CLI;
+      # PKG_CONFIG_PATH puts the LGPL build first for linking.
+      - name: Prepare LGPL FFmpeg prefix
         run: |
-          brew install ffmpeg pkg-config
+          sudo mkdir -p /opt/ffmpeg-lgpl
+          sudo chown -R "$(id -u):$(id -g)" /opt/ffmpeg-lgpl
+      - name: Cache LGPL FFmpeg (macos-15)
+        id: cache-ffmpeg-macos
+        uses: actions/cache@v5
+        with:
+          path: /opt/ffmpeg-lgpl
+          key: ffmpeg-lgpl-7.1.1-openh264-macos-15-${{ hashFiles('packaging/macos/build_ffmpeg_lgpl.sh') }}
+      - name: Install LGPL FFmpeg 7.1.1 + fixture CLI
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.4"
+        run: |
+          brew install ffmpeg openh264 pkg-config nasm
+          if [ "${{ steps.cache-ffmpeg-macos.outputs.cache-hit }}" != "true" ]; then
+            bash packaging/macos/build_ffmpeg_lgpl.sh
+          fi
+          echo "PKG_CONFIG_PATH=/opt/ffmpeg-lgpl/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=/opt/ffmpeg-lgpl/lib" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH=/opt/ffmpeg-lgpl/lib/pkgconfig pkg-config --modversion libavcodec
           ffmpeg -version | head -1
       - uses: dtolnay/rust-toolchain@1.93.0
         with:

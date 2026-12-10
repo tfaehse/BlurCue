@@ -5,8 +5,72 @@
 //! location first — never from a development checkout — with CWD fallbacks
 //! for development runs. The working directory may be anywhere; installed
 //! smokes rely on that.
+//!
+//! Per-user state (installed model packs, staging, settings) lives under a
+//! [`UserDirs`] root. Production entry points use [`UserDirs::from_os`]
+//! (macOS `~/Library/Application Support/BlurCue`, Windows
+//! `%APPDATA%\BlurCue`, elsewhere `$XDG_DATA_HOME/blurcue`); tests pass an
+//! explicit temp root instead of redirecting process-global state. The free
+//! functions below are thin wrappers over `UserDirs::from_os()`.
 
 use std::path::{Path, PathBuf};
+
+use blurcue_inference::InferenceError;
+
+/// Failure resolving, verifying, installing or probing a local resource.
+/// The `Display` text is user-facing (import dialogs, capability reasons).
+#[derive(Debug, thiserror::Error)]
+pub enum ResourceError {
+    /// Model-pack / digest verification failed in the inference layer.
+    #[error("{0}")]
+    Verify(#[from] InferenceError),
+    /// Inference-layer failure during one named step.
+    #[error("{context}: {source}")]
+    Inference {
+        context: &'static str,
+        #[source]
+        source: InferenceError,
+    },
+    /// Filesystem failure during one named step.
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The staged copy is not byte-identical to its verified source.
+    #[error("staged {what} digest differs from source; aborting activation")]
+    StagedDigestMismatch { what: &'static str },
+    #[error("detector manifest {} is missing", .0.display())]
+    DetectorManifestMissing(PathBuf),
+    #[error("interrupted detector install: model file {} is missing", .0.display())]
+    DetectorModelMissing(PathBuf),
+    #[error("undeclared file {name:?} in detector directory {}", dir.display())]
+    UndeclaredDetectorFile { name: String, dir: PathBuf },
+    /// Media probe failure (fingerprint for the relink dialog).
+    #[error("{0}")]
+    Probe(#[from] blurcue_media::MediaError),
+}
+
+impl From<ResourceError> for crate::EngineError {
+    fn from(err: ResourceError) -> Self {
+        match err {
+            ResourceError::Probe(e) => crate::EngineError::Media(e),
+            other => crate::EngineError::Resource(other),
+        }
+    }
+}
+
+/// `map_err` adapter attaching a step description to an I/O error.
+fn io_err(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> ResourceError {
+    let context = context.into();
+    move |source| ResourceError::Io { context, source }
+}
+
+/// `map_err` adapter attaching a step description to an inference error.
+fn inference_err(context: &'static str) -> impl FnOnce(InferenceError) -> ResourceError {
+    move |source| ResourceError::Inference { context, source }
+}
 
 /// Executable directory (`.app/Contents/MacOS`, `C:\...\BlurCue`,
 /// `AppDir/usr/bin`).
@@ -57,56 +121,245 @@ pub fn find_resource(relative: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Detector (model, manifest) pair resolution. ONE decision for both files
-/// so the pair can never mix sources:
-/// 1. the USER-INSTALLED detector (download or verified import), preferring
-///    Large 704 -> Medium 576 -> Nano 384 (`DetectorVariantChoice::Auto`),
-/// 2. development/resource-root layout: `<resource root>/models/detection/…`.
-pub fn resolve_detector() -> Option<(PathBuf, PathBuf)> {
-    resolve_detector_for_choice(crate::settings::DetectorVariantChoice::Auto)
+/// Detector install subdirectories under the per-user root, in `Auto`
+/// preference order (Large 704 -> Medium 576 -> Nano 384).
+const DETECTOR_SUBDIRS: [&str; 3] = [
+    "models/detection",
+    "models/detection-medium",
+    "models/detection-nano",
+];
+
+/// The per-user directory root and everything resolved beneath it:
+/// installed model packs, the installed detector, delivery staging and the
+/// settings file. Cheap to clone; holds no open handles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserDirs {
+    root: PathBuf,
 }
 
-/// Resolve the detector (model, manifest) pair for an explicit or `Auto`
-/// detector variant choice.
+impl UserDirs {
+    /// The OS per-user data directory the installed app uses.
+    pub fn from_os() -> Self {
+        Self {
+            root: os_user_data_dir(),
+        }
+    }
+
+    /// An explicit root (tests, portable runs).
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// User settings file (`settings.toml`, shared with the CLI).
+    pub fn settings_file(&self) -> PathBuf {
+        crate::settings::user_settings_path(&self.root)
+    }
+
+    /// Private staging root for in-flight downloads.
+    pub fn delivery_staging_dir(&self) -> PathBuf {
+        self.root.join("staging/delivery")
+    }
+
+    /// Install location of an optional model pack (`pack.toml` + artifacts).
+    pub fn model_pack_dir(&self, kind: PackKind) -> PathBuf {
+        self.root.join(kind.dir_name())
+    }
+
+    /// Pack dir when a pack.toml is actually present there.
+    pub fn installed_model_pack(&self, kind: PackKind) -> Option<PathBuf> {
+        let dir = self.model_pack_dir(kind);
+        dir.join("pack.toml").is_file().then_some(dir)
+    }
+
+    /// The preferred tracking pack: UETrack-B when installed, otherwise
+    /// UETrack-S (explicit low-resource fallback — the caller surfaces
+    /// which variant actually runs).
+    pub fn preferred_tracking_pack(&self) -> Option<(PackKind, PathBuf)> {
+        [PackKind::TrackingBase, PackKind::Tracking]
+            .into_iter()
+            .find_map(|kind| self.installed_model_pack(kind).map(|dir| (kind, dir)))
+    }
+
+    /// Resolve a tracker variant choice against the installed packs. `Auto`
+    /// prefers Base and falls back to an installed Small; an explicit choice
+    /// with its pack missing returns None.
+    pub fn resolve_tracker_variant(
+        &self,
+        choice: crate::settings::TrackerVariantChoice,
+    ) -> Option<blurcue_inference::tracking::TrackerVariant> {
+        use crate::settings::TrackerVariantChoice;
+        match choice {
+            TrackerVariantChoice::Auto => self
+                .preferred_tracking_pack()
+                .and_then(|(kind, _)| kind.tracker_variant()),
+            TrackerVariantChoice::Base => self
+                .installed_model_pack(PackKind::TrackingBase)
+                .and_then(|_| PackKind::TrackingBase.tracker_variant()),
+            TrackerVariantChoice::Small => self
+                .installed_model_pack(PackKind::Tracking)
+                .and_then(|_| PackKind::Tracking.tracker_variant()),
+        }
+    }
+
+    /// The per-user installed (Large) detector directory.
+    pub fn installed_detector_dir(&self) -> PathBuf {
+        self.root.join(DETECTOR_SUBDIRS[0])
+    }
+
+    /// The user-installed detector (model + manifest) inside
+    /// `install_subdir`, when present.
+    pub fn installed_detector_in_subdir(&self, install_subdir: &str) -> Option<(PathBuf, PathBuf)> {
+        let dir = self.root.join(install_subdir);
+        let manifest = dir.join("manifest.toml");
+        if !manifest.is_file() {
+            return None;
+        }
+        let m = blurcue_inference::DetectorManifest::load(&manifest).ok()?;
+        let model = dir.join(&m.model.file);
+        model.is_file().then_some((model, manifest))
+    }
+
+    /// The preferred user-installed detector: Large, then Medium, then Nano.
+    pub fn installed_detector(&self) -> Option<(PathBuf, PathBuf)> {
+        DETECTOR_SUBDIRS
+            .into_iter()
+            .find_map(|subdir| self.installed_detector_in_subdir(subdir))
+    }
+
+    /// Detector (model, manifest) pair for `Auto`.
+    pub fn resolve_detector(&self) -> Option<(PathBuf, PathBuf)> {
+        self.resolve_detector_for_choice(crate::settings::DetectorVariantChoice::Auto)
+    }
+
+    /// Detector (model, manifest) pair resolution. ONE decision for both
+    /// files so the pair can never mix sources:
+    /// 1. the USER-INSTALLED detector (download or verified import),
+    ///    preferring Large 704 -> Medium 576 -> Nano 384 for `Auto`,
+    /// 2. development/resource-root layout: `<resource root>/models/detection/…`.
+    pub fn resolve_detector_for_choice(
+        &self,
+        choice: crate::settings::DetectorVariantChoice,
+    ) -> Option<(PathBuf, PathBuf)> {
+        use crate::settings::DetectorVariantChoice;
+        let installed = |subdir| self.installed_detector_in_subdir(subdir);
+        match choice {
+            DetectorVariantChoice::Auto => self.installed_detector().or_else(|| {
+                DETECTOR_SUBDIRS
+                    .into_iter()
+                    .find_map(resource_detector_in_subdir)
+            }),
+            DetectorVariantChoice::Large => installed("models/detection")
+                .or_else(|| resource_detector_in_subdir("models/detection")),
+            DetectorVariantChoice::Medium => installed("models/detection-medium")
+                .or_else(|| {
+                    installed("models/detection")
+                        .filter(|(_, m)| detector_manifest_size(m) == Some(576))
+                })
+                .or_else(|| resource_detector_in_subdir("models/detection-medium")),
+            DetectorVariantChoice::Nano => installed("models/detection-nano")
+                .or_else(|| {
+                    installed("models/detection")
+                        .filter(|(_, m)| detector_manifest_size(m) == Some(384))
+                })
+                .or_else(|| resource_detector_in_subdir("models/detection-nano"))
+                .or_else(|| {
+                    resource_detector_in_subdir("models/detection")
+                        .filter(|(_, m)| detector_manifest_size(m) == Some(384))
+                }),
+        }
+    }
+
+    /// Activate a VERIFIED pack by installing it into its managed location.
+    pub fn activate_model_pack(
+        &self,
+        src: &Path,
+        kind: PackKind,
+    ) -> Result<PathBuf, ResourceError> {
+        activate_model_pack_common(src, self.model_pack_dir(kind), kind.dir_name())
+    }
+
+    /// Install a verified detector directory into `install_subdir` under
+    /// this root (e.g. `models/detection`, `models/detection-medium`,
+    /// `models/detection-nano`).
+    pub fn install_detector_dir_at(
+        &self,
+        src: &Path,
+        install_subdir: &str,
+    ) -> Result<PathBuf, ResourceError> {
+        verify_detector_dir(src)?;
+        let dst = self.root.join(install_subdir);
+        let tag = install_subdir.replace('/', "-");
+        // Stage-copy + digest re-check, exactly like packs, then publish.
+        let (src_digest, _) = blurcue_inference::model_pack::dir_digest(src)
+            .map_err(inference_err("digest detector dir"))?;
+        let staging = staging_dir_beside(&dst, &tag)?;
+        copy_dir_recursive(src, &staging).map_err(io_err("stage detector"))?;
+        let (staged_digest, _) = blurcue_inference::model_pack::dir_digest(&staging)
+            .map_err(inference_err("digest staged detector"))?;
+        if staged_digest != src_digest {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(ResourceError::StagedDigestMismatch { what: "detector" });
+        }
+        publish_staged_dir(&staging, dst, &tag)
+    }
+
+    /// Install a verified detector directory into the per-user model root
+    /// (`models/detection`).
+    pub fn install_detector_dir(&self, src: &Path) -> Result<PathBuf, ResourceError> {
+        self.install_detector_dir_at(src, DETECTOR_SUBDIRS[0])
+    }
+}
+
+/// The OS per-user data directory (no overrides).
+fn os_user_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        dirs_home().join("Library/Application Support/BlurCue")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| dirs_home().join("AppData/Roaming/BlurCue"))
+            .join("BlurCue")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| dirs_home().join(".local/share"))
+            .join("blurcue")
+    }
+}
+
+fn dirs_home() -> PathBuf {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// OS user directory for disposable caches, settings and installed model
+/// packs (`UserDirs::from_os().root()`).
+pub fn user_data_dir() -> PathBuf {
+    os_user_data_dir()
+}
+
+/// Detector pair from the OS user directory or the resource roots
+/// (see [`UserDirs::resolve_detector_for_choice`]).
+pub fn resolve_detector() -> Option<(PathBuf, PathBuf)> {
+    UserDirs::from_os().resolve_detector()
+}
+
+/// See [`UserDirs::resolve_detector_for_choice`] (OS user directory).
 pub fn resolve_detector_for_choice(
     choice: crate::settings::DetectorVariantChoice,
 ) -> Option<(PathBuf, PathBuf)> {
-    use crate::settings::DetectorVariantChoice;
-    match choice {
-        DetectorVariantChoice::Auto => {
-            if let Some(pair) = installed_detector() {
-                return Some(pair);
-            }
-            for subdir in [
-                "models/detection",
-                "models/detection-medium",
-                "models/detection-nano",
-            ] {
-                if let Some(pair) = resource_detector_in_subdir(subdir) {
-                    return Some(pair);
-                }
-            }
-            None
-        }
-        DetectorVariantChoice::Large => installed_detector_in_subdir("models/detection")
-            .or_else(|| resource_detector_in_subdir("models/detection")),
-        DetectorVariantChoice::Medium => installed_detector_in_subdir("models/detection-medium")
-            .or_else(|| {
-                installed_detector_in_subdir("models/detection")
-                    .filter(|(_, m)| detector_manifest_size(m) == Some(576))
-            })
-            .or_else(|| resource_detector_in_subdir("models/detection-medium")),
-        DetectorVariantChoice::Nano => installed_detector_in_subdir("models/detection-nano")
-            .or_else(|| {
-                installed_detector_in_subdir("models/detection")
-                    .filter(|(_, m)| detector_manifest_size(m) == Some(384))
-            })
-            .or_else(|| resource_detector_in_subdir("models/detection-nano"))
-            .or_else(|| {
-                resource_detector_in_subdir("models/detection")
-                    .filter(|(_, m)| detector_manifest_size(m) == Some(384))
-            }),
-    }
+    UserDirs::from_os().resolve_detector_for_choice(choice)
 }
 
 fn detector_manifest_size(manifest_path: &Path) -> Option<i64> {
@@ -133,55 +386,6 @@ pub fn bundled_detector_model() -> Option<PathBuf> {
 /// Detector manifest path (the pair's manifest half).
 pub fn bundled_detector_manifest() -> Option<PathBuf> {
     resolve_detector().map(|(_, manifest)| manifest)
-}
-
-/// OS user directories for disposable caches and installed model packs.
-pub fn user_data_dir() -> PathBuf {
-    {
-        let overridden = USER_DATA_DIR_OVERRIDE
-            .lock()
-            .expect("user dir lock")
-            .clone();
-        if let Some(dir) = overridden {
-            return dir;
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        dirs_home().join("Library/Application Support/BlurCue")
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| dirs_home().join("AppData/Roaming/BlurCue"))
-            .join("BlurCue")
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::env::var("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| dirs_home().join(".local/share"))
-            .join("blurcue")
-    }
-}
-
-/// Redirect every per-user location (pack installs, staging, detector) to
-/// `dir`. TEST HARNESS ONLY (`#[doc(hidden)]`): the installed app always
-/// uses the OS user directory; suites use this to run hermetically.
-#[doc(hidden)]
-pub fn set_user_data_dir_for_tests(dir: PathBuf) {
-    *USER_DATA_DIR_OVERRIDE.lock().expect("user dir lock") = Some(dir);
-}
-
-#[doc(hidden)]
-static USER_DATA_DIR_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-fn dirs_home() -> PathBuf {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// Optional model pack kinds and their install locations. Weights live in
@@ -227,17 +431,9 @@ impl PackKind {
     }
 }
 
-/// The preferred tracking pack resolution: UETrack-B when a verified pack
-/// is installed, otherwise UETrack-S (explicit low-resource fallback — the
-/// caller surfaces which variant actually runs). Returns the pack kind and
-/// its install directory.
+/// See [`UserDirs::preferred_tracking_pack`] (OS user directory).
 pub fn preferred_tracking_pack() -> Option<(PackKind, PathBuf)> {
-    [PackKind::TrackingBase, PackKind::Tracking]
-        .into_iter()
-        .find_map(|kind| {
-            let path = model_pack_dir(kind);
-            path.join("pack.toml").is_file().then_some((kind, path))
-        })
+    UserDirs::from_os().preferred_tracking_pack()
 }
 
 /// Whether a tracking pack of ANY variant is installed.
@@ -245,23 +441,11 @@ pub fn tracking_pack_installed() -> bool {
     preferred_tracking_pack().is_some()
 }
 
-/// Resolve a tracker variant choice against the installed packs. `Auto`
-/// prefers Base and falls back to an installed Small; an explicit choice
-/// with its pack missing returns None (the caller surfaces one explicit
-/// download/import request for the missing pack).
+/// See [`UserDirs::resolve_tracker_variant`] (OS user directory).
 pub fn resolve_tracker_variant(
     choice: crate::settings::TrackerVariantChoice,
 ) -> Option<blurcue_inference::tracking::TrackerVariant> {
-    use crate::settings::TrackerVariantChoice;
-    match choice {
-        TrackerVariantChoice::Auto => {
-            preferred_tracking_pack().and_then(|(kind, _)| kind.tracker_variant())
-        }
-        TrackerVariantChoice::Base => installed_model_pack(PackKind::TrackingBase)
-            .and_then(|_| PackKind::TrackingBase.tracker_variant()),
-        TrackerVariantChoice::Small => installed_model_pack(PackKind::Tracking)
-            .and_then(|_| PackKind::Tracking.tracker_variant()),
-    }
+    UserDirs::from_os().resolve_tracker_variant(choice)
 }
 
 /// The pack kind that provides a tracker variant.
@@ -272,43 +456,26 @@ pub fn pack_kind_for_variant(variant: blurcue_inference::tracking::TrackerVarian
     }
 }
 
-/// Install location of an optional model pack (`pack.toml` + artifacts).
+/// See [`UserDirs::model_pack_dir`] (OS user directory).
 pub fn model_pack_dir(kind: PackKind) -> PathBuf {
-    user_data_dir().join(kind.dir_name())
+    UserDirs::from_os().model_pack_dir(kind)
 }
 
-/// Pack dir when a pack.toml is actually present there.
+/// See [`UserDirs::installed_model_pack`] (OS user directory).
 pub fn installed_model_pack(kind: PackKind) -> Option<PathBuf> {
-    let dir = model_pack_dir(kind);
-    if dir.join("pack.toml").is_file() {
-        Some(dir)
-    } else {
-        None
-    }
+    UserDirs::from_os().installed_model_pack(kind)
 }
 
-/// Activate a VERIFIED pack by installing it into its managed location.
-pub fn activate_model_pack(src: &Path, kind: PackKind) -> Result<PathBuf, String> {
-    activate_model_pack_common(src, model_pack_dir(kind), kind.dir_name())
-}
-
-/// Shared verify→stage→re-verify→atomic-publish activation. Returns the
-/// installed path. Verification happens here, not in the caller's trust.
-pub fn activate_model_pack_common(src: &Path, dst: PathBuf, name: &str) -> Result<PathBuf, String> {
-    // Verify the source before copying anything.
-    let _manifest = blurcue_inference::model_pack::verify_pack(src).map_err(|e| e.to_string())?;
-    let (src_digest, _) =
-        blurcue_inference::model_pack::dir_digest(src).map_err(|e| e.to_string())?;
-
+/// Fresh, empty staging directory beside `dst` (same filesystem, so the
+/// final publish is an atomic rename).
+fn staging_dir_beside(dst: &Path, tag: &str) -> Result<PathBuf, ResourceError> {
     let parent = dst
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-
+    std::fs::create_dir_all(&parent).map_err(io_err(format!("create {}", parent.display())))?;
     let staging = parent.join(format!(
-        "{}.staging-{}-{}",
-        name,
+        "{tag}.staging-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -316,14 +483,29 @@ pub fn activate_model_pack_common(src: &Path, dst: PathBuf, name: &str) -> Resul
             .unwrap_or(0)
     ));
     let _ = std::fs::remove_dir_all(&staging);
-    copy_dir_recursive(src, &staging).map_err(|e| format!("stage pack: {e}"))?;
+    Ok(staging)
+}
+
+/// Shared verify→stage→re-verify→atomic-publish activation. Returns the
+/// installed path. Verification happens here, not in the caller's trust.
+pub fn activate_model_pack_common(
+    src: &Path,
+    dst: PathBuf,
+    name: &str,
+) -> Result<PathBuf, ResourceError> {
+    // Verify the source before copying anything.
+    let _manifest = blurcue_inference::model_pack::verify_pack(src)?;
+    let (src_digest, _) = blurcue_inference::model_pack::dir_digest(src)?;
+
+    let staging = staging_dir_beside(&dst, name)?;
+    copy_dir_recursive(src, &staging).map_err(io_err("stage pack"))?;
 
     // The staged copy must be byte-identical before publication.
     let (staged_digest, _) = blurcue_inference::model_pack::dir_digest(&staging)
-        .map_err(|e| format!("digest staged pack: {e}"))?;
+        .map_err(inference_err("digest staged pack"))?;
     if staged_digest != src_digest {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err("staged pack digest differs from source; aborting activation".into());
+        return Err(ResourceError::StagedDigestMismatch { what: "pack" });
     }
 
     publish_staged_dir(&staging, dst, name)
@@ -335,26 +517,30 @@ pub fn activate_model_pack_common(src: &Path, dst: PathBuf, name: &str) -> Resul
 /// directory is consumed (renamed away) on success. Used by pack import
 /// (after `verify_pack` + digest re-check) and by downloads (after the
 /// streamed bytes were digest-verified at receipt).
-pub fn publish_staged_dir(staging: &Path, dst: PathBuf, name: &str) -> Result<PathBuf, String> {
+pub fn publish_staged_dir(
+    staging: &Path,
+    dst: PathBuf,
+    name: &str,
+) -> Result<PathBuf, ResourceError> {
     let parent = dst
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    std::fs::create_dir_all(&parent).map_err(io_err(format!("create {}", parent.display())))?;
 
     // Rotate any existing installation aside, then publish.
     if dst.exists() {
         let old = parent.join(format!("{}.old-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&old);
-        std::fs::rename(&dst, &old).map_err(|e| format!("rotate old pack: {e}"))?;
+        std::fs::rename(&dst, &old).map_err(io_err("rotate old pack"))?;
         if let Err(e) = std::fs::rename(staging, &dst) {
             // Restore the old installation rather than leaving nothing.
             let _ = std::fs::rename(&old, &dst);
-            return Err(format!("publish pack: {e}"));
+            return Err(io_err("publish pack")(e));
         }
         let _ = std::fs::remove_dir_all(&old);
     } else {
-        std::fs::rename(staging, &dst).map_err(|e| format!("publish pack: {e}"))?;
+        std::fs::rename(staging, &dst).map_err(io_err("publish pack"))?;
     }
     Ok(dst)
 }
@@ -365,31 +551,26 @@ pub fn publish_staged_dir(staging: &Path, dst: PathBuf, name: &str) -> Result<Pa
 /// carry undeclared files beyond the optional LICENSE/NOTICE metadata.
 pub fn verify_detector_dir(
     dir: &Path,
-) -> Result<(blurcue_inference::DetectorManifest, String), String> {
+) -> Result<(blurcue_inference::DetectorManifest, String), ResourceError> {
     let manifest_path = dir.join("manifest.toml");
     if !manifest_path.is_file() {
-        return Err(format!(
-            "detector manifest {} is missing",
-            manifest_path.display()
-        ));
+        return Err(ResourceError::DetectorManifestMissing(manifest_path));
     }
     let manifest = blurcue_inference::DetectorManifest::load(&manifest_path)
-        .map_err(|e| format!("detector manifest: {e}"))?;
+        .map_err(inference_err("detector manifest"))?;
     let model_path = dir.join(&manifest.model.file);
     if !model_path.is_file() {
-        return Err(format!(
-            "interrupted detector install: model file {} is missing",
-            model_path.display()
-        ));
+        return Err(ResourceError::DetectorModelMissing(model_path));
     }
     blurcue_inference::model_pack::verify_file(&model_path, &manifest.model.sha256)
-        .map_err(|e| format!("detector model digest: {e}"))?;
+        .map_err(inference_err("detector model digest"))?;
 
     // Directory hygiene: everything present must be one of manifest, model
     // or the pack's own license/notices (same rule the pack verifier uses —
     // no stowaways).
-    for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
+    let read_ctx = || format!("read {}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(io_err(read_ctx()))? {
+        let entry = entry.map_err(io_err(read_ctx()))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name == "manifest.toml" || name == manifest.model.file {
@@ -398,94 +579,28 @@ pub fn verify_detector_dir(
         if name == "LICENSE" || name == "NOTICE.txt" {
             continue;
         }
-        return Err(format!(
-            "undeclared file {name:?} in detector directory {}",
-            dir.display()
-        ));
+        return Err(ResourceError::UndeclaredDetectorFile {
+            name: name.into_owned(),
+            dir: dir.to_path_buf(),
+        });
     }
     let sha = blurcue_inference::model_pack::file_sha256(&manifest_path)
-        .map_err(|e| format!("digest manifest: {e}"))?;
+        .map_err(inference_err("digest manifest"))?;
     Ok((manifest, sha))
 }
 
-/// Install a verified detector directory into the per-user model root
-/// (`models/detection`).
-pub fn install_detector_dir(src: &Path) -> Result<PathBuf, String> {
-    install_detector_dir_at(src, "models/detection")
-}
-
-/// Install a verified detector directory into `install_subdir` under the
-/// per-user model root (e.g. `models/detection`, `models/detection-medium`,
-/// `models/detection-nano`).
-pub fn install_detector_dir_at(src: &Path, install_subdir: &str) -> Result<PathBuf, String> {
-    verify_detector_dir(src)?;
-    let dst = user_data_dir().join(install_subdir);
-    let tag = install_subdir.replace('/', "-");
-    // Stage-copy + digest re-check, exactly like packs, then publish.
-    let (src_digest, _) = blurcue_inference::model_pack::dir_digest(src)
-        .map_err(|e| format!("digest detector dir: {e}"))?;
-    let parent = dst
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    let staging = parent.join(format!(
-        "{tag}.staging-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    let _ = std::fs::remove_dir_all(&staging);
-    copy_dir_recursive(src, &staging).map_err(|e| format!("stage detector: {e}"))?;
-    let (staged_digest, _) = blurcue_inference::model_pack::dir_digest(&staging)
-        .map_err(|e| format!("digest staged detector: {e}"))?;
-    if staged_digest != src_digest {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err("staged detector digest differs from source; aborting activation".into());
-    }
-    publish_staged_dir(&staging, dst, &tag)
-}
-
-/// The per-user installed detector directory (`models/detection` under the
-/// OS user directory). The installed app has NO bundled detector; this is
-/// where downloads and offline imports activate.
+/// See [`UserDirs::installed_detector_dir`] (OS user directory). The
+/// installed app has NO bundled detector; this is where downloads and
+/// offline imports activate.
 pub fn installed_detector_dir() -> PathBuf {
-    user_data_dir().join("models/detection")
+    UserDirs::from_os().installed_detector_dir()
 }
 
-/// The user-installed detector (model + manifest) inside `install_subdir`,
-/// when present.
-pub fn installed_detector_in_subdir(install_subdir: &str) -> Option<(PathBuf, PathBuf)> {
-    let dir = user_data_dir().join(install_subdir);
-    let manifest = dir.join("manifest.toml");
-    if manifest.is_file() {
-        if let Ok(m) = blurcue_inference::DetectorManifest::load(&manifest) {
-            let model = dir.join(&m.model.file);
-            if model.is_file() {
-                return Some((model, manifest));
-            }
-        }
-    }
-    None
-}
-
-/// The preferred user-installed detector (model + manifest), when present:
-/// checks Large (`models/detection`), then Medium (`models/detection-medium`),
-/// then Nano (`models/detection-nano`).
+/// See [`UserDirs::installed_detector`] (OS user directory).
 pub fn installed_detector() -> Option<(PathBuf, PathBuf)> {
-    [
-        "models/detection",
-        "models/detection-medium",
-        "models/detection-nano",
-    ]
-    .into_iter()
-    .find_map(installed_detector_in_subdir)
+    UserDirs::from_os().installed_detector()
 }
 
-/// Content fingerprint of an arbitrary file (media probe), for the relink
-/// dialog. Engine-side facade: the desktop never names blurcue-media.
 /// True when the video at `path` is HDR (PQ / HLG) and therefore tone
 /// mapped to SDR on decode. A missing or unreadable file is not HDR.
 pub fn source_is_hdr(path: &Path) -> bool {
@@ -495,10 +610,10 @@ pub fn source_is_hdr(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn probe_file_fingerprint(path: &Path) -> Result<String, String> {
-    blurcue_media::probe::fingerprint(path)
-        .map(|fp| fp.content)
-        .map_err(|e| e.to_string())
+/// Content fingerprint of an arbitrary file (media probe), for the relink
+/// dialog. Engine-side facade: the desktop never names blurcue-media.
+pub fn probe_file_fingerprint(path: &Path) -> Result<String, ResourceError> {
+    Ok(blurcue_media::probe::fingerprint(path)?.content)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -527,6 +642,54 @@ mod tests {
     #[test]
     fn user_data_dir_nonempty() {
         assert!(!user_data_dir().as_os_str().is_empty());
+        assert_eq!(UserDirs::from_os().root(), user_data_dir());
+    }
+
+    #[test]
+    fn explicit_user_dirs_resolve_everything_under_their_root() {
+        let root = std::env::temp_dir().join(format!("blurcue-userdirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = UserDirs::at(&root);
+        assert_eq!(dirs.settings_file(), root.join("settings.toml"));
+        assert_eq!(
+            dirs.model_pack_dir(PackKind::Segmentation),
+            root.join("segmentation-pack")
+        );
+        assert_eq!(dirs.installed_detector_dir(), root.join("models/detection"));
+        assert!(dirs.delivery_staging_dir().starts_with(&root));
+        // Nothing installed under a fresh root, whatever the OS dir holds.
+        assert!(dirs.installed_model_pack(PackKind::Segmentation).is_none());
+        assert!(dirs.preferred_tracking_pack().is_none());
+        assert!(dirs.installed_detector().is_none());
+        std::fs::create_dir_all(dirs.model_pack_dir(PackKind::Tracking)).unwrap();
+        std::fs::write(
+            dirs.model_pack_dir(PackKind::Tracking).join("pack.toml"),
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            dirs.preferred_tracking_pack(),
+            Some((PackKind::Tracking, root.join("tracking-pack")))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resource_errors_keep_their_user_facing_text() {
+        let missing = Path::new("/nonexistent/blurcue/detector");
+        let err = verify_detector_dir(missing).unwrap_err();
+        assert!(matches!(err, ResourceError::DetectorManifestMissing(_)));
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "detector manifest {} is missing",
+                missing.join("manifest.toml").display()
+            )
+        );
+        assert_eq!(
+            ResourceError::StagedDigestMismatch { what: "pack" }.to_string(),
+            "staged pack digest differs from source; aborting activation"
+        );
     }
 }
 

@@ -54,16 +54,18 @@ pub struct Capabilities {
     pub detection_only_possible: bool,
 }
 
-fn pack_capability(kind: crate::resources::PackKind) -> PackCapability {
-    let dir = crate::resources::installed_model_pack(kind);
+use crate::resources::UserDirs;
+
+fn pack_capability(dirs: &UserDirs, kind: crate::resources::PackKind) -> PackCapability {
+    let dir = dirs.installed_model_pack(kind);
     pack_capability_for(dir.as_deref(), kind.qualified_revision())
 }
 
 /// Tracking capability for the PREFERRED variant: UETrack-B when a verified
 /// pack is installed, otherwise UETrack-S. The report always describes what
 /// a job would actually open.
-fn preferred_tracking_capability() -> PackCapability {
-    match crate::resources::preferred_tracking_pack() {
+fn preferred_tracking_capability(dirs: &UserDirs) -> PackCapability {
+    match dirs.preferred_tracking_pack() {
         Some((kind, dir)) => pack_capability_for(Some(&dir), kind.qualified_revision()),
         None => PackCapability {
             available: false,
@@ -82,7 +84,9 @@ fn preferred_tracking_capability() -> PackCapability {
 /// is cached per pack directory and recomputed only when `pack.toml`'s
 /// (mtime, size) changes — which activation and imports always rewrite.
 /// The explicit verification path (`verify_pack_dir`) is unchanged and used
-/// at import/activation time.
+/// at import/activation time. Keyed on the absolute pack directory AND a
+/// content stamp, so distinct user roots (tests) never share an entry and a
+/// reused path with different contents recomputes.
 fn pack_capability_for(dir: Option<&std::path::Path>, qualified_revision: &str) -> PackCapability {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CachedPackCapability>>,
@@ -128,7 +132,7 @@ fn pack_capability_for(dir: Option<&std::path::Path>, qualified_revision: &str) 
         },
         Err(reason) => PackCapability {
             available: false,
-            unavailable_reason: Some(reason),
+            unavailable_reason: Some(reason.to_string()),
             pack_sha256: None,
             pack_revision: None,
             qualified_revision: qualified_revision.into(),
@@ -164,8 +168,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 impl Capabilities {
-    /// CPU box-mode capability baseline (no SAM, CPU detector).
-    pub fn cpu_box_mode(model_sha256: String) -> Self {
+    /// CPU box-mode capability baseline (no SAM, CPU detector), with pack
+    /// availability read from `dirs`.
+    pub fn cpu_box_mode(dirs: &UserDirs, model_sha256: String) -> Self {
         Self {
             detector: DetectorCapability {
                 requested: "cpu".into(),
@@ -174,8 +179,8 @@ impl Capabilities {
                 available: !model_sha256.is_empty(),
                 model_sha256,
             },
-            tracking: preferred_tracking_capability(),
-            segmentation: pack_capability(crate::resources::PackKind::Segmentation),
+            tracking: preferred_tracking_capability(dirs),
+            segmentation: pack_capability(dirs, crate::resources::PackKind::Segmentation),
             platform: PlatformInfo {
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
@@ -198,23 +203,46 @@ pub enum PreviewKind {
 /// providers through the inference layer, verifies the bundled detector
 /// digest (cached), and reports optional pack availability from the managed
 /// user-directory installs. Cheap after the first call.
-/// Cached detector digest entry: resolved path, mtime/size stamp, digest.
+/// Cached detector digest entry: resolved model path -> change stamp, digest.
 type DetectorShaCache =
-    std::collections::HashMap<std::path::PathBuf, ((u64, u64, u64), Option<String>)>;
+    std::collections::HashMap<std::path::PathBuf, (DetectorStamp, Option<String>)>;
 
+/// Model (mtime secs, mtime nanos, size) plus the FNV-1a of the paired
+/// manifest bytes. The manifest declares the model digest, so a reused path
+/// (e.g. a recycled temp root) holding a different detector changes the
+/// stamp even when the model's mtime/size happen to coincide.
+type DetectorStamp = (u64, u64, u64, Option<u64>);
+
+/// Digest of the detector `choice` resolves to under the OS user directory
+/// (see [`detector_sha256_for_choice_in`]).
 pub fn detector_sha256_for_choice(
+    choice: crate::settings::DetectorVariantChoice,
+) -> Option<String> {
+    detector_sha256_for_choice_in(&UserDirs::from_os(), choice)
+}
+
+/// Digest of the detector `choice` resolves to under `dirs` (cached per
+/// resolved path and change stamp).
+pub fn detector_sha256_for_choice_in(
+    dirs: &UserDirs,
     choice: crate::settings::DetectorVariantChoice,
 ) -> Option<String> {
     static MODEL_SHA: std::sync::OnceLock<std::sync::Mutex<DetectorShaCache>> =
         std::sync::OnceLock::new();
-    let (resolved, _) = crate::resources::resolve_detector_for_choice(choice)?;
+    let (resolved, manifest) = dirs.resolve_detector_for_choice(choice)?;
     let meta = std::fs::metadata(&resolved).ok()?;
     let mtime = meta
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
-    let stamp = (mtime.as_secs(), u64::from(mtime.subsec_nanos()), meta.len());
+    let manifest_stamp = std::fs::read(&manifest).ok().map(|b| fnv1a(&b));
+    let stamp = (
+        mtime.as_secs(),
+        u64::from(mtime.subsec_nanos()),
+        meta.len(),
+        manifest_stamp,
+    );
 
     let cache = MODEL_SHA.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = cache.lock().expect("model sha lock");
@@ -230,14 +258,27 @@ pub fn detector_sha256_for_choice(
 }
 
 pub fn report(requested: &str) -> Capabilities {
-    report_with_detector(requested, crate::settings::DetectorVariantChoice::Auto)
+    report_in(
+        &UserDirs::from_os(),
+        requested,
+        crate::settings::DetectorVariantChoice::Auto,
+    )
 }
 
 pub fn report_with_detector(
     requested: &str,
     detector_choice: crate::settings::DetectorVariantChoice,
 ) -> Capabilities {
-    let model_sha = detector_sha256_for_choice(detector_choice);
+    report_in(&UserDirs::from_os(), requested, detector_choice)
+}
+
+/// Capability report with packs and the installed detector read from `dirs`.
+pub fn report_in(
+    dirs: &UserDirs,
+    requested: &str,
+    detector_choice: crate::settings::DetectorVariantChoice,
+) -> Capabilities {
+    let model_sha = detector_sha256_for_choice_in(dirs, detector_choice);
 
     let devices = blurcue_inference::probe_devices();
     let accelerated_entry = devices.iter().find(|d| d.accelerated);
@@ -260,8 +301,8 @@ pub fn report_with_detector(
             available: model_sha.is_some(),
             model_sha256: model_sha.unwrap_or_else(|| "model-not-found".into()),
         },
-        tracking: preferred_tracking_capability(),
-        segmentation: pack_capability(crate::resources::PackKind::Segmentation),
+        tracking: preferred_tracking_capability(dirs),
+        segmentation: pack_capability(dirs, crate::resources::PackKind::Segmentation),
         platform: PlatformInfo {
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
@@ -272,10 +313,12 @@ pub fn report_with_detector(
 
 /// Verify a model pack directory: full digest verification via the inference
 /// layer, plus the canonical pack-root digest. Ok = (revision, pack sha256,
-/// declared file count, total bytes); Err = a user-presentable reason.
-pub fn verify_pack_dir(dir: &std::path::Path) -> Result<(String, String, usize, u64), String> {
-    let pack = blurcue_inference::model_pack::verify_pack(dir).map_err(|e| e.to_string())?;
-    let (sha, bytes) = blurcue_inference::model_pack::dir_digest(dir).map_err(|e| e.to_string())?;
+/// declared file count, total bytes); Err displays a user-presentable reason.
+pub fn verify_pack_dir(
+    dir: &std::path::Path,
+) -> Result<(String, String, usize, u64), crate::resources::ResourceError> {
+    let pack = blurcue_inference::model_pack::verify_pack(dir)?;
+    let (sha, bytes) = blurcue_inference::model_pack::dir_digest(dir)?;
     Ok((pack.revision, sha, pack.files.len(), bytes))
 }
 

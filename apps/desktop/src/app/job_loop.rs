@@ -299,154 +299,12 @@ impl BlurCueApp {
                     document_id,
                 });
             }
-            // Background box snap for a drawn keyframe: apply the tight
-            // bounds as ONE undoable edit to the SAME human keyframe when
-            // the pin still matches; an empty/failed snap keeps the drawn
-            // box. A late snap after another edit is dropped.
-            JobEventUi::SnapReady {
-                job: _,
-                document_id,
-                base_revision,
-                track,
-                frame,
-                tight,
-                inference_ms,
-                total_ms,
-            } => {
-                self.latency.snap.push((inference_ms, total_ms));
-                let pinned = self.result_pin_matches(&document_id, base_revision);
-                match (tight, pinned) {
-                    (Some(rect), true) => {
-                        self.commit_edit(
-                            EditCommand::SetObservationRect { track, frame, rect },
-                            "Box snapped",
-                        );
-                        self.toast(
-                            format!(
-                                "Box snapped to the detected object ({} ms). Undo restores your box",
-                                total_ms
-                            ),
-                            ToastKind::Info,
-                        );
-                    }
-                    (Some(_), false) => {
-                        log::info!("late snap dropped (document moved)");
-                    }
-                    (None, _) => { /* failure reported by the Terminal event */ }
-                }
-            }
-            // A tracking walk finished: commit the boxes as ONE
-            // revision-checked patch when the pin matches; otherwise the
-            // stale result is dropped (never resurrects a deleted track or
-            // overwrites a newer edit).
-            JobEventUi::WalkReady {
-                job: _,
-                document_id,
-                base_revision,
-                track,
-                seed,
-                boxes,
-                stop_text,
-                automatic,
-                span,
-                inference_ms,
-                total_ms,
-            } => {
-                self.latency.walk.push((inference_ms, total_ms));
-                self.updating_spans.retain(|(_, j, _)| *j != id);
-                log::info!(
-                    "[walk] receipt: {} box(es), stop '{}', inference {} ms, total {} ms",
-                    boxes.len(),
-                    stop_text.first().map(String::as_str).unwrap_or("?"),
-                    inference_ms,
-                    total_ms
-                );
-                // "Track both directions": HOLD this leg's result. Both legs
-                // started from the same base revision and nothing commits in
-                // between, so the pin stays valid until the combined patch.
-                let held_by_both = self
-                    .pending_both
-                    .as_ref()
-                    .map(|p| p.involves(id) && p.track == track)
-                    .unwrap_or(false);
-                if held_by_both {
-                    if !self.result_pin_matches(&document_id, base_revision) {
-                        // A newer edit invalidates BOTH legs: discard.
-                        self.pending_both = None;
-                        self.toast(
-                            "The tracking result was not applied: the document changed while it ran",
-                            ToastKind::Warn,
-                        );
-                        return;
-                    }
-                    if let Some(pending) = self.pending_both.as_mut() {
-                        let leg = if pending.fwd_job == id {
-                            &mut pending.fwd
-                        } else {
-                            &mut pending.bwd
-                        };
-                        *leg = Some(boxes.clone());
-                    }
-                    self.finish_track_both();
-                    return;
-                }
-                if !self.result_pin_matches(&document_id, base_revision) {
-                    log::warn!("[walk] dropped: pin no longer matches");
-                    if !automatic {
-                        self.toast(
-                            "The tracking result was not applied: the document changed while it ran",
-                            ToastKind::Warn,
-                        );
-                    }
-                    return;
-                }
-                if boxes.is_empty() {
-                    // A walk that confirmed nothing must never read as a
-                    // success: "No frames changed" plus the ACTUAL stop
-                    // reason. The seed frame was already a committed box,
-                    // so there is no revision move to report either.
-                    if !automatic {
-                        let reason = stop_text
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "no eligible frames".to_string());
-                        self.toast(format!("No frames changed: {reason}"), ToastKind::Info);
-                    } else {
-                        log::info!("span retrack wrote zero frames — {}", stop_text.join(" / "));
-                    }
-                    return;
-                }
-                let applied = self.commit_edit(
-                    EditCommand::ApplyTrackingPatch { track, seed, boxes },
-                    if automatic { "Span retracked" } else { "track" },
-                );
-                if applied.is_some() {
-                    // Edit-to-updated-span latency (edit commit → patch).
-                    let now = Instant::now();
-                    self.latency.pending_edits.retain(|(t, at)| {
-                        if *t == track {
-                            self.latency
-                                .edit_to_span
-                                .push((now - *at).as_millis() as u64);
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    if automatic {
-                        log::info!(
-                            "span retrack applied: {}, {} ms inference",
-                            stop_text.join(" / "),
-                            inference_ms
-                        );
-                    } else {
-                        for text in &stop_text {
-                            self.toast(format!("Tracked: {text}"), ToastKind::Info);
-                        }
-                    }
-                }
-                let _ = span;
-            }
+            // Engine-internal raw editor results never surface here.
+            JobEventUi::EditorRaw(_) => {}
+            // A snap / walk / retrack / both-direction run settled in the
+            // engine (pin-checked and, when current, committed as one
+            // undoable edit): present it.
+            JobEventUi::EditorResult { result, .. } => self.present_editor_result(id, result),
             // Refine-to-mask probe: open the explicit preview; nothing is
             // applied until the user accepts.
             JobEventUi::MaskReady {
@@ -486,61 +344,6 @@ impl BlurCueApp {
                 if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                     job.finished = Some(outcome.clone());
                     job.finished_at = Some(Instant::now());
-                }
-                // "Track both directions" is ONE operation for its whole
-                // lifecycle. Natural completion of a leg (Completed outcome;
-                // its WalkReady already buffered or empty by rule) lets the
-                // other side finish. But a CANCELLED or FAILED leg discards
-                // the WHOLE operation — including a leg that already
-                // finished: uncommitted results never land alone.
-                if self
-                    .pending_both
-                    .as_ref()
-                    .map(|p| p.involves(id))
-                    .unwrap_or(false)
-                {
-                    match outcome {
-                        JobOutcomeUi::Completed(_) => {
-                            if let Some(pending) = self.pending_both.as_mut() {
-                                let leg = if pending.fwd_job == id {
-                                    &mut pending.fwd
-                                } else {
-                                    &mut pending.bwd
-                                };
-                                if leg.is_none() {
-                                    *leg = Some(Vec::new());
-                                }
-                            }
-                            self.finish_track_both();
-                        }
-                        JobOutcomeUi::Cancelled | JobOutcomeUi::Failed(_) => {
-                            // Cancel the sibling leg too and drop every held
-                            // result — the operator asked to stop, and a
-                            // half-applied bidirectional result would be
-                            // exactly the ambiguity the operation exists to
-                            // avoid.
-                            let other = self.pending_both.as_ref().map(|p| {
-                                if p.fwd_job == id {
-                                    p.bwd_job
-                                } else {
-                                    p.fwd_job
-                                }
-                            });
-                            if let Some(other) = other {
-                                self.bridge.cancel_job(other);
-                                if let Some(rec) = self
-                                    .jobs
-                                    .iter_mut()
-                                    .find(|j| j.id == other && j.finished.is_none())
-                                {
-                                    rec.finished = Some(JobOutcomeUi::Cancelled);
-                                    rec.finished_at = Some(Instant::now());
-                                }
-                            }
-                            self.pending_both = None;
-                            self.toast("Tracking cancelled. Nothing was applied", ToastKind::Warn);
-                        }
-                    }
                 }
                 let was_analysis = kind == Some(JobKindUi::Analyze);
                 // A snap job that failed keeps the drawn box (the drawn box
@@ -895,7 +698,7 @@ impl BlurCueApp {
         // Derive the requirement from the job configuration: automatic
         // annotation needs the detector AND the tracking pack.
         let caps = self.bridge.capabilities();
-        let det_variant = self.bridge.settings().detector.variant;
+        let det_variant = self.bridge.settings().engine.detector.variant;
         let missing = Self::missing_packs_for_session_with_detector(
             &caps,
             true,
@@ -1492,10 +1295,7 @@ impl BlurCueApp {
         rect: NormalizedRect,
         request: blurcue_engine::runtime::WalkRequestUi,
     ) {
-        match self
-            .bridge
-            .start_track_walk(track, seed, rect, request, false)
-        {
+        match self.bridge.start_track_walk(track, seed, rect, request) {
             Ok(job) => {
                 self.known_jobs.insert(job);
                 self.jobs.push(JobRecord {
@@ -1621,7 +1421,6 @@ impl BlurCueApp {
         // Per-document overlays and flows do not survive a document switch.
         self.propagate.open = false;
         self.propagate_anchor = None;
-        self.pending_both = None;
         self.dock = DockState {
             until_loss: true,
             ..DockState::default()
@@ -1634,8 +1433,8 @@ impl BlurCueApp {
         // saved values seed each new session; the rail toggles remain the
         // live overrides for the rest of it.
         let saved = self.bridge.settings();
-        self.show_overlays = saved.editor.show_review_overlays;
-        self.auto_snap = saved.editor.snap_new_boxes;
+        self.show_overlays = saved.engine.render.review_overlays_default;
+        self.auto_snap = saved.preferences.snap_new_boxes;
         // Keyframe-editor state is per-document: previews, updating ranges,
         // supersede markers and latency samples reset; in-flight jobs are
         // cancelled (their results are document-pinned and would be dropped

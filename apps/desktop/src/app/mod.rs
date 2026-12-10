@@ -41,7 +41,7 @@ use crate::ui::topbar::{self, SaveState, TopBarAction, TopBarData};
 use crate::ui::transport::{TransportAction, TransportData, show as show_transport};
 use blurcue_engine::runtime::{
     BridgeError, DirectExportUi, EditAck, ImageKind, JobEventUi, JobKindUi, JobOutcomeUi,
-    ProjectInfo, ReviewedExportUi, SettingsUi, frame_key_at,
+    ProjectInfo, ReviewedExportUi, UserSettings, frame_key_at,
 };
 
 mod dialogs;
@@ -135,13 +135,6 @@ pub struct BlurCueApp {
     propagate: PropagateDialogState,
     /// Anchor frame the dialog was opened from (frozen at open time).
     propagate_anchor: Option<u32>,
-    /// "Track both directions" (the approved interaction): both walks run
-    /// from the same seed and base revision; their results are HELD until
-    /// both legs settle and then applied as ONE undoable
-    /// ApplyTrackingPatch. A leg that stops early (loss, boundary) or is
-    /// cancelled still lets the other side commit.
-    pending_both: Option<PendingBothWalks>,
-
     // ---- keyframe editor ------------------------------------------------------------
     /// Explicit refine-to-mask preview awaiting acceptance (None = none).
     mask_preview: Option<MaskPreviewState>,
@@ -207,7 +200,7 @@ pub struct BlurCueApp {
     /// leaks into the editor under a dialog.
     dialog_stack: Vec<(OwnedDialog, Option<egui::Id>)>,
     /// Cached mirror of the bridge settings (export defaults read this).
-    model_settings: SettingsUi,
+    model_settings: UserSettings,
     /// Cached engine capabilities (filesystem + ORT provider probe), refreshed
     /// on startup, settings save, pack import, and pack install instead of
     /// probing disk/FFI multiple times every 16 ms UI frame.
@@ -290,28 +283,6 @@ impl LatencyLog {
     /// Reset everything (project switch).
     fn clear(&mut self) {
         *self = Self::default();
-    }
-}
-
-/// Held results of the two "Track both directions" legs until both settle.
-struct PendingBothWalks {
-    track: TrackId,
-    seed: blurcue_domain::FrameIndex,
-    fwd_job: u64,
-    bwd_job: u64,
-    fwd: Option<Vec<blurcue_domain::TrackingPatchBox>>,
-    bwd: Option<Vec<blurcue_domain::TrackingPatchBox>>,
-}
-
-impl PendingBothWalks {
-    /// Both legs reported (settled: result, empty, or cancelled).
-    fn settled(&self) -> bool {
-        self.fwd.is_some() && self.bwd.is_some()
-    }
-
-    /// One record per leg row in the strip: the aggregate covers both.
-    fn involves(&self, job: u64) -> bool {
-        self.fwd_job == job || self.bwd_job == job
     }
 }
 
@@ -425,7 +396,7 @@ impl BlurCueApp {
             hidden: Vec::new(),
             // Overlays-on-open default from the saved settings (applied per
             // document in reset_view_state as well).
-            show_overlays: model_settings.editor.show_review_overlays,
+            show_overlays: model_settings.engine.render.review_overlays_default,
             show_all_labels: false,
             draw_class: ClassId(1), // face
             dock: DockState {
@@ -437,10 +408,9 @@ impl BlurCueApp {
             timeline: TimelineState::default(),
             propagate: PropagateDialogState::default(),
             propagate_anchor: None,
-            pending_both: None,
             mask_preview: None,
             overlay_preview: None,
-            auto_snap: model_settings.editor.snap_new_boxes,
+            auto_snap: model_settings.preferences.snap_new_boxes,
             updating_spans: Vec::new(),
             keyframes: Vec::new(),
             latency: LatencyLog::default(),
@@ -477,6 +447,14 @@ impl BlurCueApp {
         // Opening the demo/mock document eagerly gives an immediately usable
         // window when the bridge starts with a document already open.
         app.refresh();
+        // A saved settings file that does not parse is shown, never
+        // silently replaced (it stays on disk until the next Save).
+        if let Some(err) = app.bridge.take_settings_load_error() {
+            app.toast(
+                format!("Saved settings could not be read; using defaults. {err}"),
+                ToastKind::Error,
+            );
+        }
         app
     }
 
@@ -825,6 +803,14 @@ impl BlurCueApp {
                 None
             }
         }
+    }
+
+    /// Bookkeeping after the ENGINE committed a job result (snap, walk,
+    /// both-direction run): autosave mark, cache refresh, the edit toast.
+    pub(super) fn after_engine_commit(&mut self, describe: &str) {
+        self.autosave = Some(AutosaveMark { at: Instant::now() });
+        self.refresh();
+        self.toast(describe.to_owned(), ToastKind::Info);
     }
 
     /// Post-commit follow-ups for THE one edit funnel. Every commit path —
@@ -1282,25 +1268,6 @@ pub fn default_export_route(analysis_generation: u64) -> crate::ui::export::Expo
     }
 }
 
-/// Merge the settled legs of "Track both directions" into ONE patch:
-/// per-frame dedup (both walks report the seed frame) ordered by frame.
-/// A cancelled/empty leg contributes nothing; the other side still lands.
-pub fn combine_both_directions(
-    backward: &[blurcue_domain::TrackingPatchBox],
-    forward: &[blurcue_domain::TrackingPatchBox],
-) -> Vec<blurcue_domain::TrackingPatchBox> {
-    let mut merged: Vec<blurcue_domain::TrackingPatchBox> =
-        Vec::with_capacity(backward.len() + forward.len());
-    for b in backward.iter().chain(forward.iter()) {
-        if merged.iter().any(|m| m.frame == b.frame) {
-            continue;
-        }
-        merged.push(b.clone());
-    }
-    merged.sort_by_key(|b| b.frame.0);
-    merged
-}
-
 /// Nearest observation frame to `target`: the exact frame, else the closest
 /// observation below it, else the closest above.
 pub fn nearest_obs_frame(observations: &[Observation], target: u32) -> Option<u32> {
@@ -1347,31 +1314,6 @@ mod tests {
         }
     }
 
-    fn patch_box(frame: u32) -> blurcue_domain::TrackingPatchBox {
-        blurcue_domain::TrackingPatchBox {
-            frame: FrameIndex(frame),
-            rect: NormalizedRect::new(0.1, 0.1, 0.2, 0.2).expect("rect"),
-            confidence: 0.9,
-        }
-    }
-
-    #[test]
-    fn both_directions_combine_orders_and_dedups_the_seed() {
-        let bwd = vec![patch_box(9), patch_box(10)];
-        let fwd = vec![patch_box(10), patch_box(11)];
-        let merged = combine_both_directions(&bwd, &fwd);
-        let frames: Vec<u32> = merged.iter().map(|b| b.frame.0).collect();
-        assert_eq!(frames, vec![9, 10, 11], "ordered, seed frame once");
-    }
-
-    #[test]
-    fn both_directions_cancelled_leg_contributes_nothing() {
-        let fwd = vec![patch_box(10), patch_box(11)];
-        let merged = combine_both_directions(&[], &fwd);
-        assert_eq!(merged.len(), 2, "the other side still lands");
-        assert!(combine_both_directions(&[], &[]).is_empty());
-    }
-
     #[test]
     fn export_route_defaults_to_the_reviewed_result_after_analysis() {
         use crate::ui::export::ExportMode;
@@ -1382,25 +1324,6 @@ mod tests {
         assert_eq!(default_export_route(0), ExportMode::Direct);
         assert_eq!(default_export_route(1), ExportMode::Reviewed);
         assert_eq!(default_export_route(7), ExportMode::Reviewed);
-    }
-
-    #[test]
-    fn pending_both_settles_only_when_every_leg_reported() {
-        let pending = PendingBothWalks {
-            track: TrackId(1),
-            seed: FrameIndex(10),
-            fwd_job: 1,
-            bwd_job: 2,
-            fwd: None,
-            bwd: None,
-        };
-        assert!(!pending.settled(), "no leg reported yet");
-        let mut pending = pending;
-        pending.fwd = Some(Vec::new()); // forward settled (empty/cancelled)
-        assert!(!pending.settled());
-        pending.bwd = Some(vec![patch_box(9)]);
-        assert!(pending.settled(), "both legs reported");
-        assert!(pending.involves(1) && pending.involves(2) && !pending.involves(3));
     }
 
     #[test]

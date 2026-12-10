@@ -45,7 +45,6 @@ use crate::pipeline::analyze as staged_pipeline;
 use crate::pipeline::direct::{DirectExportOptions, run_direct_export};
 use crate::pipeline::render::{RenderOptions, run_reviewed_export};
 use crate::pipeline::{CancelFlag, PipelineTrace};
-use crate::settings::{RenderSettings, Settings};
 use blurcue_domain::{
     ClassMap, EditCommand, FrameIndex, FrameKey, MediaTime, NormalizedRect, Observation,
     RevisionId, SourceId, Suppression, Track, TrackId,
@@ -333,10 +332,22 @@ pub struct EngineRuntime {
     analysis_jobs: BTreeMap<u64, AnalysisJobState>,
     jobs: BTreeMap<u64, RealJob>,
     next_job_id: u64,
-    settings: SettingsUi,
+    settings: UserSettings,
+    /// Why the saved settings could not be loaded at startup (drained once
+    /// by the UI and shown; never a silent fallback).
+    settings_load_error: Option<String>,
     /// Model delivery service (download / import / atomic activation) over
     /// the embedded signed catalog. Created lazily on first use.
     delivery: Option<std::sync::Arc<crate::download::DeliveryService>>,
+    /// In-flight editor jobs (snaps, walks, both-direction runs) with their
+    /// pins; settles their results into the open document.
+    editor_results: crate::session::EditorResults,
+    /// Events queued behind an editor outcome (the job's Terminal), drained
+    /// first by `poll_job_event`.
+    editor_outbox: std::collections::VecDeque<(u64, JobEventUi)>,
+    /// Per-user root for settings, model delivery/import and the capability
+    /// report (`UserDirs::from_os()` in the app; a temp root in tests).
+    user_dirs: crate::resources::UserDirs,
 }
 
 /// Live atomic progress source sampled directly on `poll_job_event` (no
@@ -366,21 +377,22 @@ impl ProgressSource {
     fn sample(&self) -> (u64, Option<u64>, Option<String>) {
         match self {
             ProgressSource::DecodeTrace { trace, total } => {
-                (trace.decode_deliveries(), *total, None)
+                (trace.progress().frames_decoded(), *total, None)
             }
             ProgressSource::AnalysisTrace { trace, total } => {
-                let forward_over = trace.eof_seen.load(Ordering::SeqCst)
-                    || (*total > 0 && trace.analysis_completions() >= *total);
+                let progress = trace.progress();
+                let forward_over =
+                    progress.forward_done() || (*total > 0 && progress.frames_analyzed() >= *total);
                 if forward_over {
-                    let backfill_total = trace.backfill_tracks_total.load(Ordering::SeqCst);
+                    let (backfill_done, backfill_total) = progress.backfill_tracks();
                     (
-                        trace.backfill_tracks_done.load(Ordering::SeqCst),
+                        backfill_done,
                         (backfill_total > 0).then_some(backfill_total),
                         Some("Backfilling tracks".to_string()),
                     )
                 } else {
                     (
-                        trace.analysis_completions(),
+                        progress.frames_analyzed(),
                         (*total > 0).then_some(*total),
                         None,
                     )
@@ -427,49 +439,55 @@ impl RealJob {
     }
 }
 
-/// App settings file: JSON at the user data dir (same root the model packs
-/// live under). Written atomically (temp file + rename) so a crash between
-/// writes can never leave a truncated file behind.
-fn settings_file_path() -> std::path::PathBuf {
-    crate::resources::user_data_dir().join("settings.json")
+/// The user settings file (`settings.toml` under the user data dir, the
+/// same file the CLI reads). Resolution order: `crate::settings` module docs.
+fn settings_file_path(dirs: &crate::resources::UserDirs) -> std::path::PathBuf {
+    dirs.settings_file()
 }
 
-fn load_saved_settings() -> SettingsUi {
-    let path = settings_file_path();
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => return SettingsUi::default(), // no file yet: first launch
-    };
-    match serde_json::from_slice::<SettingsUi>(&bytes) {
-        Ok(s) => s,
+/// Resolve the saved settings. A user file that exists but does not parse
+/// is reported (the second value) and left untouched on disk; the app then
+/// runs on the installed defaults until the user saves new settings.
+fn load_saved_settings(dirs: &crate::resources::UserDirs) -> (UserSettings, Option<String>) {
+    match UserSettings::resolve(dirs.root()) {
+        Ok(s) => (s, None),
         Err(err) => {
-            log::warn!("saved settings unreadable ({err}); using defaults");
-            SettingsUi::default()
+            log::error!("saved settings unreadable ({err}); using installed defaults");
+            let installed = UserSettings::resolve_installed()
+                .expect("installed desktop.toml must parse (broken installation)");
+            (installed, Some(err.to_string()))
         }
     }
 }
 
-fn persist_settings(settings: &SettingsUi) -> std::io::Result<()> {
-    let path = settings_file_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(&tmp, &path)
+fn persist_settings(
+    dirs: &crate::resources::UserDirs,
+    settings: &UserSettings,
+) -> std::io::Result<()> {
+    settings.save(&settings_file_path(dirs))
 }
 
 impl EngineRuntime {
     pub fn new() -> Self {
+        Self::with_user_dirs(crate::resources::UserDirs::from_os())
+    }
+
+    /// Runtime whose settings, model delivery/import and capability report
+    /// live under `user_dirs` (tests pass a temp root; no global state).
+    pub fn with_user_dirs(user_dirs: crate::resources::UserDirs) -> Self {
         let (img_tx, img_rx) = mpsc::channel();
         // Warm the capability cache off-thread: the first report verifies the
         // installed packs (hundreds of MB) and must not stall the first frame.
-        std::thread::spawn(|| {
-            let _ = crate::capabilities::report("auto");
+        let warm_dirs = user_dirs.clone();
+        std::thread::spawn(move || {
+            let _ = crate::capabilities::report_in(
+                &warm_dirs,
+                "auto",
+                crate::settings::DetectorVariantChoice::Auto,
+            );
         });
         // Saved app defaults survive restarts (persisted on every Save).
-        let settings = load_saved_settings();
+        let (settings, settings_load_error) = load_saved_settings(&user_dirs);
         let shared_frames = crate::frame_share::RecentRawFrame::default();
         Self {
             session: None,
@@ -493,7 +511,11 @@ impl EngineRuntime {
             jobs: BTreeMap::new(),
             next_job_id: 0,
             settings,
+            settings_load_error,
             delivery: None,
+            editor_results: crate::session::EditorResults::default(),
+            editor_outbox: std::collections::VecDeque::new(),
+            user_dirs,
         }
     }
 
@@ -540,7 +562,7 @@ impl EngineRuntime {
         let Some(path) = self.info.as_ref().map(|i| i.path.clone()) else {
             return;
         };
-        let settings = settings_to_engine(&self.settings);
+        let settings = self.settings.engine.clone();
         self.shared_frames.clear();
         match crate::preview::PreviewSession::open(&path, settings.clone()) {
             Ok(mut preview) => {
@@ -798,6 +820,11 @@ fn map_engine_err(err: EngineError) -> BridgeError {
         EngineError::Cancelled => BridgeError::Cancelled,
         EngineError::Job(m) => BridgeError::Job(m),
         EngineError::Config(m) => BridgeError::Job(m),
+        EngineError::WorkerGone(m) => BridgeError::Job(m.to_owned()),
+        e @ (EngineError::Resource(_)
+        | EngineError::Catalog(_)
+        | EngineError::Delivery(_)
+        | EngineError::PackImport(_)) => BridgeError::Job(e.to_string()),
         EngineError::Media(m) => BridgeError::Media(m.to_string()),
         EngineError::Io(e) => BridgeError::Io(e.to_string()),
         EngineError::Project(p) => BridgeError::Project(p.to_string()),
@@ -845,38 +872,6 @@ fn receipt_to_ui(receipt: crate::jobs::JobReceipt) -> JobReceiptUi {
         job_tag: receipt.job_tag,
         detector_schedule: receipt.detector_schedule,
         project_label: None,
-    }
-}
-
-/// Map the UI settings onto the engine's full settings struct. Jobs freeze
-/// this conversion at submission.
-fn settings_to_engine(s: &SettingsUi) -> Settings {
-    Settings {
-        detector: crate::settings::DetectorSettings {
-            high_score_threshold: s.detector.high_score_threshold,
-            low_score_threshold: s.detector.low_score_threshold,
-            selected_classes: s.detector.selected_classes.clone(),
-            view_schedule: s.detector.view_schedule(),
-            merge_iou: s.detector.merge_iou,
-            box_margin: s.detector.box_margin,
-            variant: s.detector.variant,
-            roi_zoom_refine: s.detector.roi_zoom_refine,
-            max_batch_size: s.detector.max_batch_size.max(1),
-            ..Settings::default().detector
-        },
-        tracking: s.tracking.clone(),
-        recovery: s.recovery.clone(),
-        masks: crate::settings::MaskSettings {
-            enabled: s.masks_enabled,
-        },
-        render: RenderSettings {
-            effect: s.render.effect,
-            shape: s.render.shape,
-            blur_radius_px: s.render.blur_radius_px,
-            pixelate_block_px: s.render.pixelate_block_px,
-            review_overlays_default: s.editor.show_review_overlays,
-        },
-        export: s.export.clone(),
     }
 }
 
@@ -1115,7 +1110,7 @@ impl EngineRuntime {
     }
 
     pub fn probe_fingerprint(&self, path: &Path) -> BridgeResult<String> {
-        crate::resources::probe_file_fingerprint(path).map_err(BridgeError::Job)
+        crate::resources::probe_file_fingerprint(path).map_err(|e| BridgeError::Job(e.to_string()))
     }
 
     pub fn relink_source(
@@ -1209,7 +1204,8 @@ impl EngineRuntime {
         let pack = catalog
             .pack(pack_id)
             .ok_or_else(|| BridgeError::Job(format!("catalog has no pack {pack_id:?}")))?;
-        crate::download::import_pack_dir(dir, pack).map_err(BridgeError::Job)?;
+        crate::download::import_pack_dir(&self.user_dirs, dir, pack)
+            .map_err(|e| BridgeError::Job(e.to_string()))?;
         self.workers.reset();
         Ok(self.capabilities())
     }
@@ -1270,7 +1266,7 @@ impl EngineRuntime {
             tag,
             kind,
             key,
-            settings: settings_to_engine(&self.settings),
+            settings: self.settings.engine.clone(),
             head,
             document_id,
         };
@@ -1300,22 +1296,15 @@ impl EngineRuntime {
             } else {
                 None
             },
-            settings: settings_to_engine(&opts.settings),
+            settings: opts.settings.clone(),
             // The engine re-exports DeviceChoice, so the UI device picker
             // maps straight through (auto picks the best available
             // accelerator; cpu forces CPU box mode).
-            detector_device: match opts.device {
-                self::types::DeviceChoiceUi::Auto => crate::DeviceChoice::Auto,
-                self::types::DeviceChoiceUi::Cpu => crate::DeviceChoice::Cpu,
-            },
+            detector_device: opts.device.device_choice(),
             caps: Default::default(),
             // The Complete mode's backward pass honors the SAME saved
             // reverse-pass policy Auto-annotate does (frozen at job start).
-            backfill: crate::pipeline::backfill::BackfillOptions {
-                enabled: opts.settings.backfill.enabled,
-                max_frames_per_track: opts.settings.backfill.max_frames_per_track,
-                min_seed_side_px: opts.settings.backfill.min_seed_side_px as f32,
-            },
+            backfill: opts.settings.backfill.options(),
         };
 
         let id = self.allocate_job();
@@ -1356,7 +1345,7 @@ impl EngineRuntime {
         let engine_opts = RenderOptions {
             project_path: opts.project_path.clone(),
             output_video: opts.output_video.clone(),
-            settings: settings_to_engine(&opts.settings),
+            settings: opts.settings.clone(),
             caps: Default::default(),
         };
         let id = self.allocate_job();
@@ -1503,22 +1492,15 @@ impl EngineRuntime {
         let opts = staged_pipeline::StagedAnalysisOptions {
             project_path: info.path.clone(),
             base_revision: base,
-            settings: settings_to_engine(&self.settings),
+            settings: self.settings.engine.clone(),
             // The requested device from Settings (Automatic settles for the
             // measured-best provider; CPU forces CPU box mode).
-            detector_device: match self.settings.device {
-                self::types::DeviceChoiceUi::Auto => crate::DeviceChoice::Auto,
-                self::types::DeviceChoiceUi::Cpu => crate::DeviceChoice::Cpu,
-            },
+            detector_device: self.settings.preferences.device.device_choice(),
             caps: Default::default(),
             // The saved offline-reverse policy (on by default: forward pass +
             // backward backfill in one job). Manual editing and per-job
             // opt-outs stay.
-            backfill: crate::pipeline::backfill::BackfillOptions {
-                enabled: self.settings.backfill.enabled,
-                max_frames_per_track: self.settings.backfill.max_frames_per_track,
-                min_seed_side_px: self.settings.backfill.min_seed_side_px as f32,
-            },
+            backfill: self.settings.engine.backfill.options(),
         };
         let id = self.allocate_job();
         self.analysis_jobs
@@ -1589,23 +1571,107 @@ impl EngineRuntime {
     }
 
     /// Tracker-driven walk on the warm track worker (UETrack-S pack
-    /// required). The walk never writes the document: the accepted boxes
-    /// come back as one `WalkReady` pinned to (document, track, seed frame,
-    /// base revision) and the UI commits them as one revision-checked patch.
-    /// A `SpanRetrack` request runs both directions on the worker and merges
-    /// the boxes into a single patch.
+    /// required), pinned to (document, head revision) at submission. When
+    /// the result arrives, `poll_job_event` drops it if the pin no longer
+    /// matches, otherwise commits the boxes as ONE undoable
+    /// `ApplyTrackingPatch`, and surfaces [`JobEventUi::EditorResult`].
+    /// A `SpanRetrack` request (the automatic post-edit retrack) runs both
+    /// directions on the worker and merges the boxes into a single patch.
     pub fn start_track_walk(
         &mut self,
         track: TrackId,
         seed_frame: FrameIndex,
         seed_rect: NormalizedRect,
         request: WalkRequestUi,
-        automatic: bool,
     ) -> BridgeResult<u64> {
+        let automatic = matches!(request, WalkRequestUi::SpanRetrack);
+        let (job, pin) = self.spawn_track_walk(track, seed_frame, seed_rect, request)?;
+        self.editor_results.register_walk(
+            job,
+            pin,
+            track,
+            FrameKey::new(SINGLE_SOURCE, seed_frame),
+            automatic,
+        );
+        Ok(job)
+    }
+
+    /// "Track both directions": ONE call starting both walks from the same
+    /// box, frame and base revision. The engine holds the legs until both
+    /// settled and commits them as ONE undoable patch (surfaced as one
+    /// [`JobEventUi::EditorResult`] on the leg that settles last). A
+    /// cancelled or failed leg discards the whole run; cancelling either leg
+    /// through [`Self::cancel_job`] cancels both. Fails while another
+    /// both-direction run is pending (see [`Self::pending_both_directions`]).
+    pub fn start_track_both(
+        &mut self,
+        track: TrackId,
+        seed_frame: FrameIndex,
+        seed_rect: NormalizedRect,
+        max_forward: u32,
+        max_backward: u32,
+    ) -> BridgeResult<crate::session::BothDirectionsJobs> {
+        self.editor_results
+            .ensure_both_idle()
+            .map_err(|e| BridgeError::Job(e.to_string()))?;
+        let forward = self.spawn_track_walk(
+            track,
+            seed_frame,
+            seed_rect,
+            WalkRequestUi::Forward {
+                max_frames: max_forward,
+                until_loss: false,
+            },
+        )?;
+        let backward = match self.spawn_track_walk(
+            track,
+            seed_frame,
+            seed_rect,
+            WalkRequestUi::Backward {
+                max_frames: max_backward,
+                until_loss: false,
+            },
+        ) {
+            Ok(leg) => leg,
+            Err(e) => {
+                // No half-run ever commits alone.
+                self.cancel_job(forward.0);
+                return Err(e);
+            }
+        };
+        let jobs = crate::session::BothDirectionsJobs {
+            forward: forward.0,
+            backward: backward.0,
+        };
+        self.editor_results
+            .register_both(
+                jobs,
+                forward.1,
+                track,
+                FrameKey::new(SINGLE_SOURCE, seed_frame),
+            )
+            .map_err(|e| BridgeError::Job(e.to_string()))?;
+        Ok(jobs)
+    }
+
+    /// The pending "Track both directions" run, if any (its two leg jobs).
+    pub fn pending_both_directions(&self) -> Option<crate::session::BothDirectionsJobs> {
+        self.editor_results.pending_both()
+    }
+
+    /// Spawn one walk job (unregistered); returns the job and its pin.
+    fn spawn_track_walk(
+        &mut self,
+        track: TrackId,
+        seed_frame: FrameIndex,
+        seed_rect: NormalizedRect,
+        request: WalkRequestUi,
+    ) -> BridgeResult<(u64, crate::session::ResultPin)> {
         use crate::pipeline::retrack as walk;
+        let automatic = matches!(request, WalkRequestUi::SpanRetrack);
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
-        let base = self.session()?.head_revision().map_err(map_engine_err)?;
-        let document_id = info.document_id.clone();
+        let pin = crate::session::ResultPin::of(self.session()?).map_err(map_engine_err)?;
+        let base = pin.base;
         // Single SQL pass for tracks + other-track observations (avoids N+1 queries).
         let (target_class, target_end_frame, target_obs, target_suppressions, others) = {
             let session = self.session()?;
@@ -1613,7 +1679,7 @@ impl EngineRuntime {
             let target = all_tracks
                 .iter()
                 .find(|t| t.id == track)
-                .ok_or(BridgeError::NoProject)?;
+                .ok_or(BridgeError::UnknownTrack(track))?;
             let class_by_track: std::collections::HashMap<TrackId, blurcue_domain::ClassId> =
                 all_tracks.iter().map(|t| (t.id, t.class)).collect();
 
@@ -1680,14 +1746,11 @@ impl EngineRuntime {
                 track.0, seed_frame.0
             )));
         }
-        let span = walk::recompute_span(&snapshot, seed_frame);
         // The automatic retrack never extends into unseen video: each side
         // is capped by the tracked extent (existing rows) within the span.
         // Explicit user walks keep the span bounds only.
         let retrack_frames = walk::span_retrack_frames(&snapshot, seed_frame);
-        let policy = crate::tracking::RecoveryPolicy::from_settings(
-            &settings_to_engine(&self.settings).recovery,
-        );
+        let policy = crate::tracking::RecoveryPolicy::from_settings(&self.settings.engine.recovery);
         let presentation_times = self
             .session()?
             .presentation_times(SINGLE_SOURCE)
@@ -1717,21 +1780,6 @@ impl EngineRuntime {
         let tx = self.jobs[&id].tx.clone();
         let workers = self.workers.clone();
         let max_span = crate::tracking::recovery::PROPAGATION_MAX_SPAN;
-        // The updating range the UI marks on the timeline while pending.
-        let span_marked = match request {
-            WalkRequestUi::SpanRetrack => (
-                seed_frame.0.saturating_sub(retrack_frames.1),
-                seed_frame.0.saturating_add(retrack_frames.0),
-            ),
-            WalkRequestUi::Forward { max_frames, .. } => (
-                (seed_frame.0 + 1).min(span.1),
-                (seed_frame.0.saturating_add(max_frames)).min(span.1),
-            ),
-            WalkRequestUi::Backward { max_frames, .. } => (
-                seed_frame.0.saturating_sub(max_frames).max(span.0),
-                seed_frame.0.saturating_sub(1).max(span.0),
-            ),
-        };
         let fwd_steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let bwd_steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let progress_total: Option<u64> = match request {
@@ -1820,19 +1868,14 @@ impl EngineRuntime {
             })();
             match outcome {
                 Ok((boxes, stop_text, inference_ms)) => {
-                    let _ = tx.send(JobEventUi::WalkReady {
-                        job: id,
-                        document_id,
-                        base_revision: base.0,
-                        track,
-                        seed: FrameKey::new(SINGLE_SOURCE, seed_frame),
+                    let _ = tx.send(JobEventUi::EditorRaw(crate::session::RawJobResult::walk(
                         boxes,
                         stop_text,
-                        automatic,
-                        span: span_marked,
-                        inference_ms,
-                        total_ms: started.elapsed().as_millis() as u64,
-                    });
+                        crate::session::ResultTiming {
+                            inference_ms,
+                            total_ms: started.elapsed().as_millis() as u64,
+                        },
+                    )));
                     let receipt = JobReceiptUi {
                         kind: JobKindUi::Propagation,
                         outputs: vec![],
@@ -1868,13 +1911,16 @@ impl EngineRuntime {
             }
         });
         self.attach_thread(id, handle);
-        Ok(id)
+        Ok((id, pin))
     }
 
     /// Background box snap on the warm mask worker (EfficientViT-SAM-L0
-    /// pack required). Delivers `SnapReady` with the mask's tight bounds as
-    /// a BOX; an empty/failed snap delivers `tight: None` (the drawn box is
-    /// kept) and the Terminal event explains why.
+    /// pack required), pinned at submission. A current result is committed
+    /// by the engine as ONE undoable `SetObservationRect` (the mask's tight
+    /// bounds as a BOX on the same keyframe) and surfaced as
+    /// [`JobEventUi::EditorResult`]; a late result is dropped. An
+    /// empty/failed snap keeps the drawn box and the Terminal event explains
+    /// why.
     pub fn start_box_snap(
         &mut self,
         track: TrackId,
@@ -1883,13 +1929,13 @@ impl EngineRuntime {
     ) -> BridgeResult<u64> {
         self.require_mask_track(track)?;
         let info = self.info.clone().ok_or(BridgeError::NoProject)?;
-        let base = self.session()?.head_revision().map_err(map_engine_err)?;
+        let pin = crate::session::ResultPin::of(self.session()?).map_err(map_engine_err)?;
         let request = snap_request(&info, frame, rect, self.track_takes_centre_point(track)?);
         let id = self.allocate_job();
+        self.editor_results.register_snap(id, pin, track, frame);
         let cancel = self.jobs[&id].cancel.clone();
         let tx = self.jobs[&id].tx.clone();
         let workers = self.workers.clone();
-        let document_id = info.document_id.clone();
         let handle = std::thread::spawn(move || {
             let rx = match workers.submit_snap(request, cancel.clone()) {
                 Ok(rx) => rx,
@@ -1911,16 +1957,13 @@ impl EngineRuntime {
                 }
                 match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(result) => {
-                        let event = JobEventUi::SnapReady {
-                            job: id,
-                            document_id,
-                            base_revision: base.0,
-                            track,
-                            frame,
-                            tight: result.as_ref().ok().map(|snap| snap.rect),
-                            inference_ms: result.as_ref().map(|s| s.inference_ms).unwrap_or(0),
-                            total_ms: result.as_ref().map(|s| s.total_ms).unwrap_or(0),
-                        };
+                        let event = JobEventUi::EditorRaw(crate::session::RawJobResult::snap(
+                            result.as_ref().ok().map(|snap| snap.rect),
+                            crate::session::ResultTiming {
+                                inference_ms: result.as_ref().map(|s| s.inference_ms).unwrap_or(0),
+                                total_ms: result.as_ref().map(|s| s.total_ms).unwrap_or(0),
+                            },
+                        ));
                         let _ = tx.send(event);
                         let outcome = match result {
                             Ok(_) => JobOutcomeUi::Completed(JobReceiptUi {
@@ -2046,6 +2089,15 @@ impl EngineRuntime {
     }
 
     pub fn poll_job_event(&mut self, job: u64) -> Option<JobEventUi> {
+        if let Some(pos) = self.editor_outbox.iter().position(|(j, _)| *j == job) {
+            let (_, event) = self.editor_outbox.remove(pos)?;
+            if matches!(event, JobEventUi::Terminal { .. }) {
+                if let Some(entry) = self.jobs.get_mut(&job) {
+                    entry.finished = true;
+                }
+            }
+            return Some(event);
+        }
         let entry = self.jobs.get_mut(&job)?;
         if entry.finished {
             return None;
@@ -2087,16 +2139,55 @@ impl EngineRuntime {
                 }
                 None
             }
+            // Snap / walk result: pin check, both-direction combine and
+            // commit happen here, on the thread owning the session.
+            JobEventUi::EditorRaw(raw) => {
+                let settle = self
+                    .editor_results
+                    .on_result(job, raw, self.session.as_mut());
+                self.apply_editor_settle(job, settle)
+            }
             JobEventUi::Terminal { job, outcome } => {
                 let outcome = self.publish_analysis_if_ready(job, outcome);
                 self.analysis_jobs.remove(&job);
+                let settle = self.editor_results.on_terminal(
+                    job,
+                    matches!(outcome, JobOutcomeUi::Completed(_)),
+                    self.session.as_mut(),
+                );
+                let terminal = JobEventUi::Terminal { job, outcome };
+                if let Some(event) = self.apply_editor_settle(job, settle) {
+                    // The outcome goes first; the Terminal follows on the
+                    // next poll (the job counts as finished from then on).
+                    self.editor_outbox.push_back((job, terminal));
+                    return Some(event);
+                }
                 if let Some(entry) = self.jobs.get_mut(&job) {
                     entry.finished = true;
                 }
-                Some(JobEventUi::Terminal { job, outcome })
+                Some(terminal)
             }
             other => Some(other),
         }
+    }
+
+    /// Carry out what settling an editor result asks for (cancel jobs,
+    /// track the new head) and wrap its outcome event for the UI.
+    fn apply_editor_settle(
+        &mut self,
+        job: u64,
+        settle: crate::session::Settle,
+    ) -> Option<JobEventUi> {
+        for other in settle.cancel {
+            self.cancel_job(other);
+        }
+        let result = settle.event?;
+        if let crate::session::ResultOutcome::Applied(applied) = &result.outcome {
+            if let Some(info) = self.info.as_mut() {
+                info.head_revision = applied.revision;
+            }
+        }
+        Some(JobEventUi::EditorResult { job, result })
     }
 
     fn attach_thread(&mut self, job: u64, handle: std::thread::JoinHandle<()>) {
@@ -2141,10 +2232,18 @@ impl EngineRuntime {
         true
     }
 
+    /// Cancel a job. Cancelling either leg of a pending "Track both
+    /// directions" run cancels both (nothing of it lands).
     pub fn cancel_job(&mut self, job: u64) {
-        if let Some(entry) = self.jobs.get_mut(&job) {
-            if !entry.finished {
-                entry.cancel.cancel();
+        let sibling = self
+            .editor_results
+            .pending_both()
+            .and_then(|both| both.sibling(job));
+        for id in std::iter::once(job).chain(sibling) {
+            if let Some(entry) = self.jobs.get_mut(&id) {
+                if !entry.finished {
+                    entry.cancel.cancel();
+                }
             }
         }
     }
@@ -2161,7 +2260,11 @@ impl EngineRuntime {
     }
 
     pub fn capabilities(&self) -> CapabilitiesUi {
-        let c = crate::capabilities::report_with_detector("auto", self.settings.detector.variant);
+        let c = crate::capabilities::report_in(
+            &self.user_dirs,
+            "auto",
+            self.settings.engine.detector.variant,
+        );
         CapabilitiesUi {
             requested_provider: c.detector.requested,
             actual_provider: c.detector.actual_provider,
@@ -2238,8 +2341,14 @@ impl EngineRuntime {
         std::mem::replace(&mut self.document_reloaded, false)
     }
 
-    pub fn settings(&self) -> SettingsUi {
+    pub fn settings(&self) -> UserSettings {
         self.settings.clone()
+    }
+
+    /// Why the saved settings could not be loaded at startup, once (the UI
+    /// shows it; the app runs on the installed defaults meanwhile).
+    pub fn take_settings_load_error(&mut self) -> Option<String> {
+        self.settings_load_error.take()
     }
 
     pub fn start_batch_size_probe(
@@ -2260,12 +2369,12 @@ impl EngineRuntime {
         rx
     }
 
-    pub fn set_settings(&mut self, settings: SettingsUi) -> BridgeResult<()> {
+    pub fn set_settings(&mut self, settings: UserSettings) -> BridgeResult<()> {
         // Persist atomically BEFORE the in-memory swap. A failed write keeps
         // the previous saved AND live settings (the caller keeps the draft
         // open and shows the error) — a half-applied settings change is
         // never silently accepted.
-        persist_settings(&settings).map_err(|e| {
+        persist_settings(&self.user_dirs, &settings).map_err(|e| {
             log::error!("settings persist failed: {e}");
             BridgeError::Io(format!("settings persist failed: {e}"))
         })?;
@@ -2285,8 +2394,9 @@ impl EngineRuntime {
     /// The model delivery service (created lazily on first use; one per
     /// process, backed by the embedded signed catalog).
     fn delivery(&mut self) -> std::sync::Arc<crate::download::DeliveryService> {
+        let user_dirs = &self.user_dirs;
         self.delivery
-            .get_or_insert_with(crate::download::DeliveryService::app_default)
+            .get_or_insert_with(|| crate::download::DeliveryService::app_default(user_dirs.clone()))
             .clone()
     }
 
@@ -2310,6 +2420,11 @@ impl EngineRuntime {
         self.index_reported_len = 0;
         self.document_reloaded = false;
         self.analysis_jobs.clear();
+        // A pending both-direction run belongs to the previous document.
+        if let Some(both) = self.editor_results.abandon_both() {
+            self.cancel_job(both.forward);
+            self.cancel_job(both.backward);
+        }
         // Warm model workers drop their sessions and cached embeddings:
         // stale inference state must never survive a project switch.
         self.workers.reset();
@@ -2357,36 +2472,13 @@ fn engine_total_frames(project_path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{EffectChoice, TrackerVariantChoice};
+    use crate::settings::EffectChoice;
 
-    /// The user-data-dir override is PROCESS-GLOBAL: every test that uses
-    /// it — the persistence tests here, and the in-app flow test, whose
-    /// analysis resolves its detector model from it — holds this lock so
-    /// parallel tests cannot repoint it mid-run.
-    pub(super) static USER_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Points the process-global user-data dir at `dir` for one test and
-    /// puts it back when the test ends, whatever the effective dir was
-    /// before: the rest of the binary must not inherit a test's directory.
-    struct UserDirGuard(PathBuf);
-
-    impl UserDirGuard {
-        fn new(dir: PathBuf) -> Self {
-            let previous = crate::resources::user_data_dir();
-            crate::resources::set_user_data_dir_for_tests(dir);
-            Self(previous)
-        }
-    }
-
-    impl Drop for UserDirGuard {
-        fn drop(&mut self) {
-            crate::resources::set_user_data_dir_for_tests(self.0.clone());
-        }
-    }
+    use crate::resources::UserDirs;
 
     #[test]
     fn mode_changes_and_reselection_never_touch_stored_values() {
-        let mut s = self::types::SettingsUi::default().detector;
+        let mut s = Settings::default().detector;
         s.tile_size_px = 768;
         s.tile_overlap = 0.27;
         s.min_full_frame_dim = 1536;
@@ -2417,7 +2509,6 @@ mod tests {
 
     #[test]
     fn saved_settings_round_trip_through_the_real_file() {
-        let _guard = USER_DIR_TEST_LOCK.lock().expect("test lock");
         // The REAL load/persist paths against a temp user-data dir: what
         // Save writes, a restart reads back unchanged.
         let dir = std::env::temp_dir().join(format!(
@@ -2429,134 +2520,121 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let _user_dir = UserDirGuard::new(dir.clone());
-        let mut s = SettingsUi::default();
+        let dirs = UserDirs::at(&dir);
+        let mut s = UserSettings::default();
         // The acceptance values, committed through the actual writer.
-        s.detector.tile_size_px = 768;
-        s.detector.tile_overlap = 0.27;
-        s.detector.min_full_frame_dim = 1536;
-        persist_settings(&s).expect("persist");
-        let reloaded = load_saved_settings();
-        assert_eq!(reloaded.detector.tile_size_px, 768);
-        assert_eq!(reloaded.detector.tile_overlap, 0.27);
-        assert_eq!(reloaded.detector.min_full_frame_dim, 1536);
+        s.engine.detector.tile_size_px = 768;
+        s.engine.detector.tile_overlap = 0.27;
+        s.engine.detector.min_full_frame_dim = 1536;
+        persist_settings(&dirs, &s).expect("persist");
+        let reloaded = load_saved_settings(&dirs).0;
+        assert_eq!(reloaded.engine.detector.tile_size_px, 768);
+        assert_eq!(reloaded.engine.detector.tile_overlap, 0.27);
+        assert_eq!(reloaded.engine.detector.min_full_frame_dim, 1536);
         assert_eq!(
-            reloaded.detector.schedule_mode,
+            reloaded.engine.detector.schedule_mode,
             self::types::ScheduleModeUi::Auto
         );
         // Full frame only + dormant values survive the same round trip.
-        s.detector.schedule_mode = self::types::ScheduleModeUi::FullFrameOnly;
-        persist_settings(&s).expect("persist full");
-        let reloaded = load_saved_settings();
+        s.engine.detector.schedule_mode = self::types::ScheduleModeUi::FullFrameOnly;
+        persist_settings(&dirs, &s).expect("persist full");
+        let reloaded = load_saved_settings(&dirs).0;
         assert_eq!(
-            reloaded.detector.schedule_mode,
+            reloaded.engine.detector.schedule_mode,
             self::types::ScheduleModeUi::FullFrameOnly
         );
-        assert_eq!(reloaded.detector.tile_size_px, 768, "dormant values kept");
         assert_eq!(
-            reloaded.detector.view_schedule(),
+            reloaded.engine.detector.tile_size_px, 768,
+            "dormant values kept"
+        );
+        assert_eq!(
+            reloaded.engine.detector.view_schedule(),
             self::types::ViewScheduleUi::FullFrameOnly
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn settings_mirror_maps_to_engine_defaults() {
-        let ui = SettingsUi::default();
-        let engine = settings_to_engine(&ui);
-        assert_eq!(
-            engine.detector.high_score_threshold,
-            ui.detector.high_score_threshold
-        );
-        assert_eq!(
-            engine.detector.low_score_threshold,
-            ui.detector.low_score_threshold
-        );
-        assert_eq!(engine.detector.roi_zoom_refine, ui.detector.roi_zoom_refine);
-        assert!(!engine.detector.roi_zoom_refine);
-        assert_eq!(engine.detector.max_batch_size, ui.detector.max_batch_size);
-        assert_eq!(engine.detector.max_batch_size, 8);
-        assert_eq!(
-            engine.detector.selected_classes,
-            ui.detector.selected_classes
-        );
-        assert_eq!(engine.render.blur_radius_px, ui.render.blur_radius_px);
-        assert_eq!(engine.export.video_crf, ui.export.video_crf);
-        assert!(engine.recovery.enabled);
-        // The extended fields map 1:1 (the variant resolves per job AFTER
-        // this conversion; the choice itself must reach the engine).
-        assert!(matches!(
-            engine.recovery.variant,
-            TrackerVariantChoice::Auto
-        ));
-        assert_eq!(engine.tracking.high_gate_distance, 0.8);
-        assert_eq!(engine.tracking.low_gate_distance, 0.5);
-        assert_eq!(engine.recovery.max_recovery_gap_frames, 45);
-        assert_eq!(engine.recovery.max_failed_attempts, 2);
-        assert!((engine.recovery.min_visible_fraction - 0.35).abs() < 1e-6);
-        assert!((engine.recovery.max_cross_iou - 0.7).abs() < 1e-6);
-        assert!(
-            engine.render.review_overlays_default,
-            "editor default drives the engine field"
-        );
-    }
-
-    #[test]
-    fn settings_mirror_carries_variant_and_overlay_choice() {
-        let mut ui = SettingsUi::default();
-        ui.recovery.variant = self::types::TrackerVariantUi::Small;
-        ui.editor.show_review_overlays = false;
-        let engine = settings_to_engine(&ui);
-        assert!(matches!(
-            engine.recovery.variant,
-            TrackerVariantChoice::Small
-        ));
-        assert!(!engine.render.review_overlays_default);
-    }
-
-    /// Two jobs started on opposite sides of a settings change: the running
-    /// job keeps its frozen values (jobs convert the mirror at submission;
-    /// later mirror edits cannot reach an in-flight job's copy).
+    /// Jobs freeze a copy of the engine settings at submission: later
+    /// settings edits cannot reach an in-flight job's copy.
     #[test]
     fn job_settings_are_frozen_at_submission() {
-        let before = SettingsUi::default();
-        // Job A starts; its options are the conversion AT THAT MOMENT.
-        let job_a = settings_to_engine(&before);
-        // The operator saves different settings…
+        let before = UserSettings::default();
+        let job_a = before.engine.clone();
         let mut after = before.clone();
-        after.render.effect = self::types::EffectUi::Pixelate;
-        after.render.pixelate_block_px = 32;
-        after.export.video_crf = 30;
-        // …and job B converts the NEW mirror, while job A's frozen copy is
-        // untouched (its effects and CRF cannot silently change mid-run).
-        let job_b = settings_to_engine(&after);
+        after.engine.render.effect = self::types::EffectUi::Pixelate;
+        after.engine.render.pixelate_block_px = 32;
+        after.engine.export.video_crf = 30;
+        let job_b = after.engine.clone();
         assert_eq!(job_a.render.effect, EffectChoice::Blur);
         assert_eq!(job_a.export.video_crf, 20);
         assert_eq!(job_b.render.effect, EffectChoice::Pixelate);
         assert_eq!(job_b.export.video_crf, 30);
-        assert_ne!(job_a.render.effect, job_b.render.effect);
     }
 
-    /// The user-data-dir override is process-global: the persistence tests
-    /// serialize on it (parallel runs would poison each other's paths).
-    static SETTINGS_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// A broken user settings file is reported, not silently replaced, and
+    /// stays on disk until the user saves.
+    #[test]
+    fn broken_settings_file_is_reported() {
+        let dir =
+            std::env::temp_dir().join(format!("blurcue-settings-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dirs = UserDirs::at(&dir);
+        std::fs::write(settings_file_path(&dirs), "[render]\neffect = 3\n").unwrap();
+        let mut bridge = EngineRuntime::with_user_dirs(dirs.clone());
+        let err = bridge.take_settings_load_error().expect("error surfaced");
+        assert!(err.contains("settings.toml"), "{err}");
+        assert_eq!(bridge.take_settings_load_error(), None, "reported once");
+        assert_eq!(
+            bridge.settings(),
+            UserSettings::resolve_installed().unwrap()
+        );
+        assert!(
+            settings_file_path(&dirs).is_file(),
+            "file left for the user"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_saved_before_box_shapes_still_load() {
+        // settings.json written by older versions (the old UI mirror) has no
+        // render.shape; it still loads through the real startup path.
+        let dir =
+            std::env::temp_dir().join(format!("blurcue-settings-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dirs = UserDirs::at(&dir);
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"render": {"effect": "Blur", "blur_radius_px": 31, "pixelate_block_px": 24},
+                "editor": {"snap_new_boxes": false, "show_review_overlays": true}}"#,
+        )
+        .unwrap();
+        let (loaded, err) = load_saved_settings(&dirs);
+        assert_eq!(err, None);
+        assert_eq!(loaded.engine.render.shape, self::types::ShapeUi::Auto);
+        assert_eq!(
+            loaded.engine.render.blur_radius_px, 31,
+            "other values survive"
+        );
+        assert!(!loaded.preferences.snap_new_boxes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A failed persist keeps the previous settings authoritative: the
     /// bridge reports the error and the mirror is untouched (the caller
     /// keeps the draft open instead of silently losing the file).
     #[test]
     fn settings_persist_failure_keeps_previous_state() {
-        let _guard = USER_DIR_TEST_LOCK.lock().expect("test lock");
-        let _guard = SETTINGS_OVERRIDE_LOCK.lock().unwrap();
         // A path INSIDE a regular file can never become a directory.
         let blocker =
             std::env::temp_dir().join(format!("blurcue-settings-blocker-{}", std::process::id()));
         std::fs::write(&blocker, b"this is a file, not a dir").unwrap();
-        let _user_dir = UserDirGuard::new(blocker.clone());
-        let mut bridge = EngineRuntime::new();
+        let mut bridge = EngineRuntime::with_user_dirs(UserDirs::at(&blocker));
         let before = bridge.settings();
         let mut edited = before.clone();
-        edited.export.video_crf = 44;
+        edited.engine.export.video_crf = 44;
         let result = bridge.set_settings(edited);
         assert!(result.is_err(), "persist into an unwritable dir fails");
         assert_eq!(bridge.settings(), before, "previous settings preserved");
@@ -2567,32 +2645,31 @@ mod tests {
     /// and a fresh bridge loads the same values (hermetic user dir).
     #[test]
     fn settings_persist_across_restart() {
-        let _guard = USER_DIR_TEST_LOCK.lock().expect("test lock");
-        let _guard = SETTINGS_OVERRIDE_LOCK.lock().unwrap();
         let dir =
             std::env::temp_dir().join(format!("blurcue-settings-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let _user_dir = UserDirGuard::new(dir.clone());
-        let mut bridge = EngineRuntime::new();
+        let dirs = UserDirs::at(&dir);
+        let mut bridge = EngineRuntime::with_user_dirs(dirs.clone());
         let mut saved = bridge.settings();
-        saved.render.effect = self::types::EffectUi::Blackout;
-        saved.export.video_crf = 28;
-        saved.tracking.max_age_frames = 55;
-        saved.backfill.enabled = false;
-        saved.editor.snap_new_boxes = false;
+        saved.engine.render.effect = self::types::EffectUi::Blackout;
+        saved.engine.export.video_crf = 28;
+        saved.engine.tracking.max_age_frames = 55;
+        saved.engine.backfill.enabled = false;
+        saved.engine.detector.velocity_margin_scale = 0.25;
+        saved.preferences.snap_new_boxes = false;
         bridge
             .set_settings(saved.clone())
             .expect("persist must succeed in the hermetic dir");
         assert_eq!(bridge.settings(), saved, "in-memory mirror updated");
         // A NEW bridge (= an app restart) loads the persisted file.
-        let restarted = EngineRuntime::new();
+        let restarted = EngineRuntime::with_user_dirs(dirs.clone());
         assert_eq!(
             restarted.settings(),
             saved,
             "saved defaults survive restart"
         );
         // Cleanup: remove the file so other suites start from defaults.
-        let _ = std::fs::remove_file(settings_file_path());
+        let _ = std::fs::remove_file(settings_file_path(&dirs));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2651,10 +2728,8 @@ mod in_app_flow {
 
     #[test]
     fn open_video_then_run_analysis_from_the_app_surface() {
-        // The analysis resolves its detector model from the process-global
-        // user-data dir: hold the lock the persistence tests redirect it
-        // under, so this run can never look for the model in their temp dir.
-        let _guard = super::tests::USER_DIR_TEST_LOCK.lock().expect("test lock");
+        // The analysis resolves its detector model from the OS user dir /
+        // resource roots; no test redirects process-global state anymore.
         let work = workdir("flow");
         let project = work.join("my-video.blurcue");
 
@@ -2900,16 +2975,5 @@ mod in_app_flow {
         }
         assert!(saw_latest, "latest request was never serviced");
         let _ = std::fs::remove_dir_all(&work);
-    }
-
-    #[test]
-    fn settings_saved_before_box_shapes_still_load() {
-        // settings.json written by older versions has no render.shape.
-        let mut json = serde_json::to_value(SettingsUi::default()).unwrap();
-        json["render"].as_object_mut().unwrap().remove("shape");
-        json["render"]["blur_radius_px"] = serde_json::json!(31);
-        let loaded: SettingsUi = serde_json::from_value(json).expect("old settings parse");
-        assert_eq!(loaded.render.shape, self::types::ShapeUi::Auto);
-        assert_eq!(loaded.render.blur_radius_px, 31, "other values survive");
     }
 }

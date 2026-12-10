@@ -79,6 +79,15 @@ min_visible_fraction = 0.35
 # tracker is about to merge into the other object (ID-switch risk).
 max_cross_iou = 0.7
 
+[backfill]
+# Offline reverse pass after analysis (direct export and Auto-annotate):
+# track backward from reliable boxes to recover missed beginnings.
+enabled = true
+# Upper bound on walked frames per track (0 = walk to the clip start).
+max_frames_per_track = 0
+# Minimum seed box side in source pixels for a reverse walk.
+min_seed_side_px = 8
+
 [masks]
 # Optional EfficientViT-SAM-L0 pack; absent pack leaves "Refine to mask"
 # unavailable while box redaction keeps working everywhere.
@@ -100,3 +109,11 @@ video_crf = 20
 video_preset = "veryfast"
 # Strip all source audio streams on export for audio privacy.
 strip_audio = false
+
+[preferences]
+# Choices that do not change what a job produces.
+# Detector device for jobs: auto (best accelerator, CPU fallback) | cpu.
+# blurcue-cli's --device overrides it per run.
+device = "auto"
+# Editor: snap newly drawn boxes to the object.
+snap_new_boxes = true

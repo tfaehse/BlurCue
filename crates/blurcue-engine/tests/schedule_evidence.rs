@@ -61,7 +61,7 @@ impl FrameDetector for CountingDetector {
 
 fn settings_with(schedule: ViewSchedule) -> Settings {
     let mut s = Settings::default();
-    s.detector.view_schedule = schedule;
+    s.detector.set_view_schedule(schedule);
     s
 }
 
@@ -208,8 +208,8 @@ fn frozen_schedule_survives_a_running_job_while_the_next_gets_new_values() {
         min_full_frame_dim: 1536,
     });
     assert_ne!(
-        frozen.detector.view_schedule,
-        changed.detector.view_schedule
+        frozen.detector.view_schedule(),
+        changed.detector.view_schedule()
     );
     let out = analyzer_a.analyze(&frame(1, 1920, 1080)).expect("analyze");
     assert_eq!(out.view_calls, 1, "job A still one view after the change");

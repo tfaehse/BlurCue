@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use super::kit::{self, ButtonStyle, Icon};
 use super::tokens::{self, Palette};
-use blurcue_engine::runtime::{DeviceChoiceUi, EffectUi, JobReceiptUi, ProjectInfo, SettingsUi};
+use blurcue_engine::runtime::{DeviceChoiceUi, EffectUi, JobReceiptUi, ProjectInfo, Settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportMode {
@@ -125,7 +125,7 @@ pub struct ExportContext<'a> {
     pub project: Option<&'a ProjectInfo>,
     /// Source video for direct exports (current project source or picked file).
     pub source_video: PathBuf,
-    pub settings: &'a SettingsUi,
+    pub settings: &'a Settings,
     /// Export-blocking stale ranges (reviewed route refuses them).
     pub stale: &'a [blurcue_domain::StaleSpan],
     /// Whether retracks are in flight (also blocks the reviewed start).
@@ -184,7 +184,7 @@ pub struct ExportRequest {
     pub output_video: PathBuf,
     pub also_save_project: bool,
     pub project_output: Option<PathBuf>,
-    pub settings: SettingsUi,
+    pub settings: Settings,
     pub device: DeviceChoiceUi,
 }
 
@@ -763,7 +763,7 @@ mod tests {
         let cx = ExportContext {
             project: Some(&info),
             source_video: PathBuf::from("/clips/video.mp4"),
-            settings: &SettingsUi::default(),
+            settings: &Settings::default(),
             stale: &[],
             retrack_in_flight: false,
             geometry_summary: "2 boxes · 0 masks · 0 exclusions",
@@ -782,7 +782,7 @@ mod tests {
 
     #[test]
     fn request_freezes_settings_from_dialog() {
-        let settings = SettingsUi::default();
+        let settings = Settings::default();
         let cx = ExportContext {
             project: None,
             source_video: PathBuf::from("/in.mp4"),

@@ -45,7 +45,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> NormalizedRect {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("blurcue-scenario-{}", tag));
+    let d = std::env::temp_dir().join(format!("blurcue-scenario-{}-{}", std::process::id(), tag));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

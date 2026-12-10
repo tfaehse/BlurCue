@@ -10,6 +10,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Read-only token: these jobs only check out, build, test and pass artifacts.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -23,7 +27,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install FFmpeg (dev libraries + CLI, Ubuntu 6.1 series)
         run: |
           sudo apt-get update
@@ -59,7 +63,7 @@ jobs:
   macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install FFmpeg (homebrew)
         run: |
           brew install ffmpeg pkg-config
@@ -82,14 +86,14 @@ jobs:
   windows:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Resolve vcpkg cache path
         id: vcpkg-paths
         run: |
           echo "installed=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" >> $env:GITHUB_OUTPUT
       - name: Cache FFmpeg (vcpkg, x64-windows)
         id: cache-vcpkg-ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ steps.vcpkg-paths.outputs.installed }}
           key: vcpkg-ffmpeg-openh264-nvcodec-x64-windows-2025-v2

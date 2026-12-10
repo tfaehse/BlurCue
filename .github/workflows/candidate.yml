@@ -43,6 +43,10 @@ on:
         required: false
         type: string
 
+# Read-only token: these jobs only check out, build, test and pass artifacts.
+permissions:
+  contents: read
+
 concurrency:
   group: candidate-${{ github.workflow_ref }}-${{ inputs.revision || github.sha }}
   cancel-in-progress: false
@@ -54,7 +58,7 @@ jobs:
   build-macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Prepare LGPL FFmpeg prefix
@@ -63,7 +67,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /opt/ffmpeg-lgpl
       - name: Cache LGPL FFmpeg (macos-15)
         id: cache-ffmpeg-macos
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /opt/ffmpeg-lgpl
           key: ffmpeg-lgpl-7.1.1-openh264-macos-15-${{ hashFiles('packaging/macos/build_ffmpeg_lgpl.sh') }}
@@ -123,7 +127,7 @@ jobs:
           EOF
           cat dist/macos-entry.json
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: package-macos-arm64
           path: |
@@ -135,7 +139,7 @@ jobs:
   build-windows:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Resolve Windows cache paths
@@ -145,7 +149,7 @@ jobs:
           echo "ort_cache=$env:LOCALAPPDATA\ort.pyke.io" >> $env:GITHUB_OUTPUT
       - name: Cache FFmpeg (vcpkg, x64-windows)
         id: cache-vcpkg-ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ steps.win-paths.outputs.vcpkg_installed }}
           key: vcpkg-ffmpeg-openh264-nvcodec-x64-windows-2025-v2
@@ -161,7 +165,7 @@ jobs:
         with:
           key: candidate-windows
       - name: Cache ONNX Runtime prebuilt binaries (ort.pyke.io)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ steps.win-paths.outputs.ort_cache }}
           key: ort-pyke-windows-x64-${{ hashFiles('Cargo.lock') }}
@@ -209,7 +213,7 @@ jobs:
       # (R580 branch or newer). License notices ship from the wheels' dist-info.
       - name: Cache CUDA/cuDNN runtime DLLs
         id: cuda-cache-win
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: dist/cuda-runtime
           key: cuda-runtime-win-x64-13.5.37-cublas13.10.0.20-cufft12.5.0.14-curand10.4.5.25-cudnn9.28.1.4
@@ -295,7 +299,7 @@ jobs:
           EOF
           cat dist/windows-entry.json
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: package-windows-x64
           path: |
@@ -307,7 +311,7 @@ jobs:
   build-linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Prepare LGPL FFmpeg prefix
@@ -316,7 +320,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /opt/ffmpeg-lgpl
       - name: Cache LGPL FFmpeg (ubuntu-24.04)
         id: cache-ffmpeg-linux
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /opt/ffmpeg-lgpl
           key: ffmpeg-lgpl-7.1.1-openh264-ubuntu-24.04-v1
@@ -350,7 +354,7 @@ jobs:
         with:
           key: candidate-linux
       - name: Cache ONNX Runtime prebuilt binaries (ort.pyke.io)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/ort.pyke.io
           key: ort-pyke-linux-x86_64-${{ hashFiles('Cargo.lock') }}
@@ -386,7 +390,7 @@ jobs:
       # Host prerequisite: NVIDIA driver supporting CUDA 13 (R580+).
       - name: Cache CUDA/cuDNN runtime libraries
         id: cuda-cache-linux
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: dist/cuda-runtime
           key: cuda-runtime-linux-x86_64-13.5.37-cublas13.10.0.20-cufft12.5.0.14-curand10.4.5.25-cudnn9.28.1.4
@@ -463,7 +467,7 @@ jobs:
           EOF
           cat dist/linux-entry.json
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: package-linux-x86_64
           path: |
@@ -482,11 +486,11 @@ jobs:
     runs-on: macos-15
     needs: [build-macos]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Download candidate package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: package-macos-arm64
           path: download/
@@ -496,7 +500,7 @@ jobs:
       - name: Launch installed app (GUI evidence) + selfcheck
         shell: bash
         run: bash tests/installed/run_macos_smoke.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: smoke-macos-arm64
           path: |
@@ -509,18 +513,18 @@ jobs:
     runs-on: windows-2025
     needs: [build-windows]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Download candidate package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: package-windows-x64
           path: download/
       - name: Install, exercise, uninstall
         shell: pwsh
         run: ./tests/installed/run_windows_smoke.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: smoke-windows-x64
           path: |
@@ -533,7 +537,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [build-linux]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
       - name: Prepare display + FUSE
@@ -543,13 +547,13 @@ jobs:
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
           sudo modprobe fuse || echo "FUSE unavailable on this runner" >> smoke/fuse-note.txt
       - name: Download candidate package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: package-linux-x86_64
           path: download/
       - name: Launch AppImage (normal mount path) + selfcheck
         run: bash tests/installed/run_linux_smoke.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: smoke-linux-x86_64
           path: |
@@ -564,15 +568,15 @@ jobs:
     needs: [build-macos, build-windows, build-linux, smoke-macos, smoke-windows, smoke-linux]
     if: always()
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.revision || github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: "package-*"
           path: packages/
           merge-multiple: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: "smoke-*"
           path: smokes/
@@ -583,13 +587,13 @@ jobs:
       # no trusted hardware yet: the download below is expected to find nothing,
       # and the gate reports the missing platforms as red.
       - name: Download final hardware evidence (trusted hardware runs)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: "hardware-evidence-*"
           path: hardware-evidence/
           merge-multiple: true
         continue-on-error: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: "hardware-diagnostics-*"
           path: hardware-diagnostics/
@@ -600,7 +604,7 @@ jobs:
         run: python3 tools/ci/aggregate_gate.py --revision "${{ inputs.revision || github.sha }}" --evidence-dir hardware-evidence --diagnostics-dir hardware-diagnostics
       - name: Upload validation summary
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: candidate-gate-summary
           path: gate/

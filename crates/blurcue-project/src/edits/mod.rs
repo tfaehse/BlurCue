@@ -705,18 +705,47 @@ pub(crate) fn redo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
 /// log. The head revision, the live undo chain and the redo stack are left
 /// untouched, and rows are stamped at the current head - the same contract
 /// as analysis ingest. A person's undo therefore never reverts (or steps
-/// through) automatic analysis results. All-or-nothing: the first failing
-/// command rolls the whole group back.
+/// through) automatic analysis results.
+///
+/// Any machine write targeting a `(track, frame)` slot referenced by the
+/// live undo chain or the redo stack is skipped so stored inverses and
+/// redo commands can never collide with machine-written rows. All-or-nothing
+/// for the remaining commands: the first failing command rolls the whole
+/// group back.
 pub(crate) fn apply_machine_edits(
     conn: &mut Connection,
     cmds: Vec<EditCommand>,
 ) -> ProjectResult<EditOutcome> {
     let tx = begin(conn)?;
     let head = store::head_revision(&tx)?;
+    let protected = history_protected(&tx)?;
     let mut created_tracks = Vec::new();
     let mut created_suppressions = Vec::new();
     let mut footprint = FootprintCollector::default();
     for cmd in cmds {
+        let cmd = match cmd {
+            EditCommand::AddObservation { track, frame, .. }
+                if protected.frames.contains(&(track, frame)) =>
+            {
+                continue;
+            }
+            EditCommand::ApplyTrackingPatch {
+                track,
+                seed,
+                mut boxes,
+            } => {
+                boxes.retain(|b| {
+                    !protected
+                        .frames
+                        .contains(&(track, FrameKey::new(seed.source, b.frame)))
+                });
+                if boxes.is_empty() {
+                    continue;
+                }
+                EditCommand::ApplyTrackingPatch { track, seed, boxes }
+            }
+            other => other,
+        };
         let materialized = materialize(&tx, cmd, head)?;
         let effects = execute_tracked(&tx, &materialized, None, head, &mut footprint)?;
         created_tracks.extend(effects.created_tracks);
@@ -749,7 +778,7 @@ pub(crate) fn merge_machine_tracks(
 ) -> ProjectResult<()> {
     let tx = begin(conn)?;
     let head = store::head_revision(&tx)?;
-    let referenced = history_tracks(&tx)?;
+    let referenced = history_protected(&tx)?.tracks;
     for track in [target, source] {
         if referenced.contains(&track.0) {
             return Err(invalid(format!(
@@ -764,22 +793,39 @@ pub(crate) fn merge_machine_tracks(
     Ok(())
 }
 
+/// Rows and `(track, frame)` slots referenced by the live undo chain or the
+/// redo stack. Machine-only operations (reanalysis pruning, tracklet merges,
+/// backfill, gap bridging, smoothing) must leave these untouched so user
+/// undo/redo always replays cleanly.
+#[derive(Default)]
+pub(crate) struct HistoryProtected {
+    pub(crate) tracks: HashSet<u64>,
+    pub(crate) observations: HashSet<i64>,
+    pub(crate) frames: HashSet<(TrackId, FrameKey)>,
+}
+
 /// Rows a stored command refers to, by kind. Observation and suppression ids
-/// are resolved to their current track by [`history_tracks`].
+/// are resolved to their current track/frame by [`history_protected`].
 #[derive(Default)]
 struct HistoryRefs {
     tracks: HashSet<u64>,
     observations: HashSet<i64>,
     suppressions: HashSet<u64>,
+    frames: HashSet<(TrackId, FrameKey)>,
 }
 
 impl HistoryRefs {
     fn collect(&mut self, cmd: &StoredCommand) {
         match cmd {
-            StoredCommand::CreateManualTrack { track, obs, .. }
-            | StoredCommand::AddObservation { track, obs, .. } => {
+            StoredCommand::CreateManualTrack {
+                track, obs, frame, ..
+            }
+            | StoredCommand::AddObservation {
+                track, obs, frame, ..
+            } => {
                 self.tracks.insert(*track);
                 self.observations.insert(*obs);
+                self.frames.insert((TrackId(*track), *frame));
             }
             StoredCommand::AcceptMask { mask } | StoredCommand::RestoreMaskRow { row: mask } => {
                 self.observations.insert(mask.obs_id);
@@ -795,12 +841,61 @@ impl HistoryRefs {
                 self.tracks.insert(*first);
                 self.tracks.insert(*second);
             }
-            StoredCommand::PropagateGeometry { track, .. }
-            | StoredCommand::InterpolateGeometry { track, .. }
-            | StoredCommand::TrackingPatch { track, .. }
-            | StoredCommand::SetObservationGeometry { track, .. }
-            | StoredCommand::SetObservationExtent { track, .. }
-            | StoredCommand::DeleteTrack { track }
+            StoredCommand::PropagateGeometry {
+                track,
+                anchor,
+                writes,
+                ..
+            } => {
+                self.tracks.insert(*track);
+                self.frames.insert((TrackId(*track), *anchor));
+                for w in writes {
+                    self.frames
+                        .insert((TrackId(*track), FrameKey::new(anchor.source, w.frame)));
+                    if let Some(id) = w.new_obs_id {
+                        self.observations.insert(id);
+                    }
+                }
+            }
+            StoredCommand::InterpolateGeometry {
+                track,
+                from,
+                writes,
+            } => {
+                self.tracks.insert(*track);
+                self.frames.insert((TrackId(*track), *from));
+                for w in writes {
+                    self.frames.insert((
+                        TrackId(*track),
+                        FrameKey::new(from.source, FrameIndex(w.frame)),
+                    ));
+                    if let Some(id) = w.new_obs_id {
+                        self.observations.insert(id);
+                    }
+                }
+            }
+            StoredCommand::TrackingPatch {
+                track,
+                seed,
+                writes,
+                ..
+            } => {
+                self.tracks.insert(*track);
+                self.frames.insert((TrackId(*track), *seed));
+                for w in writes {
+                    self.frames
+                        .insert((TrackId(*track), FrameKey::new(seed.source, w.frame)));
+                    if let Some(id) = w.new_obs_id {
+                        self.observations.insert(id);
+                    }
+                }
+            }
+            StoredCommand::SetObservationGeometry { track, frame, .. }
+            | StoredCommand::SetObservationExtent { track, frame, .. } => {
+                self.tracks.insert(*track);
+                self.frames.insert((TrackId(*track), *frame));
+            }
+            StoredCommand::DeleteTrack { track }
             | StoredCommand::SetTrackStatus { track, .. }
             | StoredCommand::SetTrackLabel { track, .. } => {
                 self.tracks.insert(*track);
@@ -811,7 +906,10 @@ impl HistoryRefs {
                 masks,
             } => self.collect_rows(observations, masks),
             StoredCommand::ClearObservations { targets } => {
-                self.tracks.extend(targets.iter().map(|(track, _)| *track));
+                for (track, frame) in targets {
+                    self.tracks.insert(*track);
+                    self.frames.insert((TrackId(*track), *frame));
+                }
             }
             StoredCommand::RestoreTrack {
                 track,
@@ -842,6 +940,7 @@ impl HistoryRefs {
         for row in observations {
             self.tracks.insert(row.track.0);
             self.observations.insert(row.obs_id);
+            self.frames.insert((row.track, row.frame));
         }
         self.observations.extend(masks.iter().map(|m| m.obs_id));
     }
@@ -849,20 +948,39 @@ impl HistoryRefs {
     fn collect_user(&mut self, cmd: &EditCommand) {
         match cmd {
             EditCommand::CreateManualTrack { .. } => {}
-            EditCommand::SetObservationRect { track, .. }
-            | EditCommand::AddObservation { track, .. }
-            | EditCommand::DeleteObservation { track, .. }
-            | EditCommand::AcceptMask { track, .. }
-            | EditCommand::RevertMaskToBox { track, .. }
-            | EditCommand::SplitTrack { track, .. }
+            EditCommand::SetObservationRect { track, frame, .. }
+            | EditCommand::AddObservation { track, frame, .. }
+            | EditCommand::DeleteObservation { track, frame }
+            | EditCommand::AcceptMask { track, frame, .. }
+            | EditCommand::RevertMaskToBox { track, frame }
+            | EditCommand::ConfirmTrackSeed { track, frame } => {
+                self.tracks.insert(track.0);
+                self.frames.insert((*track, *frame));
+            }
+            EditCommand::PropagateGeometry { track, anchor, .. } => {
+                self.tracks.insert(track.0);
+                self.frames.insert((*track, *anchor));
+            }
+            EditCommand::InterpolateGeometry { track, from, to }
+            | EditCommand::InterpolateGeometryInSpan {
+                track, from, to, ..
+            } => {
+                self.tracks.insert(track.0);
+                self.frames.insert((*track, *from));
+                self.frames.insert((*track, *to));
+            }
+            EditCommand::ApplyTrackingPatch { track, seed, boxes } => {
+                self.tracks.insert(track.0);
+                self.frames.insert((*track, *seed));
+                for b in boxes {
+                    self.frames
+                        .insert((*track, FrameKey::new(seed.source, b.frame)));
+                }
+            }
+            EditCommand::SplitTrack { track, .. }
             | EditCommand::DeleteTrack { track }
             | EditCommand::TrimTrack { track, .. }
             | EditCommand::SuppressSpan { track, .. }
-            | EditCommand::PropagateGeometry { track, .. }
-            | EditCommand::InterpolateGeometry { track, .. }
-            | EditCommand::InterpolateGeometryInSpan { track, .. }
-            | EditCommand::ConfirmTrackSeed { track, .. }
-            | EditCommand::ApplyTrackingPatch { track, .. }
             | EditCommand::SetTrackLabel { track, .. }
             | EditCommand::SetTrackClass { track, .. } => {
                 self.tracks.insert(track.0);
@@ -878,10 +996,11 @@ impl HistoryRefs {
     }
 }
 
-/// Every track the live undo chain or the redo stack refers to, directly or
-/// through an observation / suppression it names (resolved against the
-/// current state). Mask payloads are not loaded.
-fn history_tracks(conn: &Connection) -> ProjectResult<HashSet<u64>> {
+/// Every track, observation id, and `(track, frame)` slot the live undo
+/// chain or the redo stack refers to, directly or through an observation /
+/// suppression it names (resolved against the current state). Mask payloads
+/// are not loaded.
+pub(crate) fn history_protected(conn: &Connection) -> ProjectResult<HistoryProtected> {
     let mut refs = HistoryRefs::default();
     let mut seq = store::live_top(conn)?;
     while seq > 0 {
@@ -906,15 +1025,26 @@ fn history_tracks(conn: &Connection) -> ProjectResult<HashSet<u64>> {
         refs.collect(&decode_stored_json(&inverse, format)?);
     }
     let mut tracks = refs.tracks;
-    for obs in refs.observations {
-        let owner: Option<i64> = conn
+    let mut frames = refs.frames;
+    for &obs in &refs.observations {
+        let owner: Option<(i64, i64, i64)> = conn
             .query_row(
-                "SELECT track_id FROM observations WHERE obs_id = ?1",
+                "SELECT track_id, source_id, frame_index FROM observations WHERE obs_id = ?1",
                 params![obs],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        tracks.extend(owner.map(|t| t as u64));
+        if let Some((track_id, source_id, frame_index)) = owner {
+            let tid = TrackId(track_id as u64);
+            tracks.insert(tid.0);
+            frames.insert((
+                tid,
+                FrameKey::new(
+                    blurcue_domain::SourceId(source_id as u32),
+                    FrameIndex(frame_index as u32),
+                ),
+            ));
+        }
     }
     for supp in refs.suppressions {
         let owner: Option<i64> = conn
@@ -926,7 +1056,11 @@ fn history_tracks(conn: &Connection) -> ProjectResult<HashSet<u64>> {
             .optional()?;
         tracks.extend(owner.map(|t| t as u64));
     }
-    Ok(tracks)
+    Ok(HistoryProtected {
+        tracks,
+        observations: refs.observations,
+        frames,
+    })
 }
 
 fn begin(conn: &mut Connection) -> ProjectResult<Transaction<'_>> {

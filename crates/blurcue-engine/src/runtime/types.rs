@@ -268,12 +268,6 @@ pub enum JobEventUi {
         /// tracks" after the forward pass); None = the default stage.
         stage: Option<String>,
     },
-    /// Engine-internal: a box-snap or walk worker delivered its raw
-    /// result. Consumed by [`super::EngineRuntime::poll_job_event`], which
-    /// settles it (pin check, both-direction combine, commit) and surfaces
-    /// [`JobEventUi::EditorResult`] instead. Never reaches the UI.
-    #[doc(hidden)]
-    EditorRaw(crate::session::RawJobResult),
     /// A box snap, tracking walk, span retrack or "Track both directions"
     /// run settled: the engine already pin-checked the result and, when it
     /// was still current, committed it as ONE undoable edit. The UI only
@@ -292,16 +286,6 @@ pub enum JobEventUi {
         track: TrackId,
         frame: FrameKey,
         candidate: crate::pipeline::mask::MaskCandidate,
-    },
-    /// Bridge-internal: a staged auto-annotate finished and awaits atomic
-    /// publication into the OPEN document. Consumed by the real bridge's
-    /// poll loop (never surfaced by the UI; the Terminal event follows).
-    #[allow(dead_code)]
-    StagedReady {
-        job: u64,
-        staging_path: PathBuf,
-        base_revision: u64,
-        generation: u32,
     },
     Terminal {
         job: u64,

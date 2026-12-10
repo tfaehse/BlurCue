@@ -189,7 +189,9 @@ fn reingest_invalidates_mask_on_changed_geometry_atomically() {
     let path = tmp("mask-invalidate");
     let mut doc = open_doc(&path);
     let old = rect(0.10, 0.30, 0.25, 0.25);
-    let disjoint = rect(0.60, 0.30, 0.25, 0.25);
+    // Moved but overlapping (IoU ~0.67): the same object, so reanalysis
+    // continues its track (a disjoint box would be a different object).
+    let moved = rect(0.15, 0.30, 0.25, 0.25);
     ingest(&mut doc, 5, old, true);
     let track: TrackId = doc.observations_at(key(5)).unwrap().first().unwrap().track;
 
@@ -205,12 +207,12 @@ fn reingest_invalidates_mask_on_changed_geometry_atomically() {
     .unwrap();
     assert!(obs_at(&doc, track, 5).mask.is_some());
 
-    // Reanalysis generation: same session track (id continuity), same frame,
-    // DISJOINT box — the mask must go, atomically with the replacement.
+    // Reanalysis generation: the same object (overlap continuity), same
+    // frame, MOVED box — the mask must go, atomically with the replacement.
     doc.begin_generation("hash-1", "reanalysis move").unwrap();
-    ingest(&mut doc, 5, disjoint, false);
+    ingest(&mut doc, 5, moved, false);
     let replaced = obs_at(&doc, track, 5);
-    assert_eq!(replaced.rect, disjoint, "the replacement box wins");
+    assert_eq!(replaced.rect, moved, "the replacement box wins");
     assert!(
         replaced.mask.is_none(),
         "the accepted mask is invalidated on changed geometry"
@@ -234,7 +236,7 @@ fn reingest_invalidates_mask_on_changed_geometry_atomically() {
     )
     .unwrap();
     doc.begin_generation("hash-2", "reanalysis same").unwrap();
-    ingest(&mut doc, 5, disjoint, false);
+    ingest(&mut doc, 5, moved, false);
     assert!(
         obs_at(&doc, track, 5).mask.is_some(),
         "unchanged geometry preserves the mask"
@@ -243,7 +245,7 @@ fn reingest_invalidates_mask_on_changed_geometry_atomically() {
     // Manual geometry is never touched (preserved with or without masks).
     move_box(&mut doc, track, 5, old);
     doc.begin_generation("hash-3", "reanalysis manual").unwrap();
-    ingest(&mut doc, 5, disjoint, false);
+    ingest(&mut doc, 5, moved, false);
     let manual = obs_at(&doc, track, 5);
     assert_eq!(manual.rect, old, "manual geometry survives reanalysis");
     doc.close().unwrap();
@@ -252,11 +254,11 @@ fn reingest_invalidates_mask_on_changed_geometry_atomically() {
     // geometry preserves, moved geometry invalidates.
     let mut doc = ProjectDocument::open(&path).unwrap();
     doc.begin_generation("hash-4", "reopen repeat").unwrap();
-    ingest(&mut doc, 5, disjoint, false);
+    ingest(&mut doc, 5, moved, false);
     assert!(obs_at(&doc, track, 5).mask.is_none());
     doc.begin_generation("hash-5", "reopen repeat same")
         .unwrap();
-    ingest(&mut doc, 5, disjoint, false);
+    ingest(&mut doc, 5, moved, false);
     assert!(obs_at(&doc, track, 5).mask.is_none());
     doc.close().unwrap();
 }

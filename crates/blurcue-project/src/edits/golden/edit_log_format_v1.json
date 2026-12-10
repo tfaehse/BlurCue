@@ -1,0 +1,657 @@
+[
+  {
+    "type": "create_manual_track",
+    "track": 3,
+    "obs": 30,
+    "frame": {
+      "source": 1,
+      "index": 1
+    },
+    "class": 0,
+    "rect": {
+      "x": 0.1,
+      "y": 0.25,
+      "w": 0.125,
+      "h": 0.5
+    }
+  },
+  {
+    "type": "add_observation",
+    "track": 3,
+    "obs": 31,
+    "frame": {
+      "source": 1,
+      "index": 2
+    },
+    "rect": {
+      "x": 0.2,
+      "y": 0.25,
+      "w": 0.125,
+      "h": 0.5
+    },
+    "origin": "Manual"
+  },
+  {
+    "type": "accept_mask",
+    "mask": {
+      "mask_id": 7,
+      "obs_id": 31,
+      "bounds": {
+        "x": 10,
+        "y": 20,
+        "w": 9,
+        "h": 2
+      },
+      "width": 9,
+      "height": 2,
+      "revision": 4,
+      "blob": "abababababababababababababababababababababababababababababababab"
+    }
+  },
+  {
+    "type": "suppress_span",
+    "track": 3,
+    "suppression": 5,
+    "span": {
+      "from": 14,
+      "to": 18
+    }
+  },
+  {
+    "type": "split_track",
+    "first": 3,
+    "second": 4,
+    "at": 9
+  },
+  {
+    "type": "propagate_geometry",
+    "track": 3,
+    "anchor": {
+      "source": 1,
+      "index": 10
+    },
+    "rect": {
+      "x": 0.3,
+      "y": 0.25,
+      "w": 0.125,
+      "h": 0.5
+    },
+    "writes": [
+      {
+        "frame": 11,
+        "new_obs_id": null,
+        "old_geometry": [
+          {
+            "x": 0.4,
+            "y": 0.25,
+            "w": 0.125,
+            "h": 0.5
+          },
+          "Recovery"
+        ],
+        "new_origin": "ManualAdjust",
+        "old_stale": true
+      },
+      {
+        "frame": 12,
+        "new_obs_id": 32,
+        "old_geometry": null,
+        "new_origin": "ManualAdjust",
+        "old_stale": false
+      }
+    ]
+  },
+  {
+    "type": "interpolate_geometry",
+    "track": 3,
+    "from": {
+      "source": 1,
+      "index": 10
+    },
+    "writes": [
+      {
+        "frame": 11,
+        "new_obs_id": 33,
+        "old_geometry": [
+          {
+            "x": 0.4,
+            "y": 0.25,
+            "w": 0.125,
+            "h": 0.5
+          },
+          "Detection"
+        ],
+        "new_rect": {
+          "x": 0.35,
+          "y": 0.25,
+          "w": 0.125,
+          "h": 0.5
+        },
+        "old_stale": false
+      }
+    ]
+  },
+  {
+    "type": "tracking_patch",
+    "track": 3,
+    "seed": {
+      "source": 1,
+      "index": 10
+    },
+    "extent": {
+      "from": 11,
+      "to": 12
+    },
+    "writes": [
+      {
+        "frame": 11,
+        "new_obs_id": null,
+        "old_row": {
+          "obs_id": 31,
+          "track": 3,
+          "frame": {
+            "source": 1,
+            "index": 12
+          },
+          "rect": {
+            "x": 0.5,
+            "y": 0.25,
+            "w": 0.125,
+            "h": 0.5
+          },
+          "origin": "Detection",
+          "score": 0.75,
+          "mask_id": 7,
+          "generation": 2,
+          "revision": 4,
+          "anchor": "Detector",
+          "anchor_criterion": "detector:score",
+          "extent": {
+            "from": 10,
+            "to": 20
+          },
+          "stale": true
+        },
+        "rect": {
+          "x": 0.45,
+          "y": 0.25,
+          "w": 0.125,
+          "h": 0.5
+        },
+        "confidence": 0.5
+      },
+      {
+        "frame": 12,
+        "new_obs_id": 34,
+        "old_row": null,
+        "rect": {
+          "x": 0.5,
+          "y": 0.25,
+          "w": 0.125,
+          "h": 0.5
+        },
+        "confidence": 0.25
+      }
+    ]
+  },
+  {
+    "type": "user",
+    "kind": "create_manual_track",
+    "frame": {
+      "source": 1,
+      "index": 1
+    },
+    "class": 0,
+    "rect": {
+      "x": 0.1,
+      "y": 0.25,
+      "w": 0.125,
+      "h": 0.5
+    }
+  },
+  {
+    "type": "user",
+    "kind": "set_observation_rect",
+    "track": 3,
+    "frame": {
+      "source": 1,
+      "index": 2
+    },
+    "rect": {
+      "x": 0.2,
+      "y": 0.25,
+      "w": 0.125,
+      "h": 0.5
+    }
+  },
+  {
+    "type": "user",
+    "kind": "add_observation",
+    "track": 3,
+    "frame": {
+      "source": 1,
+      "index": 3
+    },
+    "rect": {
+      "x": 0.3,
+      "y": 0.25,
+      "w": 0.125,
+      "h": 0.5
+    },
+    "origin": "Manual"
+  },
+  {
+    "type": "user",
+    "kind": "delete_observation",
+    "track": 3,
+    "frame": {
+      "source": 1,
+      "index": 4
+    }
+  },
+  {
+    "type": "user",
+    "kind": "accept_mask",
+    "track": 3,
+    "frame": {
+      "source": 1,
+      "index": 5
+    },
+    "mask": {
+      "bounds": {
+        "x": 10,
+        "y": 20,
+        "w": 9,
+        "h": 2
+      },
+      "width": 9,
+      "height": 2,
+      "data": [
+        0,
+        0,
+        8,
+        0
+      ]
+    }
+  },
+  {
+    "type": "user",
+    "kind": "revert_mask_to_box",
+    "track": 3,
+    "frame": {
+      "source": 1,
+      "index": 6
+    }
+  },
+  {
+    "type": "user",
+    "kind": "split_track",
+    "track": 3,
+    "at": 7
+  },
+  {
+    "type": "user",
+    "kind": "merge_tracks",
+    "target": 3,
+    "source": 4
+  },
+  {
+    "type": "user",
+    "kind": "delete_track",
+    "track": 3
+  },
+  {
+    "type": "user",
+    "kind": "trim_track",
+    "track": 3,
+    "from": 2,
+    "to": null
+  },
+  {
+    "type": "user",
+    "kind": "suppress_span",
+    "track": 3,
+    "span": {
+      "from": 8,
+      "to": 9
+    }
+  },
+  {
+    "type": "user",
+    "kind": "remove_suppression",
+    "suppression": 5
+  },
+  {
+    "type": "user",
+    "kind": "propagate_geometry",
+    "track": 3,
+    "anchor": {
+      "source": 1,
+      "index": 10
+    },
+    "span": {
+      "from": 10,
+      "to": 12
+    }
+  },
+  {
+    "type": "user",
+    "kind": "interpolate_geometry",
+    "track": 3,
+    "from": {
+      "source": 1,
+      "index": 10
+    },
+    "to": {
+      "source": 1,
+      "index": 14
+    }
+  },
+  {
+    "type": "user",
+    "kind": "interpolate_geometry_in_span",
+    "track": 3,
+    "from": {
+      "source": 1,
+      "index": 10
+    },
+    "to": {
+      "source": 1,
+      "index": 14
+    },
+    "span": {
+      "from": 11,
+      "to": 13
+    }
+  },
+  {
+    "type": "user",
+    "kind": "confirm_track_seed",
+    "track": 3,
+    "frame": {
+      "source": 1,
+      "index": 15
+    }
+  },
+  {
+    "type": "user",
+    "kind": "apply_tracking_patch",
+    "track": 3,
+    "seed": {
+      "source": 1,
+      "index": 16
+    },
+    "boxes": [
+      {
+        "frame": 17,
+        "rect": {
+          "x": 0.4,
+          "y": 0.25,
+          "w": 0.125,
+          "h": 0.5
+        },
+        "confidence": 0.5
+      }
+    ]
+  },
+  {
+    "type": "user",
+    "kind": "set_track_label",
+    "track": 3,
+    "label": "pedestrian"
+  },
+  {
+    "type": "user",
+    "kind": "set_track_class",
+    "track": 3,
+    "class": 1
+  },
+  {
+    "type": "set_observation_geometry",
+    "track": 3,
+    "frame": {
+      "source": 1,
+      "index": 12
+    },
+    "rect": {
+      "x": 0.6,
+      "y": 0.25,
+      "w": 0.125,
+      "h": 0.5
+    },
+    "origin": "Interpolated",
+    "stale": true
+  },
+  {
+    "type": "set_observation_extent",
+    "track": 3,
+    "frame": {
+      "source": 1,
+      "index": 12
+    },
+    "extent": null
+  },
+  {
+    "type": "restore_observations",
+    "observations": [
+      {
+        "obs_id": 31,
+        "track": 3,
+        "frame": {
+          "source": 1,
+          "index": 12
+        },
+        "rect": {
+          "x": 0.5,
+          "y": 0.25,
+          "w": 0.125,
+          "h": 0.5
+        },
+        "origin": "Detection",
+        "score": 0.75,
+        "mask_id": 7,
+        "generation": 2,
+        "revision": 4,
+        "anchor": "Detector",
+        "anchor_criterion": "detector:score",
+        "extent": {
+          "from": 10,
+          "to": 20
+        },
+        "stale": true
+      }
+    ],
+    "masks": [
+      {
+        "mask_id": 7,
+        "obs_id": 31,
+        "bounds": {
+          "x": 10,
+          "y": 20,
+          "w": 9,
+          "h": 2
+        },
+        "width": 9,
+        "height": 2,
+        "revision": 4,
+        "blob": "abababababababababababababababababababababababababababababababab"
+      }
+    ]
+  },
+  {
+    "type": "clear_observations",
+    "targets": [
+      [
+        3,
+        {
+          "source": 1,
+          "index": 12
+        }
+      ],
+      [
+        4,
+        {
+          "source": 1,
+          "index": 13
+        }
+      ]
+    ]
+  },
+  {
+    "type": "restore_track",
+    "track": {
+      "track_id": 3,
+      "class": 1,
+      "label": "cyclist",
+      "origin": "Detection",
+      "status": {
+        "Ended": {
+          "last_frame": 40,
+          "reason": "EndedByUser"
+        }
+      },
+      "revision": 4
+    },
+    "observations": [
+      {
+        "obs_id": 31,
+        "track": 3,
+        "frame": {
+          "source": 1,
+          "index": 12
+        },
+        "rect": {
+          "x": 0.5,
+          "y": 0.25,
+          "w": 0.125,
+          "h": 0.5
+        },
+        "origin": "Detection",
+        "score": 0.75,
+        "mask_id": 7,
+        "generation": 2,
+        "revision": 4,
+        "anchor": "Detector",
+        "anchor_criterion": "detector:score",
+        "extent": {
+          "from": 10,
+          "to": 20
+        },
+        "stale": true
+      }
+    ],
+    "masks": [
+      {
+        "mask_id": 7,
+        "obs_id": 31,
+        "bounds": {
+          "x": 10,
+          "y": 20,
+          "w": 9,
+          "h": 2
+        },
+        "width": 9,
+        "height": 2,
+        "revision": 4,
+        "blob": "abababababababababababababababababababababababababababababababab"
+      }
+    ],
+    "suppressions": [
+      {
+        "suppression_id": 5,
+        "track": 3,
+        "from": 14,
+        "to": 18,
+        "revision": 4
+      }
+    ],
+    "session_map": [
+      [
+        1,
+        2
+      ],
+      [
+        2,
+        2
+      ]
+    ]
+  },
+  {
+    "type": "delete_track",
+    "track": 3
+  },
+  {
+    "type": "merge_track",
+    "first": 3,
+    "second": 4,
+    "moved_suppressions": [
+      5,
+      6
+    ],
+    "first_status": "Active"
+  },
+  {
+    "type": "set_track_status",
+    "track": 3,
+    "status": {
+      "Ended": {
+        "last_frame": 40,
+        "reason": "SplitByUser"
+      }
+    }
+  },
+  {
+    "type": "set_track_label",
+    "track": 3,
+    "label": null
+  },
+  {
+    "type": "restore_suppression",
+    "row": {
+      "suppression_id": 5,
+      "track": 3,
+      "from": 14,
+      "to": 18,
+      "revision": 4
+    }
+  },
+  {
+    "type": "clear_mask",
+    "observation": 31
+  },
+  {
+    "type": "restore_mask_row",
+    "row": {
+      "mask_id": 7,
+      "obs_id": 31,
+      "bounds": {
+        "x": 10,
+        "y": 20,
+        "w": 9,
+        "h": 2
+      },
+      "width": 9,
+      "height": 2,
+      "data": [
+        0,
+        0,
+        8,
+        0
+      ],
+      "revision": 4
+    }
+  },
+  {
+    "type": "batch",
+    "parts": [
+      {
+        "type": "delete_track",
+        "track": 4
+      },
+      {
+        "type": "clear_mask",
+        "observation": 32
+      }
+    ]
+  }
+]

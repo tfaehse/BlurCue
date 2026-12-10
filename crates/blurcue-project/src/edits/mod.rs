@@ -25,6 +25,7 @@ use crate::observations as store;
 use crate::observations::{ObsRow, SuppRow, TrackRow};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 use blurcue_domain::{
@@ -34,6 +35,8 @@ use blurcue_domain::{
 };
 
 mod execute;
+#[cfg(test)]
+mod golden;
 mod inverse;
 mod materialize;
 
@@ -249,6 +252,34 @@ fn require_track(conn: &Connection, track: TrackId) -> ProjectResult<TrackRow> {
     store::track_row(conn, track)?.ok_or_else(|| invalid(format!("unknown track {track:?}")))
 }
 
+// ---- edit-log payload format -------------------------------------------------
+
+/// Payload format of `command_json` / `inverse_json` written by this build.
+///
+/// The payloads are serde JSON of [`StoredCommand`], tagged by variant and
+/// field names. Every row records the format it was written in
+/// (`format_version` column, schema v3; older rows default to 1), and
+/// [`decode_stored_json`] decodes each row by ITS format. Renaming or
+/// reshaping a variant or field (in [`StoredCommand`], or in a type it
+/// embeds such as [`EditCommand`] or the row snapshots) changes the format:
+/// bump this constant and teach `decode_stored_json` to upgrade the older
+/// format, so existing undo history keeps decoding. The golden test
+/// `edit_log_format_v1_golden_decodes` pins format 1 and fails on such a
+/// change.
+pub(crate) const EDIT_FORMAT_VERSION: i64 = 1;
+
+/// Decodes one edit-log payload written in `format` (mask payloads still
+/// externalized; [`parse_stored`] resolves them).
+fn decode_stored_json(json: &str, format: i64) -> ProjectResult<StoredCommand> {
+    match format {
+        1 => serde_json::from_str(json).map_err(|e| corrupt(format!("bad stored command: {e}"))),
+        f if f > EDIT_FORMAT_VERSION => Err(corrupt(format!(
+            "edit history format {f} was written by a newer BlurCue (this build reads up to {EDIT_FORMAT_VERSION})"
+        ))),
+        f => Err(corrupt(format!("unknown edit history format {f}"))),
+    }
+}
+
 // ---- transaction drivers ----------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -257,9 +288,10 @@ struct EditLogRow {
     base_revision: i64,
     inverse_json: String,
     prev_live_top: i64,
+    format_version: i64,
 }
 
-const EDIT_COLS: &str = "seq, command_json, base_revision, resulting_revision, applied_at_ms, inverse_json, prev_live_top";
+const EDIT_COLS: &str = "seq, command_json, base_revision, resulting_revision, applied_at_ms, inverse_json, prev_live_top, format_version";
 
 fn load_edit_row(conn: &Connection, seq: i64) -> ProjectResult<EditLogRow> {
     conn.query_row(
@@ -271,6 +303,7 @@ fn load_edit_row(conn: &Connection, seq: i64) -> ProjectResult<EditLogRow> {
                 base_revision: r.get(2)?,
                 inverse_json: r.get(5)?,
                 prev_live_top: r.get(6)?,
+                format_version: r.get(7)?,
             })
         },
     )
@@ -278,9 +311,8 @@ fn load_edit_row(conn: &Connection, seq: i64) -> ProjectResult<EditLogRow> {
     .ok_or_else(|| corrupt(format!("edit log row {seq} missing")))
 }
 
-fn parse_stored(conn: &Connection, json: &str) -> ProjectResult<StoredCommand> {
-    let mut cmd: StoredCommand =
-        serde_json::from_str(json).map_err(|e| corrupt(format!("bad stored command: {e}")))?;
+fn parse_stored(conn: &Connection, json: &str, format: i64) -> ProjectResult<StoredCommand> {
+    let mut cmd = decode_stored_json(json, format)?;
     let mut missing: Option<ProjectError> = None;
     for_each_mask_row(&mut cmd, &mut |row| {
         if let Some(key) = row.blob.take() {
@@ -368,7 +400,7 @@ fn record_and_finish(
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     conn.execute(
-        &format!("INSERT INTO edits ({EDIT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
+        &format!("INSERT INTO edits ({EDIT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
         params![
             seq,
             serde_json::to_string(&externalize_masks(conn, edit.forward)?)
@@ -379,6 +411,7 @@ fn record_and_finish(
             serde_json::to_string(&externalize_masks(conn, edit.inverse)?)
                 .map_err(|e| corrupt(format!("serialize inverse: {e}")))?,
             edit.prev_live_top,
+            EDIT_FORMAT_VERSION,
         ],
     )?;
     let new_live_top = if edit.row_becomes_top {
@@ -540,8 +573,8 @@ pub(crate) fn undo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
     // counter of committed edits - undo/redo applications bump it too - so no
     // numeric relation to row.resulting_revision holds here.)
     let row = load_edit_row(&tx, top)?;
-    let forward = parse_stored(&tx, &row.inverse_json)?;
-    let inverse = parse_stored(&tx, &row.command_json)?;
+    let forward = parse_stored(&tx, &row.inverse_json, row.format_version)?;
+    let inverse = parse_stored(&tx, &row.command_json, row.format_version)?;
     let rev = RevisionId(head.0 + 1);
     let effects = execute(&tx, &forward, rev)?;
     record_and_finish(
@@ -557,8 +590,14 @@ pub(crate) fn undo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
         false,
     )?;
     tx.execute(
-        "INSERT INTO redo_stack (command_json, inverse_json, base_revision) VALUES (?1, ?2, ?3)",
-        params![row.command_json, row.inverse_json, row.base_revision],
+        "INSERT INTO redo_stack (command_json, inverse_json, base_revision, format_version)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            row.command_json,
+            row.inverse_json,
+            row.base_revision,
+            row.format_version
+        ],
     )?;
     tx.commit()?;
     Ok(EditOutcome {
@@ -576,7 +615,7 @@ pub(crate) fn redo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
     }
     let entry = tx
         .query_row(
-            "SELECT entry_id, command_json, inverse_json, base_revision FROM redo_stack
+            "SELECT entry_id, command_json, inverse_json, format_version FROM redo_stack
              ORDER BY entry_id DESC LIMIT 1",
             [],
             |r| {
@@ -590,9 +629,9 @@ pub(crate) fn redo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
         )
         .optional()?
         .ok_or_else(|| invalid("nothing to redo"))?;
-    let (entry_id, command_json, inverse_json, _original_base) = entry;
-    let forward = parse_stored(&tx, &command_json)?;
-    let inverse = parse_stored(&tx, &inverse_json)?;
+    let (entry_id, command_json, inverse_json, format) = entry;
+    let forward = parse_stored(&tx, &command_json, format)?;
+    let inverse = parse_stored(&tx, &inverse_json, format)?;
     let rev = RevisionId(head.0 + 1);
     let live_top_before = store::live_top(&tx)?;
     let effects = execute(&tx, &forward, rev)?;
@@ -618,6 +657,236 @@ pub(crate) fn redo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
         created_tracks: effects.created_tracks,
         created_suppressions: effects.created_suppressions,
     })
+}
+
+// ---- machine (analysis-internal) edits -------------------------------------
+
+/// Applies `cmds` as analysis-internal changes in ONE transaction: each
+/// command is materialized and executed exactly like the user edit of the
+/// same kind (identical row effects), but nothing is recorded in the edit
+/// log. The head revision, the live undo chain and the redo stack are left
+/// untouched, and rows are stamped at the current head - the same contract
+/// as analysis ingest. A person's undo therefore never reverts (or steps
+/// through) automatic analysis results. All-or-nothing: the first failing
+/// command rolls the whole group back.
+pub(crate) fn apply_machine_edits(
+    conn: &mut Connection,
+    cmds: Vec<EditCommand>,
+) -> ProjectResult<EditOutcome> {
+    let tx = begin(conn)?;
+    let head = store::head_revision(&tx)?;
+    let mut created_tracks = Vec::new();
+    let mut created_suppressions = Vec::new();
+    for cmd in cmds {
+        let materialized = materialize(&tx, cmd, head)?;
+        let effects = execute(&tx, &materialized, head)?;
+        created_tracks.extend(effects.created_tracks);
+        created_suppressions.extend(effects.created_suppressions);
+    }
+    tx.commit()?;
+    Ok(EditOutcome {
+        revision: head,
+        created_tracks,
+        created_suppressions,
+    })
+}
+
+/// Analysis-internal [`EditCommand::MergeTracks`]: identical row effects
+/// (observations, suppressions, session map, end status), applied as a
+/// machine edit (see [`apply_machine_edits`]).
+///
+/// A machine change is not on the undo stack, so every inverse already
+/// recorded there must keep applying afterwards. A merge deletes `source`
+/// and moves rows onto `target`, which would void recorded inverses that
+/// touch either track; it is therefore refused with
+/// [`ProjectError::InvalidEdit`] when the live undo chain or the redo stack
+/// refers to `target` or `source` (a track the person has worked on stays
+/// their call to merge).
+pub(crate) fn merge_machine_tracks(
+    conn: &mut Connection,
+    target: TrackId,
+    source: TrackId,
+) -> ProjectResult<()> {
+    let tx = begin(conn)?;
+    let head = store::head_revision(&tx)?;
+    let referenced = history_tracks(&tx)?;
+    for track in [target, source] {
+        if referenced.contains(&track.0) {
+            return Err(invalid(format!(
+                "track {} is referenced by the undo/redo history",
+                track.0
+            )));
+        }
+    }
+    let materialized = materialize(&tx, EditCommand::MergeTracks { target, source }, head)?;
+    execute(&tx, &materialized, head)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Rows a stored command refers to, by kind. Observation and suppression ids
+/// are resolved to their current track by [`history_tracks`].
+#[derive(Default)]
+struct HistoryRefs {
+    tracks: HashSet<u64>,
+    observations: HashSet<i64>,
+    suppressions: HashSet<u64>,
+}
+
+impl HistoryRefs {
+    fn collect(&mut self, cmd: &StoredCommand) {
+        match cmd {
+            StoredCommand::CreateManualTrack { track, obs, .. }
+            | StoredCommand::AddObservation { track, obs, .. } => {
+                self.tracks.insert(*track);
+                self.observations.insert(*obs);
+            }
+            StoredCommand::AcceptMask { mask } | StoredCommand::RestoreMaskRow { row: mask } => {
+                self.observations.insert(mask.obs_id);
+            }
+            StoredCommand::SuppressSpan {
+                track, suppression, ..
+            } => {
+                self.tracks.insert(*track);
+                self.suppressions.insert(*suppression);
+            }
+            StoredCommand::SplitTrack { first, second, .. }
+            | StoredCommand::MergeTrack { first, second, .. } => {
+                self.tracks.insert(*first);
+                self.tracks.insert(*second);
+            }
+            StoredCommand::PropagateGeometry { track, .. }
+            | StoredCommand::InterpolateGeometry { track, .. }
+            | StoredCommand::TrackingPatch { track, .. }
+            | StoredCommand::SetObservationGeometry { track, .. }
+            | StoredCommand::SetObservationExtent { track, .. }
+            | StoredCommand::DeleteTrack { track }
+            | StoredCommand::SetTrackStatus { track, .. }
+            | StoredCommand::SetTrackLabel { track, .. } => {
+                self.tracks.insert(*track);
+            }
+            StoredCommand::User(user) => self.collect_user(user),
+            StoredCommand::RestoreObservations {
+                observations,
+                masks,
+            } => self.collect_rows(observations, masks),
+            StoredCommand::ClearObservations { targets } => {
+                self.tracks.extend(targets.iter().map(|(track, _)| *track));
+            }
+            StoredCommand::RestoreTrack {
+                track,
+                observations,
+                masks,
+                suppressions,
+                ..
+            } => {
+                self.tracks.insert(track.track_id.0);
+                self.collect_rows(observations, masks);
+                for row in suppressions {
+                    self.tracks.insert(row.track.0);
+                    self.suppressions.insert(row.suppression_id);
+                }
+            }
+            StoredCommand::RestoreSuppression { row } => {
+                self.tracks.insert(row.track.0);
+                self.suppressions.insert(row.suppression_id);
+            }
+            StoredCommand::ClearMask { observation } => {
+                self.observations.insert(*observation);
+            }
+            StoredCommand::Batch { parts } => parts.iter().for_each(|part| self.collect(part)),
+        }
+    }
+
+    fn collect_rows(&mut self, observations: &[ObsRow], masks: &[MaskRow]) {
+        for row in observations {
+            self.tracks.insert(row.track.0);
+            self.observations.insert(row.obs_id);
+        }
+        self.observations.extend(masks.iter().map(|m| m.obs_id));
+    }
+
+    fn collect_user(&mut self, cmd: &EditCommand) {
+        match cmd {
+            EditCommand::CreateManualTrack { .. } => {}
+            EditCommand::SetObservationRect { track, .. }
+            | EditCommand::AddObservation { track, .. }
+            | EditCommand::DeleteObservation { track, .. }
+            | EditCommand::AcceptMask { track, .. }
+            | EditCommand::RevertMaskToBox { track, .. }
+            | EditCommand::SplitTrack { track, .. }
+            | EditCommand::DeleteTrack { track }
+            | EditCommand::TrimTrack { track, .. }
+            | EditCommand::SuppressSpan { track, .. }
+            | EditCommand::PropagateGeometry { track, .. }
+            | EditCommand::InterpolateGeometry { track, .. }
+            | EditCommand::InterpolateGeometryInSpan { track, .. }
+            | EditCommand::ConfirmTrackSeed { track, .. }
+            | EditCommand::ApplyTrackingPatch { track, .. }
+            | EditCommand::SetTrackLabel { track, .. }
+            | EditCommand::SetTrackClass { track, .. } => {
+                self.tracks.insert(track.0);
+            }
+            EditCommand::MergeTracks { target, source } => {
+                self.tracks.insert(target.0);
+                self.tracks.insert(source.0);
+            }
+            EditCommand::RemoveSuppression { suppression } => {
+                self.suppressions.insert(*suppression);
+            }
+        }
+    }
+}
+
+/// Every track the live undo chain or the redo stack refers to, directly or
+/// through an observation / suppression it names (resolved against the
+/// current state). Mask payloads are not loaded.
+fn history_tracks(conn: &Connection) -> ProjectResult<HashSet<u64>> {
+    let mut refs = HistoryRefs::default();
+    let mut seq = store::live_top(conn)?;
+    while seq > 0 {
+        let row = load_edit_row(conn, seq)?;
+        refs.collect(&decode_stored_json(&row.command_json, row.format_version)?);
+        refs.collect(&decode_stored_json(&row.inverse_json, row.format_version)?);
+        seq = row.prev_live_top;
+    }
+    let mut stmt =
+        conn.prepare("SELECT command_json, inverse_json, format_version FROM redo_stack")?;
+    let redo = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (command, inverse, format) in redo {
+        refs.collect(&decode_stored_json(&command, format)?);
+        refs.collect(&decode_stored_json(&inverse, format)?);
+    }
+    let mut tracks = refs.tracks;
+    for obs in refs.observations {
+        let owner: Option<i64> = conn
+            .query_row(
+                "SELECT track_id FROM observations WHERE obs_id = ?1",
+                params![obs],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tracks.extend(owner.map(|t| t as u64));
+    }
+    for supp in refs.suppressions {
+        let owner: Option<i64> = conn
+            .query_row(
+                "SELECT track_id FROM suppressions WHERE suppression_id = ?1",
+                params![supp as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tracks.extend(owner.map(|t| t as u64));
+    }
+    Ok(tracks)
 }
 
 fn begin(conn: &mut Connection) -> ProjectResult<Transaction<'_>> {
@@ -1086,7 +1355,7 @@ mod tests {
         legacy["mask"]["data"] = serde_json::to_value(&row.data).unwrap();
         let parsed = guard
             .doc
-            .with_connection(|c| Ok(parse_stored(c, &legacy.to_string()).unwrap()))
+            .with_connection(|c| Ok(parse_stored(c, &legacy.to_string(), 1).unwrap()))
             .unwrap();
         assert_eq!(parsed, StoredCommand::AcceptMask { mask: row });
     }

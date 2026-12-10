@@ -14,9 +14,13 @@
 //!   re-ingest under the reanalysis rules never touches manual rows and
 //!   suppressions remain visibility spans, so a rerun cannot resurrect a
 //!   suppressed interval.
-//! - stable project track ids are reconciled across generations through the
-//!   document's session map (session ids restart per run; objects continue
-//!   the track they had before).
+//! - stable project track ids are reconciled across generations by class
+//!   and geometry, never by session id (ids restart per run and a rerun may
+//!   renumber objects): a session's first detection continues an earlier
+//!   analysis track of the same class that it overlaps (IoU) near that
+//!   frame and no other session of the run has claimed; otherwise it starts
+//!   a new track. Suppressions therefore stay on the object they were made
+//!   on.
 //! - on failure or cancellation the staging file is removed; the open
 //!   document was never touched.
 

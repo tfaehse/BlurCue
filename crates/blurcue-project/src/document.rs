@@ -267,7 +267,9 @@ impl ProjectDocument {
 
     /// Appends one presented frame with its finalized detections and tracker
     /// events. Maps inference session tracks to stable project tracks on
-    /// first sight. Enforces the reanalysis rules:
+    /// first sight: within a generation by session id, across generations by
+    /// class and geometry (see `resolve_session`), never by session id alone.
+    /// Enforces the reanalysis rules:
     ///
     /// * generated observations of earlier generations are replaced for
     ///   frames being re-ingested (an accepted mask survives on the new row);
@@ -302,8 +304,12 @@ impl ProjectDocument {
             }
         }
 
-        // 1. First-seen events allocate tracks before any detection runs.
+        // 1. First-seen events. A session that also has a detection in this
+        // frame defers its track resolution to that detection, so the
+        // cross-generation reconciliation can use its geometry; a first sight
+        // without geometry always allocates a new track.
         let mut new_tracks = Vec::new();
+        let mut first_seen: HashMap<u64, (ClassId, TrackOrigin)> = HashMap::new();
         for event in &frame.track_events {
             if let TrackEvent::SessionFirstSeen {
                 session_track,
@@ -311,12 +317,21 @@ impl ProjectDocument {
                 origin,
             } = event
             {
+                if frame
+                    .detections
+                    .iter()
+                    .any(|d| d.session_track == *session_track)
+                {
+                    first_seen.insert(*session_track, (*class, *origin));
+                    continue;
+                }
                 resolve_session(
                     &tx,
                     &mut self.session_cache,
                     generation,
                     *session_track,
                     Some((*class, *origin)),
+                    None,
                     head,
                     &mut new_tracks,
                 )?;
@@ -338,7 +353,13 @@ impl ProjectDocument {
                 &mut self.session_cache,
                 generation,
                 det.session_track,
-                Some((det.class, TrackOrigin::Detection)),
+                Some(
+                    first_seen
+                        .get(&det.session_track)
+                        .copied()
+                        .unwrap_or((det.class, TrackOrigin::Detection)),
+                ),
+                Some((frame.key, det.rect)),
                 head,
                 &mut new_tracks,
             )?;
@@ -441,6 +462,7 @@ impl ProjectDocument {
                         &mut self.session_cache,
                         generation,
                         *session_track,
+                        None,
                         None,
                         head,
                         &mut new_tracks,
@@ -662,6 +684,28 @@ impl ProjectDocument {
         edits::apply_user_edits_batch(&mut self.conn, cmds, expected_base)
     }
 
+    /// Applies analysis-internal changes (offline gap bridging, backward
+    /// backfill patches) in ONE transaction. Each command has exactly the row
+    /// effects of the same user edit, but it is NOT an edit: no edit-log row,
+    /// no undo step, the head revision, undo chain and redo stack are
+    /// untouched (the contract of analysis ingest). All-or-nothing.
+    pub fn apply_machine_edits(
+        &mut self,
+        cmds: Vec<blurcue_domain::EditCommand>,
+    ) -> ProjectResult<EditOutcome> {
+        edits::apply_machine_edits(&mut self.conn, cmds)
+    }
+
+    /// Analysis-internal tracklet merge: the row effects of
+    /// [`blurcue_domain::EditCommand::MergeTracks`] applied as a machine
+    /// change (see [`Self::apply_machine_edits`]), so a person's undo never
+    /// un-merges an automatic link. Refused with
+    /// [`ProjectError::InvalidEdit`] when the undo/redo history refers to
+    /// either track: their recorded inverses must keep applying.
+    pub fn merge_machine_tracks(&mut self, target: TrackId, source: TrackId) -> ProjectResult<()> {
+        edits::merge_machine_tracks(&mut self.conn, target, source)
+    }
+
     /// Undoes the top live command by committing its stored inverse as a new
     /// edit. Same stale checks as [`Self::apply_edit`].
     pub fn undo(&mut self, expected_base: RevisionId) -> ProjectResult<EditOutcome> {
@@ -858,43 +902,60 @@ impl ProjectDocument {
     }
 }
 
+/// Minimum IoU between a first-sight detection and an earlier generation's
+/// row for the session to continue that earlier track.
+const RECONCILE_MIN_IOU: f32 = 0.3;
+
+/// Frames either side of the first sight searched for earlier-generation
+/// rows (a borderline detection may start a track a frame earlier or later).
+const RECONCILE_FRAME_WINDOW: u32 = 2;
+
 /// Looks up (or allocates) the stable project track for an inference session
 /// track. `create` carries the class/origin for allocation on first sight;
-/// `None` requires an existing mapping. A free function so it can be called
-/// while a transaction borrows the connection.
+/// `None` requires an existing mapping in the current generation. `sight` is
+/// the frame and detection rect of the first sight, when there is one.
+///
+/// Session ids restart per analysis run and ByteTrack numbers tracks in
+/// creation order, so a session id says nothing about which object it is in
+/// another generation: a rerun with different settings (or one changed
+/// borderline detection) renumbers everything. A session seen for the first
+/// time in a generation therefore continues an existing track only when that
+/// track has the same class, came from analysis (an earlier generation's
+/// session map names it; user-drawn tracks are never claimed), is not yet
+/// claimed by another session of this generation, and has a row within
+/// [`RECONCILE_FRAME_WINDOW`] frames whose IoU with the first-sight
+/// detection is at least [`RECONCILE_MIN_IOU`]. The best IoU wins; ties go
+/// to the nearer frame, then the lower track id. Otherwise a new track is
+/// allocated. That continuity keeps generated-observation replacement and
+/// suppressions with the object they were made on. A free function so it can
+/// be called while a transaction borrows the connection.
+#[allow(clippy::too_many_arguments)]
 fn resolve_session(
     tx: &Connection,
     cache: &mut HashMap<(u32, u64), TrackId>,
     generation: u32,
     session_track: u64,
     create: Option<(ClassId, TrackOrigin)>,
+    sight: Option<(FrameKey, NormalizedRect)>,
     head: RevisionId,
     new_tracks: &mut Vec<TrackId>,
 ) -> ProjectResult<TrackId> {
     if let Some(track) = cache.get(&(generation, session_track)) {
         return Ok(*track);
     }
-    // Current generation first, then the latest earlier generation: session
-    // ids restart per analysis run, and a reanalysis of the same source sees
-    // the same objects in the same order, so session N continues the track it
-    // had before. That continuity is what makes generated-observation
-    // replacement (and suppression survival) work across generations.
+    // This generation's mapping (the cache is per handle; the table survives
+    // a reopen mid-generation).
     let existing: Option<i64> = tx
         .query_row(
             "SELECT track_id FROM session_map
-             WHERE session_track = ?1 ORDER BY generation DESC LIMIT 1",
-            params![session_track as i64],
+             WHERE generation = ?1 AND session_track = ?2",
+            params![generation as i64, session_track as i64],
             |r| r.get(0),
         )
         .optional()?;
     if let Some(id) = existing {
         let track = TrackId(id as u64);
         cache.insert((generation, session_track), track);
-        tx.execute(
-            "INSERT OR REPLACE INTO session_map (generation, session_track, track_id)
-             VALUES (?1, ?2, ?3)",
-            params![generation as i64, session_track as i64, id],
-        )?;
         return Ok(track);
     }
     let Some((class, origin)) = create else {
@@ -904,6 +965,16 @@ fn resolve_session(
     };
     if !store::class_exists(tx, class)? {
         return Err(InvalidEdit(format!("unknown class {class:?}")));
+    }
+    if let Some((frame, rect)) = sight
+        && let Some(track) = reconcile_track(tx, generation, class, frame, rect)?
+    {
+        tx.execute(
+            "INSERT INTO session_map (generation, session_track, track_id) VALUES (?1, ?2, ?3)",
+            params![generation as i64, session_track as i64, track.0 as i64],
+        )?;
+        cache.insert((generation, session_track), track);
+        return Ok(track);
     }
     let track = TrackId(store::bump_counter(tx, store::META_NEXT_TRACK)? as u64);
     store::insert_track(
@@ -924,6 +995,73 @@ fn resolve_session(
     cache.insert((generation, session_track), track);
     new_tracks.push(track);
     Ok(track)
+}
+
+/// The earlier analysis track a first-sight detection continues, if any (see
+/// [`resolve_session`] for the rule).
+fn reconcile_track(
+    tx: &Connection,
+    generation: u32,
+    class: ClassId,
+    frame: FrameKey,
+    rect: NormalizedRect,
+) -> ProjectResult<Option<TrackId>> {
+    let from = frame.index.0.saturating_sub(RECONCILE_FRAME_WINDOW);
+    let to = frame.index.0.saturating_add(RECONCILE_FRAME_WINDOW);
+    let mut stmt = tx.prepare(
+        "SELECT o.track_id, o.frame_index, o.x, o.y, o.w, o.h
+         FROM observations o JOIN tracks t ON t.track_id = o.track_id
+         WHERE t.class_id = ?1 AND o.source_id = ?2
+           AND o.frame_index BETWEEN ?3 AND ?4
+           AND EXISTS (SELECT 1 FROM session_map m
+                       WHERE m.track_id = o.track_id AND m.generation < ?5)
+           AND NOT EXISTS (SELECT 1 FROM session_map m
+                           WHERE m.track_id = o.track_id AND m.generation = ?5)",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            class.0 as i64,
+            frame.source.0 as i64,
+            from as i64,
+            to as i64,
+            generation as i64
+        ],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, f64>(5)?,
+            ))
+        },
+    )?;
+    // Best IoU, then nearer frame, then lower track id.
+    let mut best: Option<(f32, u32, u64)> = None;
+    for row in rows {
+        let (track, frame_index, x, y, w, h) = row?;
+        let Ok(other) = NormalizedRect::new(x as f32, y as f32, w as f32, h as f32) else {
+            continue;
+        };
+        let iou = rect.iou(&other);
+        if iou < RECONCILE_MIN_IOU {
+            continue;
+        }
+        let dist = (frame_index as u32).abs_diff(frame.index.0);
+        let track = track as u64;
+        let better = match best {
+            None => true,
+            Some((b_iou, b_dist, b_track)) => {
+                iou > b_iou
+                    || (iou == b_iou && (dist < b_dist || (dist == b_dist && track < b_track)))
+            }
+        };
+        if better {
+            best = Some((iou, dist, track));
+        }
+    }
+    Ok(best.map(|(_, _, track)| TrackId(track)))
 }
 
 impl std::fmt::Debug for ProjectDocument {
@@ -1048,6 +1186,8 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE edit_mask_blobs;
+             ALTER TABLE edits DROP COLUMN format_version;
+             ALTER TABLE redo_stack DROP COLUMN format_version;
              UPDATE meta SET value = '1' WHERE key = 'schema_version';",
         )
         .unwrap();

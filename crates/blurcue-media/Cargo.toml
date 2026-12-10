@@ -17,12 +17,13 @@ hex = { workspace = true }
 
 [build-dependencies]
 pkg-config = "0.3"
+cc = "1"
 
 [dev-dependencies]
 # Integration tests synthesize fixtures with the ffmpeg CLI when available.
 tempfile = "3"
 
-# Custom cfgs emitted by build.rs from the pkg-config libav versions; they
+# Custom cfgs emitted by build.rs from the libav major versions; they
 # select the struct layouts in src/ffi.rs.
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = [

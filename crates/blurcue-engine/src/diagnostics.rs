@@ -1,4 +1,4 @@
-//! Headless engine selfcheck for installed-artifact validation (G9).
+//! Headless engine selfcheck for installed-artifact validation.
 //!
 //! The desktop binary's `--selfcheck` entry point calls this. It exercises
 //! resource resolution from the installed location, media probe + decode,

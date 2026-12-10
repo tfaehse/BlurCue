@@ -129,7 +129,7 @@ pub struct Detection {
     pub score: f32,
 }
 
-/// Per-frame detector execution trace (G3 evidence).
+/// Per-frame detector execution trace (proves batch-one, per-view calls).
 ///
 /// `detect_frame` returns one trace for the single frame it processed;
 /// callers aggregate across frames by summing `frames`, `view_calls`,

@@ -57,7 +57,9 @@ impl BlurCueApp {
     /// The Activity strip: shown only when a job is active, recently finished,
     /// or a model download is running (recovers 36px of canvas height when idle).
     pub(super) fn draw_activity(&mut self, ctx: &egui::Context) {
-        let has_activity = !self.jobs.is_empty() || self.pending_both.is_some();
+        // The pending "Track both directions" run (held by the engine).
+        let pending_both = self.bridge.pending_both_directions();
+        let has_activity = !self.jobs.is_empty() || pending_both.is_some();
         if !has_activity {
             return;
         }
@@ -75,15 +77,13 @@ impl BlurCueApp {
             // "Track both directions" is ONE activity entry: its two leg
             // jobs are hidden and an aggregate row (combined units, the
             // legs still running as the stage) stands in for them.
-            let both_legs: [u64; 2] = self
-                .pending_both
-                .as_ref()
-                .map(|p| [p.fwd_job, p.bwd_job])
+            let both_legs: [u64; 2] = pending_both
+                .map(|p| [p.forward, p.backward])
                 .unwrap_or([0, 0]);
-            let both_active = self.pending_both.is_some();
+            let both_active = pending_both.is_some();
             // The aggregate stage string ("forward · backward" — the legs
             // still running) lives long enough for the row's borrow.
-            let both_stage_string: Option<String> = self.pending_both.as_ref().map(|pending| {
+            let both_stage_string: Option<String> = pending_both.map(|pending| {
                 let legs: Vec<&JobRecord> = self
                     .jobs
                     .iter()
@@ -91,17 +91,17 @@ impl BlurCueApp {
                     .collect();
                 let remaining = [
                     (
-                        pending.bwd_job,
+                        pending.backward,
                         legs.iter()
-                            .find(|j| j.id == pending.bwd_job)
+                            .find(|j| j.id == pending.backward)
                             .map(|j| j.finished.is_some())
                             .unwrap_or(false),
                         "backward",
                     ),
                     (
-                        pending.fwd_job,
+                        pending.forward,
                         legs.iter()
-                            .find(|j| j.id == pending.fwd_job)
+                            .find(|j| j.id == pending.forward)
                             .map(|j| j.finished.is_some())
                             .unwrap_or(false),
                         "forward",
@@ -137,7 +137,7 @@ impl BlurCueApp {
                     output: None,
                 })
                 .collect();
-            if let Some(pending) = self.pending_both.as_ref() {
+            if let Some(pending) = pending_both {
                 let legs: Vec<&JobRecord> = self
                     .jobs
                     .iter()
@@ -154,7 +154,7 @@ impl BlurCueApp {
                 rows.insert(
                     0,
                     JobRow {
-                        id: pending.fwd_job,
+                        id: pending.forward,
                         kind: JobKindUi::Propagation,
                         label: "Track both directions",
                         completed,
@@ -200,18 +200,10 @@ impl BlurCueApp {
             };
             match jobs::show(ui, &p, &data) {
                 Some(JobStripAction::Cancel(id)) => {
-                    self.bridge.cancel_job(id);
                     // Cancelling either leg of "Track both directions"
-                    // discards the WHOLE operation (the Terminal handler
-                    // drops every held result — nothing lands alone).
-                    if let Some(pending) = self.pending_both.as_ref() {
-                        let ids = [pending.fwd_job, pending.bwd_job];
-                        if ids.contains(&id) {
-                            for other in ids {
-                                self.bridge.cancel_job(other);
-                            }
-                        }
-                    }
+                    // cancels both and discards the WHOLE operation in the
+                    // engine (nothing lands alone).
+                    self.bridge.cancel_job(id);
                     self.toast("Cancelling…", ToastKind::Warn);
                 }
                 Some(JobStripAction::ToggleExpand) => {
@@ -373,7 +365,7 @@ impl BlurCueApp {
                 Some(crate::ui::dock::ResultOutcome::Succeeded) => {
                     if self.tracks.is_empty() {
                         crate::ui::dock::zero_detection_message(
-                            &self.model_settings.detector.selected_classes,
+                            &self.model_settings.engine.detector.selected_classes,
                         )
                     } else {
                         "Auto-annotate complete".to_string()
@@ -514,7 +506,7 @@ impl BlurCueApp {
                         .cloned()
                 });
                 let caps = self.cached_caps.clone();
-                let effect = self.model_settings.render.effect;
+                let effect = self.model_settings.engine.render.effect;
                 let redaction_label = effect.as_str();
                 // The post-analysis FIRST SCREEN: the dock shows the result
                 // panel (cloned outcome — the panel borrows only classes).
@@ -524,7 +516,7 @@ impl BlurCueApp {
                         let duration_seconds = self.source_info().map(|s| s.duration_seconds);
                         crate::ui::dock::ResultPanel {
                             outcome,
-                            classes: self.model_settings.detector.selected_classes.clone(),
+                            classes: self.model_settings.engine.detector.selected_classes.clone(),
                             tracks: self.tracks.len(),
                             revision: self
                                 .project
@@ -552,7 +544,7 @@ impl BlurCueApp {
                     stale: &self.stale,
                     times: &self.times,
                     caps: &caps,
-                    masks_enabled: self.model_settings.masks_enabled,
+                    masks_enabled: self.model_settings.engine.masks.enabled,
                     redaction_label,
                     manual_track: is_manual,
                     compact,
@@ -579,7 +571,7 @@ impl BlurCueApp {
         // No project: the centered Open target owns the window.
         if self.project.is_none() {
             let caps = self.cached_caps.clone();
-            let det_variant = self.model_settings.detector.variant;
+            let det_variant = self.model_settings.engine.detector.variant;
             let statuses = self.bridge.delivery_statuses();
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(p.surface))
@@ -620,7 +612,7 @@ impl BlurCueApp {
                         }
                         Some(EmptyAction::SelectDetectorVariant(v)) => {
                             let mut next = self.bridge.settings();
-                            next.detector.variant = v;
+                            next.engine.detector.variant = v;
                             if let Err(e) = self.bridge.set_settings(next.clone()) {
                                 self.toast(
                                     format!("Settings could not be saved: {e}"),

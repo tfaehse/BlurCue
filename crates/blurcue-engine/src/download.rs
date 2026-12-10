@@ -30,8 +30,8 @@ use std::time::Duration;
 
 use blurcue_inference::model_pack;
 
-use crate::catalog::{CatalogPack, ModelCatalog, PackFormat, installed_rel_path};
-use crate::resources;
+use crate::catalog::{CatalogError, CatalogPack, ModelCatalog, PackFormat, installed_rel_path};
+use crate::resources::{self, PackKind, ResourceError, UserDirs};
 
 /// Connection timeout for a single request.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -220,11 +220,36 @@ pub enum DeliveryError {
     #[error("unknown pack id {0:?} (not in the signed catalog)")]
     UnknownPack(String),
     #[error("catalog is not compatible with this app: {0}")]
-    Incompatible(String),
+    Incompatible(#[from] CatalogError),
     #[error("pack {0} is already downloading")]
     AlreadyInFlight(String),
     #[error("insufficient disk space for {0}: {1} free, {2} required")]
     DiskSpace(String, u64, u64),
+    #[error("cannot start the download worker for {0}: {1}")]
+    WorkerSpawn(String, #[source] std::io::Error),
+}
+
+/// Offline import of a pack directory failed. The `Display` text is shown in
+/// the import dialog.
+#[derive(Debug, thiserror::Error)]
+pub enum PackImportError {
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error("pack file {rel:?} is missing from {} (catalog revision {revision})", dir.display())]
+    MissingFile {
+        rel: String,
+        dir: PathBuf,
+        revision: String,
+    },
+    #[error(
+        "pack file {rel:?} does not match its signed catalog digest: \
+         offline imports must contain exactly the published bytes"
+    )]
+    DigestMismatch { rel: String },
+    #[error(transparent)]
+    Inference(#[from] blurcue_inference::InferenceError),
+    #[error(transparent)]
+    Resource(#[from] ResourceError),
 }
 
 /// Disk-space probe: free bytes on the filesystem containing a path.
@@ -237,6 +262,8 @@ pub type Fetcher =
 /// desktop bridge); state is a snapshot map guarded by a mutex.
 pub struct DeliveryService {
     catalog: Arc<ModelCatalog>,
+    /// Per-user root that staging and installs land under.
+    user_dirs: UserDirs,
     state: Mutex<HashMap<String, PackState>>,
     events: Mutex<Vec<DeliveryEvent>>,
     cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -250,18 +277,20 @@ pub struct DeliveryService {
 
 impl DeliveryService {
     /// Production service: the embedded signed catalog, real network,
-    /// real disk probe.
-    pub fn app_default() -> Arc<Self> {
-        Arc::new(Self::with_catalog(Arc::new(
-            ModelCatalog::embedded().clone(),
-        )))
+    /// real disk probe, installing under `user_dirs`.
+    pub fn app_default(user_dirs: UserDirs) -> Arc<Self> {
+        Arc::new(Self::with_catalog(
+            Arc::new(ModelCatalog::embedded().clone()),
+            user_dirs,
+        ))
     }
 
     /// Service over an explicit (already signature-verified) catalog —
-    /// tests pass a local catalog with loopback URLs.
-    pub fn with_catalog(catalog: Arc<ModelCatalog>) -> Self {
+    /// tests pass a local catalog with loopback URLs and a temp root.
+    pub fn with_catalog(catalog: Arc<ModelCatalog>, user_dirs: UserDirs) -> Self {
         Self {
             catalog,
+            user_dirs,
             state: Mutex::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             cancel_flags: Mutex::new(HashMap::new()),
@@ -291,18 +320,16 @@ impl DeliveryService {
     /// download proceeds on a worker thread (which holds the service Arc).
     /// Concurrent requests for an in-flight pack dedupe into the running one.
     pub fn request(self: &Arc<Self>, pack_id: &str) -> Result<(), DeliveryError> {
-        self.catalog
-            .compatible()
-            .map_err(DeliveryError::Incompatible)?;
+        self.catalog.compatible()?;
         let pack = self
             .catalog
             .pack(pack_id)
             .ok_or_else(|| DeliveryError::UnknownPack(pack_id.to_owned()))?;
 
         // Disk-space gate BEFORE anything else (actionable, no debris).
-        let model_root = resources::user_data_dir();
+        let model_root = self.user_dirs.root();
         let required = pack.total_bytes + DISK_MARGIN_BYTES;
-        let free = (self.free_probe.lock().expect("lock"))(&model_root)
+        let free = (self.free_probe.lock().expect("lock"))(model_root)
             .ok_or_else(|| DeliveryError::DiskSpace(pack_id.to_owned(), 0, required))?;
         if free < required {
             return Err(DeliveryError::DiskSpace(pack_id.to_owned(), free, required));
@@ -358,7 +385,7 @@ impl DeliveryService {
         {
             self.cancel_flags.lock().expect("lock").remove(pack_id);
             self.state.lock().expect("lock").remove(pack_id);
-            return Err(DeliveryError::Incompatible(format!("worker spawn: {e}")));
+            return Err(DeliveryError::WorkerSpawn(pack_id.to_owned(), e));
         }
         Ok(())
     }
@@ -456,17 +483,15 @@ struct StateHandle {
 impl StateHandle {
     fn run(&self, pack: &CatalogPack, cancel: Arc<AtomicBool>) {
         let pack_id: &str = &self.pack_id;
-        let staging_root = resources::user_data_dir()
-            .join("staging/delivery")
-            .join(format!(
-                "{}-{}-{}",
-                pack.id,
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            ));
+        let staging_root = self.state.user_dirs.delivery_staging_dir().join(format!(
+            "{}-{}-{}",
+            pack.id,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
         let _ = std::fs::remove_dir_all(&staging_root);
         if let Err(e) = std::fs::create_dir_all(&staging_root) {
             self.fail(
@@ -492,7 +517,7 @@ impl StateHandle {
             let rel = match installed_rel_path(pack, &file.path) {
                 Ok(rel) => rel,
                 Err(e) => {
-                    self.fail(pack, &staging_root, "path", e, &cancel);
+                    self.fail(pack, &staging_root, "path", e.to_string(), &cancel);
                     return;
                 }
             };
@@ -640,7 +665,7 @@ impl StateHandle {
             return;
         }
         self.state.set_phase(pack_id, DeliveryPhase::Activating);
-        let dst = resources::user_data_dir().join(&pack.install_subdir);
+        let dst = self.state.user_dirs.root().join(&pack.install_subdir);
         let published = resources::publish_staged_dir(&staging_root, dst, pack_id);
         match published {
             Ok(location) => {
@@ -655,7 +680,7 @@ impl StateHandle {
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&staging_root);
-                self.fail(pack, &staging_root, "activate", e, &cancel);
+                self.fail(pack, &staging_root, "activate", e.to_string(), &cancel);
             }
         }
     }
@@ -714,34 +739,28 @@ const CANCELLED_FETCH: &str = "cancelled";
 /// Both layouts are accepted: an installed-layout directory (manifest at
 /// the root) or a published-layout directory (files under the catalog's
 /// `install_strip_prefix`, e.g. an extracted HF snapshot with `pack/`).
-pub fn verify_dir_against_catalog(dir: &Path, pack: &CatalogPack) -> Result<(), String> {
+pub fn verify_dir_against_catalog(dir: &Path, pack: &CatalogPack) -> Result<(), PackImportError> {
     let base = layout_base(dir, pack);
     for file in &pack.files {
-        let rel = installed_rel_path(pack, &file.path).map_err(|e| e.to_string())?;
+        let rel = installed_rel_path(pack, &file.path)?;
         let local = base.join(&rel);
         if !local.is_file() {
-            return Err(format!(
-                "pack file {rel:?} is missing from {} (catalog revision {})",
-                dir.display(),
-                pack.revision
-            ));
+            return Err(PackImportError::MissingFile {
+                rel,
+                dir: dir.to_path_buf(),
+                revision: pack.revision.clone(),
+            });
         }
-        let actual = model_pack::file_sha256(&local).map_err(|e| e.to_string())?;
+        let actual = model_pack::file_sha256(&local)?;
         if actual != file.sha256.to_ascii_lowercase() {
-            return Err(format!(
-                "pack file {rel:?} does not match its signed catalog digest: \
-                 offline imports must contain exactly the published bytes"
-            ));
+            return Err(PackImportError::DigestMismatch { rel });
         }
     }
     match pack.format {
-        PackFormat::Pack => model_pack::verify_pack(&base)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        PackFormat::DetectorManifest => resources::verify_detector_dir(&base)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
+        PackFormat::Pack => model_pack::verify_pack(&base).map(|_| ())?,
+        PackFormat::DetectorManifest => resources::verify_detector_dir(&base).map(|_| ())?,
     }
+    Ok(())
 }
 
 /// Resolve the content root of an imported pack directory: the published
@@ -759,21 +778,22 @@ fn layout_base(dir: &Path, pack: &CatalogPack) -> PathBuf {
 /// Offline import of a pack directory through the SAME verification and
 /// activation path as a download: catalog-digest check first, then the
 /// shared verify→stage→re-verify→atomic-publish. Returns the installed dir.
-pub fn import_pack_dir(dir: &Path, pack: &CatalogPack) -> Result<PathBuf, String> {
+pub fn import_pack_dir(
+    user_dirs: &UserDirs,
+    dir: &Path,
+    pack: &CatalogPack,
+) -> Result<PathBuf, PackImportError> {
     verify_dir_against_catalog(dir, pack)?;
     let base = layout_base(dir, pack);
-    match pack.format {
-        PackFormat::Pack => resources::activate_model_pack(
-            &base,
-            PackKind::from_install_subdir(&pack.install_subdir),
-        ),
+    let installed = match pack.format {
+        PackFormat::Pack => user_dirs
+            .activate_model_pack(&base, PackKind::from_install_subdir(&pack.install_subdir))?,
         PackFormat::DetectorManifest => {
-            resources::install_detector_dir_at(&base, &pack.install_subdir)
+            user_dirs.install_detector_dir_at(&base, &pack.install_subdir)?
         }
-    }
+    };
+    Ok(installed)
 }
-
-use crate::resources::PackKind;
 
 impl PackKind {
     /// Map a catalog install_subdir to the managed pack kind. The detector

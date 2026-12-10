@@ -20,7 +20,11 @@ fn fixture() -> PathBuf {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("blurcue-media-index-{}", tag));
+    let d = std::env::temp_dir().join(format!(
+        "blurcue-media-index-{}-{}",
+        std::process::id(),
+        tag
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

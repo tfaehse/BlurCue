@@ -216,7 +216,7 @@ impl BlurCueApp {
         }
         match self
             .bridge
-            .start_track_walk(track, frame.index, obs.rect, request, false)
+            .start_track_walk(track, frame.index, obs.rect, request)
         {
             Ok(job) => {
                 self.known_jobs.insert(job);
@@ -258,12 +258,12 @@ impl BlurCueApp {
     }
 
     /// "Track both directions" (the approved interaction): ONE seed
-    /// confirmation, both walks started from the SAME box and frame, results
-    /// held until both settle and applied as ONE undoable patch. Each side
-    /// stops at its own anchor, loss or video boundary; a cancelled leg
-    /// contributes nothing while the other side still lands.
+    /// confirmation, both walks started from the SAME box and frame; the
+    /// engine holds the results until both settle and applies them as ONE
+    /// undoable patch. Each side stops at its own anchor, loss or video
+    /// boundary; a cancelled or failed leg discards the whole run.
     pub(super) fn start_track_both(&mut self, until_loss: bool, span: u32) {
-        if self.pending_both.is_some() {
+        if self.bridge.pending_both_directions().is_some() {
             self.toast(
                 "A two-direction tracking run is already in progress. Wait for it or cancel it",
                 ToastKind::Warn,
@@ -315,7 +315,7 @@ impl BlurCueApp {
         until_loss: bool,
         span: u32,
     ) {
-        if self.pending_both.is_some() {
+        if self.bridge.pending_both_directions().is_some() {
             self.toast(
                 "A two-direction tracking run is already in progress. Wait for it or cancel it",
                 ToastKind::Warn,
@@ -360,37 +360,21 @@ impl BlurCueApp {
         } else {
             (span.max(1), span.max(1))
         };
-        let mut start_leg = |forward: bool, max_frames: u32| {
-            let request = if forward {
-                blurcue_engine::runtime::WalkRequestUi::Forward {
-                    max_frames,
-                    until_loss,
-                }
-            } else {
-                blurcue_engine::runtime::WalkRequestUi::Backward {
-                    max_frames,
-                    until_loss,
-                }
-            };
-            self.bridge
-                .start_track_walk(track, seed, rect, request, false)
-        };
-        // Start both legs; a failure to start one cancels the other so no
-        // half-run ever commits alone.
-        let fwd_result = start_leg(true, max_fwd);
-        let bwd_result = start_leg(false, max_bwd);
-        match (fwd_result, bwd_result) {
-            (Ok(fwd_job), Ok(bwd_job)) => {
-                self.known_jobs.insert(fwd_job);
-                self.known_jobs.insert(bwd_job);
+        match self
+            .bridge
+            .start_track_both(track, seed, rect, max_fwd, max_bwd)
+        {
+            Ok(legs) => {
+                self.known_jobs.insert(legs.forward);
+                self.known_jobs.insert(legs.backward);
                 for (job, label, total) in [
                     (
-                        fwd_job,
+                        legs.forward,
                         "track both directions · forward".to_string(),
                         Some(u64::from(max_fwd)),
                     ),
                     (
-                        bwd_job,
+                        legs.backward,
                         "track both directions · backward".to_string(),
                         Some(u64::from(max_bwd)),
                     ),
@@ -413,66 +397,175 @@ impl BlurCueApp {
                         j.project = job_project;
                     }
                 }
-                self.pending_both = Some(PendingBothWalks {
-                    track,
-                    seed,
-                    fwd_job,
-                    bwd_job,
-                    fwd: None,
-                    bwd: None,
-                });
                 self.toast(
                     "Tracking both directions. The result arrives as one edit you can undo",
                     ToastKind::Info,
                 );
             }
-            (Ok(fwd_job), Err(e)) | (Err(e), Ok(fwd_job)) => {
-                self.bridge.cancel_job(fwd_job);
-                self.toast(format!("Tracking is unavailable: {e}"), ToastKind::Warn);
-            }
-            (Err(e), Err(_)) => {
+            Err(e) => {
                 self.toast(format!("Tracking is unavailable: {e}"), ToastKind::Warn);
             }
         }
     }
 
-    /// Commit the held "Track both directions" legs as ONE undoable patch
-    /// once both sides have settled. A cancelled or empty leg contributes
-    /// nothing; the other side still lands.
-    pub(super) fn finish_track_both(&mut self) {
-        let Some(pending) = self.pending_both.take() else {
-            return;
-        };
-        if !pending.settled() {
-            self.pending_both = Some(pending);
-            return;
-        }
-        let PendingBothWalks {
+    /// Present a snap / walk / retrack / both-direction outcome the engine
+    /// already settled (pin check and commit happened there): toasts, logs,
+    /// latency samples, and a cache refresh after an applied revision.
+    pub(super) fn present_editor_result(
+        &mut self,
+        id: u64,
+        result: blurcue_engine::session::EditorResult,
+    ) {
+        use blurcue_engine::session::{EditorJobKind, NoChangeReason, ResultOutcome};
+        const NOT_APPLIED: &str =
+            "The tracking result was not applied: the document changed while it ran";
+        let blurcue_engine::session::EditorResult {
             track,
-            seed,
-            fwd,
-            bwd,
-            ..
-        } = pending;
-        let boxes =
-            combine_both_directions(bwd.as_deref().unwrap_or(&[]), fwd.as_deref().unwrap_or(&[]));
-        let seed_key = blurcue_domain::FrameKey::new(blurcue_domain::SourceId(1), seed);
-        let applied = self.commit_edit(
-            EditCommand::ApplyTrackingPatch {
-                track,
-                seed: seed_key,
-                boxes: boxes.clone(),
-            },
-            "track both directions",
+            kind,
+            outcome,
+            timings,
+            cancelled_jobs,
+        } = result;
+        let is_snap = matches!(kind, EditorJobKind::BoxSnap { .. });
+        for t in &timings {
+            let sample = (t.inference_ms, t.total_ms);
+            if is_snap {
+                self.latency.snap.push(sample);
+            } else {
+                self.latency.walk.push(sample);
+            }
+        }
+        // Legs the engine cancelled as a consequence end here (their own
+        // terminal events are no longer drained).
+        for job in cancelled_jobs {
+            if let Some(rec) = self
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == job && j.finished.is_none())
+            {
+                rec.finished = Some(JobOutcomeUi::Cancelled);
+                rec.finished_at = Some(Instant::now());
+            }
+        }
+        if !is_snap {
+            self.updating_spans.retain(|(_, j, _)| *j != id);
+        }
+        log::info!(
+            "[editor result] job {id}, track {}: {kind:?} -> {outcome:?}",
+            track.0
         );
-        if applied.is_some() {
-            self.toast(
-                format!(
-                    "Tracked both directions: {} as one edit you can undo",
-                    crate::ui::export::count(boxes.len(), "box", "boxes")
-                ),
-                ToastKind::Info,
-            );
+        match (kind, outcome) {
+            (
+                _,
+                ResultOutcome::NoChange {
+                    reason: NoChangeReason::CommitFailed(msg),
+                },
+            ) => {
+                log::warn!("editor result refused: {msg}");
+                self.toast(format!("Could not apply: {msg}"), ToastKind::Error);
+            }
+            (EditorJobKind::BoxSnap { frame }, ResultOutcome::Applied(applied)) => {
+                self.after_engine_commit("Box snapped");
+                let total_ms = timings.first().map(|t| t.total_ms).unwrap_or(0);
+                self.toast(
+                    format!(
+                        "Box snapped to the detected object ({total_ms} ms). Undo restores your box"
+                    ),
+                    ToastKind::Info,
+                );
+                // The snapped keyframe invalidates its dependent span (the
+                // same follow-up a committed SetObservationRect gets).
+                if let Some(rect) = applied.snapped {
+                    self.maybe_start_span_retrack(track, frame.index, rect);
+                }
+            }
+            (EditorJobKind::BoxSnap { .. }, ResultOutcome::DroppedStale { .. }) => {
+                log::info!("late snap dropped (document moved)");
+            }
+            // Failure reported by the Terminal event; the drawn box stays.
+            (EditorJobKind::BoxSnap { .. }, ResultOutcome::NoChange { .. }) => {}
+            (EditorJobKind::Walk { automatic, .. }, ResultOutcome::Applied(applied)) => {
+                self.after_engine_commit(if automatic { "Span retracked" } else { "track" });
+                // Edit-to-updated-span latency (edit commit → patch).
+                let now = Instant::now();
+                self.latency.pending_edits.retain(|(t, at)| {
+                    if *t == track {
+                        self.latency
+                            .edit_to_span
+                            .push((now - *at).as_millis() as u64);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if automatic {
+                    log::info!(
+                        "span retrack applied: {}, {} ms inference",
+                        applied.stop_reasons.join(" / "),
+                        timings.first().map(|t| t.inference_ms).unwrap_or(0)
+                    );
+                } else {
+                    for text in &applied.stop_reasons {
+                        self.toast(format!("Tracked: {text}"), ToastKind::Info);
+                    }
+                }
+            }
+            (EditorJobKind::Walk { automatic, .. }, ResultOutcome::DroppedStale { .. }) => {
+                log::warn!("[walk] dropped: pin no longer matches");
+                if !automatic {
+                    self.toast(NOT_APPLIED, ToastKind::Warn);
+                }
+            }
+            (
+                EditorJobKind::Walk { automatic, .. },
+                ResultOutcome::NoChange {
+                    reason: NoChangeReason::NothingAccepted { stop_reasons },
+                },
+            ) => {
+                // A walk that confirmed nothing must never read as a
+                // success: "No frames changed" plus the ACTUAL stop reason.
+                if !automatic {
+                    let reason = stop_reasons
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "no eligible frames".to_string());
+                    self.toast(format!("No frames changed: {reason}"), ToastKind::Info);
+                } else {
+                    log::info!(
+                        "span retrack wrote zero frames — {}",
+                        stop_reasons.join(" / ")
+                    );
+                }
+            }
+            (EditorJobKind::Walk { .. }, ResultOutcome::NoChange { .. }) => {}
+            (EditorJobKind::BothDirections { .. }, ResultOutcome::Applied(applied)) => {
+                self.after_engine_commit("track both directions");
+                self.toast(
+                    format!(
+                        "Tracked both directions: {} as one edit you can undo",
+                        crate::ui::export::count(applied.frames, "box", "boxes")
+                    ),
+                    ToastKind::Info,
+                );
+            }
+            (EditorJobKind::BothDirections { .. }, ResultOutcome::DroppedStale { .. }) => {
+                self.toast(NOT_APPLIED, ToastKind::Warn);
+            }
+            (
+                EditorJobKind::BothDirections { .. },
+                ResultOutcome::NoChange {
+                    reason: NoChangeReason::NothingAccepted { stop_reasons },
+                },
+            ) => {
+                let reason = stop_reasons
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "no eligible frames".to_string());
+                self.toast(format!("No frames changed: {reason}"), ToastKind::Info);
+            }
+            (EditorJobKind::BothDirections { .. }, ResultOutcome::NoChange { .. }) => {
+                self.toast("Tracking cancelled. Nothing was applied", ToastKind::Warn);
+            }
         }
     }
 
@@ -518,7 +611,6 @@ impl BlurCueApp {
             seed,
             rect,
             blurcue_engine::runtime::WalkRequestUi::SpanRetrack,
-            true,
         ) {
             Ok(job) => {
                 self.known_jobs.insert(job);

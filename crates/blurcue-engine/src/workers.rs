@@ -114,7 +114,7 @@ impl Workers {
                 cancel,
                 progress,
             })
-            .map_err(|_| EngineError::Job("tracking worker stopped".into()))?;
+            .map_err(|_| EngineError::WorkerGone("tracking worker stopped"))?;
         Ok(rx)
     }
 
@@ -131,7 +131,7 @@ impl Workers {
                 respond: tx,
                 cancel,
             })
-            .map_err(|_| EngineError::Job("mask worker stopped".into()))?;
+            .map_err(|_| EngineError::WorkerGone("mask worker stopped"))?;
         Ok(rx)
     }
 
@@ -148,7 +148,7 @@ impl Workers {
                 respond: tx,
                 cancel,
             })
-            .map_err(|_| EngineError::Job("mask worker stopped".into()))?;
+            .map_err(|_| EngineError::WorkerGone("mask worker stopped"))?;
         Ok(rx)
     }
 

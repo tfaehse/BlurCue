@@ -32,7 +32,7 @@ use super::models::DETECTOR_OPTIONS;
 use super::tokens::{self, Palette};
 use blurcue_engine::runtime::{
     CapabilitiesUi, DeliveryPhaseUi, DetectorVariantUi, DeviceChoiceUi, EffectUi,
-    PackDeliveryStatusUi, ScheduleModeUi, SettingsUi, ShapeUi, TrackerVariantUi,
+    PackDeliveryStatusUi, ScheduleModeUi, ShapeUi, TrackerVariantUi, UserSettings,
 };
 
 /// Actual libx264 presets (encoding-speed / compression trade-off), fastest
@@ -64,10 +64,10 @@ pub struct AppearanceDraft {
 pub struct SettingsPageState {
     pub open: bool,
     /// The editable draft (discarded on Cancel/Escape).
-    pub draft: Option<SettingsUi>,
+    pub draft: Option<UserSettings>,
     /// Settings as they were when the dialog opened (drives the
     /// "Unsaved changes" footer message).
-    opened_from: Option<SettingsUi>,
+    opened_from: Option<UserSettings>,
     /// Appearance draft (None while closed; set by `open_with`).
     pub appearance: Option<AppearanceDraft>,
     /// Active nav section (Detection = 0 opens first, per the design).
@@ -86,7 +86,7 @@ pub struct SettingsPageState {
 impl SettingsPageState {
     /// Open with a fresh draft from the live mirror and the CURRENT
     /// appearance (the restore target for Cancel/Escape).
-    pub fn open_with(&mut self, live: SettingsUi, appearance: tokens::AppearancePreference) {
+    pub fn open_with(&mut self, live: UserSettings, appearance: tokens::AppearancePreference) {
         self.open = true;
         self.draft = Some(live.clone());
         self.opened_from = Some(live);
@@ -105,7 +105,7 @@ impl SettingsPageState {
 pub enum SettingsAction {
     /// Commit the validated draft (app maps to bridge.set_settings) and
     /// persist the appearance choice when it changed in the draft.
-    Save(SettingsUi, Option<tokens::AppearancePreference>),
+    Save(UserSettings, Option<tokens::AppearancePreference>),
     Discard,
     /// Download / cancel / offline-import a model pack (Models & device).
     DownloadPack(String),
@@ -138,16 +138,16 @@ pub const SECTIONS: [&str; 6] = [
 
 /// Validate the whole draft; the FIRST failure wins (its section is
 /// navigated to and its field focused).
-pub fn validate(s: &SettingsUi) -> Result<(), ValidationError> {
+pub fn validate(s: &UserSettings) -> Result<(), ValidationError> {
     // Detection -------------------------------------------------------------
-    if s.detector.selected_classes.is_empty() {
+    if s.engine.detector.selected_classes.is_empty() {
         return Err(ValidationError {
             section: 0,
             focus_field: Some("f-classes"),
             message: "Select faces or plates to run detection".into(),
         });
     }
-    if s.detector.low_score_threshold > s.detector.high_score_threshold {
+    if s.engine.detector.low_score_threshold > s.engine.detector.high_score_threshold {
         return Err(ValidationError {
             section: 0,
             focus_field: Some("f-low"),
@@ -157,28 +157,28 @@ pub fn validate(s: &SettingsUi) -> Result<(), ValidationError> {
     // Tile values are validated whenever present (they persist as dormant
     // preferences under Full frame only, so they must stay usable for the
     // next Automatic switch).
-    if s.detector.tile_size_px < 64 {
+    if s.engine.detector.tile_size_px < 64 {
         return Err(ValidationError {
             section: 0,
             focus_field: Some("f-tile"),
             message: "Tile size must be at least 64 px".into(),
         });
     }
-    if !(0.0..0.9).contains(&s.detector.tile_overlap) {
+    if !(0.0..0.9).contains(&s.engine.detector.tile_overlap) {
         return Err(ValidationError {
             section: 0,
             focus_field: Some("f-overlap"),
             message: "Tile overlap must be below 0.9 (tiles would not advance).".into(),
         });
     }
-    if s.detector.min_full_frame_dim < 1 {
+    if s.engine.detector.min_full_frame_dim < 1 {
         return Err(ValidationError {
             section: 0,
             focus_field: Some("f-threshold-dim"),
             message: "The tiling threshold must be at least 1 px".into(),
         });
     }
-    if !(0.0..=1.0).contains(&s.detector.merge_iou) {
+    if !(0.0..=1.0).contains(&s.engine.detector.merge_iou) {
         return Err(ValidationError {
             section: 0,
             focus_field: Some("f-merge"),
@@ -186,43 +186,43 @@ pub fn validate(s: &SettingsUi) -> Result<(), ValidationError> {
         });
     }
     // Tracking --------------------------------------------------------------
-    if s.tracking.high_gate_distance > 1.0 || s.tracking.low_gate_distance > 1.0 {
+    if s.engine.tracking.high_gate_distance > 1.0 || s.engine.tracking.low_gate_distance > 1.0 {
         return Err(ValidationError {
             section: 1,
             focus_field: Some("f-highgate"),
             message: "Match distances are association costs (1 − IoU) and cannot exceed 1".into(),
         });
     }
-    if s.tracking.low_gate_distance > s.tracking.high_gate_distance {
+    if s.engine.tracking.low_gate_distance > s.engine.tracking.high_gate_distance {
         return Err(ValidationError {
             section: 1,
             focus_field: Some("f-lowgate"),
             message: "The low-score gate must not be looser than the high-score gate".into(),
         });
     }
-    if s.tracking.max_age_frames == 0 {
+    if s.engine.tracking.max_age_frames == 0 {
         return Err(ValidationError {
             section: 1,
             focus_field: Some("f-age"),
             message: "Tracking lifetime must be at least 1 frame".into(),
         });
     }
-    if s.tracking.min_hits == 0 {
+    if s.engine.tracking.min_hits == 0 {
         return Err(ValidationError {
             section: 1,
             focus_field: Some("f-hits"),
             message: "Minimum hits must be at least 1".into(),
         });
     }
-    if s.recovery.enabled {
-        if s.recovery.max_recovery_gap_frames == 0 {
+    if s.engine.recovery.enabled {
+        if s.engine.recovery.max_recovery_gap_frames == 0 {
             return Err(ValidationError {
                 section: 1,
                 focus_field: Some("f-gap"),
                 message: "Recovery gap must be at least 1 frame".into(),
             });
         }
-        if s.recovery.max_failed_attempts == 0 {
+        if s.engine.recovery.max_failed_attempts == 0 {
             return Err(ValidationError {
                 section: 1,
                 focus_field: Some("f-fail"),
@@ -230,7 +230,7 @@ pub fn validate(s: &SettingsUi) -> Result<(), ValidationError> {
             });
         }
     }
-    if s.backfill.enabled && s.backfill.min_seed_side_px == 0 {
+    if s.engine.backfill.enabled && s.engine.backfill.min_seed_side_px == 0 {
         return Err(ValidationError {
             section: 1,
             focus_field: Some("f-seed"),
@@ -238,14 +238,14 @@ pub fn validate(s: &SettingsUi) -> Result<(), ValidationError> {
         });
     }
     // Redaction & export -----------------------------------------------------
-    if s.export.video_crf > 51 {
+    if s.engine.export.video_crf > 51 {
         return Err(ValidationError {
             section: 4,
             focus_field: Some("f-crf"),
             message: "Encoder CRF must be within 0..=51".into(),
         });
     }
-    if !X264_PRESETS.contains(&s.export.video_preset.as_str()) {
+    if !X264_PRESETS.contains(&s.engine.export.video_preset.as_str()) {
         return Err(ValidationError {
             section: 4,
             focus_field: Some("f-preset"),
@@ -537,8 +537,8 @@ use sections::{
 
 /// The requested-device combobox against the draft (Models & device's one
 /// editable control; the section view above shows provider facts).
-fn device_combo(ui: &mut egui::Ui, d: &mut SettingsUi) -> bool {
-    let current = match d.device {
+fn device_combo(ui: &mut egui::Ui, d: &mut UserSettings) -> bool {
+    let current = match d.preferences.device {
         blurcue_engine::runtime::DeviceChoiceUi::Auto => "Automatic",
         blurcue_engine::runtime::DeviceChoiceUi::Cpu => "CPU",
     };
@@ -551,8 +551,11 @@ fn device_combo(ui: &mut egui::Ui, d: &mut SettingsUi) -> bool {
                 (blurcue_engine::runtime::DeviceChoiceUi::Auto, "Automatic"),
                 (blurcue_engine::runtime::DeviceChoiceUi::Cpu, "CPU"),
             ] {
-                if ui.selectable_label(d.device == v, label).clicked() {
-                    d.device = v;
+                if ui
+                    .selectable_label(d.preferences.device == v, label)
+                    .clicked()
+                {
+                    d.preferences.device = v;
                     changed = true;
                 }
             }
@@ -674,10 +677,10 @@ mod tests {
 
     #[test]
     fn validation_orders_thresholds() {
-        let mut s = SettingsUi::default();
+        let mut s = UserSettings::default();
         assert!(validate(&s).is_ok());
-        s.detector.low_score_threshold = 0.9;
-        s.detector.high_score_threshold = 0.5;
+        s.engine.detector.low_score_threshold = 0.9;
+        s.engine.detector.high_score_threshold = 0.5;
         let err = validate(&s).unwrap_err();
         assert_eq!(err.section, 0);
         assert_eq!(err.focus_field, Some("f-low"));
@@ -685,8 +688,8 @@ mod tests {
 
     #[test]
     fn validation_requires_one_class() {
-        let mut s = SettingsUi::default();
-        s.detector.selected_classes.clear();
+        let mut s = UserSettings::default();
+        s.engine.detector.selected_classes.clear();
         let err = validate(&s).unwrap_err();
         assert_eq!(err.section, 0);
         assert_eq!(err.focus_field, Some("f-classes"));
@@ -695,18 +698,18 @@ mod tests {
 
     #[test]
     fn validation_bounds_crf_and_tiles() {
-        let mut s = SettingsUi::default();
-        s.export.video_crf = 60;
+        let mut s = UserSettings::default();
+        s.engine.export.video_crf = 60;
         assert_eq!(validate(&s).unwrap_err().section, 4);
-        s.export.video_crf = 20;
+        s.engine.export.video_crf = 20;
         // Tile values validate even while the mode is Full frame only
         // (they persist as dormant preferences).
-        let set_tile = |tile: Option<u32>, overlap: Option<f32>, s: &mut SettingsUi| {
+        let set_tile = |tile: Option<u32>, overlap: Option<f32>, s: &mut UserSettings| {
             if let Some(t) = tile {
-                s.detector.tile_size_px = t;
+                s.engine.detector.tile_size_px = t;
             }
             if let Some(o) = overlap {
-                s.detector.tile_overlap = o;
+                s.engine.detector.tile_overlap = o;
             }
         };
         set_tile(Some(16), None, &mut s);
@@ -716,26 +719,26 @@ mod tests {
         set_tile(None, Some(0.15), &mut s);
         assert!(validate(&s).is_ok());
         // Mode switches never disturb the stored values.
-        s.detector.schedule_mode = ScheduleModeUi::FullFrameOnly;
-        assert_eq!(s.detector.tile_size_px, 1080);
-        assert_eq!(s.detector.tile_overlap, 0.15);
+        s.engine.detector.schedule_mode = ScheduleModeUi::FullFrameOnly;
+        assert_eq!(s.engine.detector.tile_size_px, 1080);
+        assert_eq!(s.engine.detector.tile_overlap, 0.15);
     }
 
     #[test]
     fn validation_covers_tracking_and_backfill() {
-        let mut s = SettingsUi::default();
-        s.tracking.max_age_frames = 0;
+        let mut s = UserSettings::default();
+        s.engine.tracking.max_age_frames = 0;
         assert_eq!(validate(&s).unwrap_err().section, 1);
-        s.tracking.max_age_frames = 30;
-        s.recovery.max_failed_attempts = 0;
+        s.engine.tracking.max_age_frames = 30;
+        s.engine.recovery.max_failed_attempts = 0;
         assert_eq!(validate(&s).unwrap_err().section, 1);
-        s.recovery.max_failed_attempts = 2;
-        s.backfill.min_seed_side_px = 0;
+        s.engine.recovery.max_failed_attempts = 2;
+        s.engine.backfill.min_seed_side_px = 0;
         assert_eq!(validate(&s).unwrap_err().section, 1);
-        s.backfill.min_seed_side_px = 8;
-        s.export.video_preset = "nonsense".into();
+        s.engine.backfill.min_seed_side_px = 8;
+        s.engine.export.video_preset = "nonsense".into();
         assert_eq!(validate(&s).unwrap_err().section, 4);
-        s.export.video_preset = "veryfast".into();
+        s.engine.export.video_preset = "veryfast".into();
         assert!(validate(&s).is_ok());
     }
 
@@ -743,29 +746,29 @@ mod tests {
     fn defaults_match_shipped_config() {
         // The mirror defaults MUST equal config/desktop.toml so a fresh
         // install behaves like the documented default configuration.
-        let s = SettingsUi::default();
-        assert!((s.detector.high_score_threshold - 0.5).abs() < 1e-6);
-        assert!((s.detector.low_score_threshold - 0.3).abs() < 1e-6);
-        assert_eq!(s.detector.selected_classes, vec!["face", "plate"]);
-        assert!(!s.detector.roi_zoom_refine);
-        assert_eq!(s.detector.max_batch_size, 8);
-        assert_eq!(s.tracking.high_gate_distance, 0.8);
-        assert_eq!(s.tracking.low_gate_distance, 0.5);
-        assert_eq!(s.tracking.max_age_frames, 30);
-        assert_eq!(s.tracking.min_hits, 3);
-        assert_eq!(s.recovery.max_recovery_gap_frames, 45);
-        assert!((s.recovery.min_confidence - 0.10).abs() < 1e-6);
-        assert_eq!(s.recovery.max_failed_attempts, 2);
-        assert!((s.recovery.min_visible_fraction - 0.35).abs() < 1e-6);
-        assert!((s.recovery.max_cross_iou - 0.7).abs() < 1e-6);
-        assert!(s.backfill.enabled);
-        assert_eq!(s.backfill.max_frames_per_track, 0);
-        assert_eq!(s.backfill.min_seed_side_px, 8);
-        assert!(s.masks_enabled);
-        assert!(s.editor.snap_new_boxes);
-        assert!(s.editor.show_review_overlays);
-        assert_eq!(s.export.video_preset, "veryfast");
-        assert_eq!(s.export.video_crf, 20);
+        let s = UserSettings::default();
+        assert!((s.engine.detector.high_score_threshold - 0.5).abs() < 1e-6);
+        assert!((s.engine.detector.low_score_threshold - 0.3).abs() < 1e-6);
+        assert_eq!(s.engine.detector.selected_classes, vec!["face", "plate"]);
+        assert!(!s.engine.detector.roi_zoom_refine);
+        assert_eq!(s.engine.detector.max_batch_size, 8);
+        assert_eq!(s.engine.tracking.high_gate_distance, 0.8);
+        assert_eq!(s.engine.tracking.low_gate_distance, 0.5);
+        assert_eq!(s.engine.tracking.max_age_frames, 30);
+        assert_eq!(s.engine.tracking.min_hits, 3);
+        assert_eq!(s.engine.recovery.max_recovery_gap_frames, 45);
+        assert!((s.engine.recovery.min_confidence - 0.10).abs() < 1e-6);
+        assert_eq!(s.engine.recovery.max_failed_attempts, 2);
+        assert!((s.engine.recovery.min_visible_fraction - 0.35).abs() < 1e-6);
+        assert!((s.engine.recovery.max_cross_iou - 0.7).abs() < 1e-6);
+        assert!(s.engine.backfill.enabled);
+        assert_eq!(s.engine.backfill.max_frames_per_track, 0);
+        assert_eq!(s.engine.backfill.min_seed_side_px, 8);
+        assert!(s.engine.masks.enabled);
+        assert!(s.preferences.snap_new_boxes);
+        assert!(s.engine.render.review_overlays_default);
+        assert_eq!(s.engine.export.video_preset, "veryfast");
+        assert_eq!(s.engine.export.video_crf, 20);
     }
 
     #[test]

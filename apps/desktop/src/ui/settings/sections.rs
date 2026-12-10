@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn tracking_section(
     ui: &mut egui::Ui,
     p: &Palette,
-    d: &mut SettingsUi,
+    d: &mut UserSettings,
     err: Option<&ValidationError>,
 ) -> bool {
     let mut edited = false;
@@ -26,7 +26,7 @@ pub(super) fn tracking_section(
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.tracking.high_gate_distance)
+                    egui::DragValue::new(&mut d.engine.tracking.high_gate_distance)
                         .range(0.0..=1.0)
                         .speed(0.01),
                 )
@@ -47,7 +47,7 @@ pub(super) fn tracking_section(
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.tracking.low_gate_distance)
+                    egui::DragValue::new(&mut d.engine.tracking.low_gate_distance)
                         .range(0.0..=1.0)
                         .speed(0.01),
                 )
@@ -68,7 +68,7 @@ pub(super) fn tracking_section(
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.tracking.max_age_frames)
+                    egui::DragValue::new(&mut d.engine.tracking.max_age_frames)
                         .range(1..=600)
                         .suffix(" frames"),
                 )
@@ -89,7 +89,7 @@ pub(super) fn tracking_section(
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.tracking.min_hits).range(1..=30),
+                    egui::DragValue::new(&mut d.engine.tracking.min_hits).range(1..=30),
                 )
             },
         );
@@ -109,7 +109,7 @@ pub(super) fn tracking_section(
             "Recover missing boxes",
             "Uses the visual tracker during a bounded detection loss",
             true,
-            &mut d.recovery.enabled,
+            &mut d.engine.recovery.enabled,
         );
         if resp.changed() {
             edited = true;
@@ -120,7 +120,7 @@ pub(super) fn tracking_section(
             "UETrack model",
             "Automatic prefers Base and falls back to an installed Small pack",
             |ui| {
-                let current = match d.recovery.variant {
+                let current = match d.engine.recovery.variant {
                     TrackerVariantUi::Auto => "Automatic",
                     TrackerVariantUi::Base => "Base only",
                     TrackerVariantUi::Small => "Small only",
@@ -136,10 +136,10 @@ pub(super) fn tracking_section(
                             (TrackerVariantUi::Small, "Small only"),
                         ] {
                             if ui
-                                .selectable_label(d.recovery.variant == v, label)
+                                .selectable_label(d.engine.recovery.variant == v, label)
                                 .clicked()
                             {
-                                d.recovery.variant = v;
+                                d.engine.recovery.variant = v;
                                 changed = true;
                             }
                         }
@@ -157,11 +157,11 @@ pub(super) fn tracking_section(
             p,
             "Maximum recovery gap",
             "Stops a recovery attempt at this limit",
-            d.recovery.enabled,
+            d.engine.recovery.enabled,
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.recovery.max_recovery_gap_frames)
+                    egui::DragValue::new(&mut d.engine.recovery.max_recovery_gap_frames)
                         .range(1..=600)
                         .suffix(" frames"),
                 )
@@ -178,11 +178,11 @@ pub(super) fn tracking_section(
             p,
             "Minimum tracker confidence",
             "Minimum score for accepting a recovered box",
-            d.recovery.enabled,
+            d.engine.recovery.enabled,
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.recovery.min_confidence)
+                    egui::DragValue::new(&mut d.engine.recovery.min_confidence)
                         .range(0.0..=1.0)
                         .speed(0.01),
                 )
@@ -196,11 +196,11 @@ pub(super) fn tracking_section(
             p,
             "Consecutive failed attempts",
             "Stops recovery after this many rejected attempts",
-            d.recovery.enabled,
+            d.engine.recovery.enabled,
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.recovery.max_failed_attempts).range(1..=20),
+                    egui::DragValue::new(&mut d.engine.recovery.max_failed_attempts).range(1..=20),
                 )
             },
         );
@@ -215,11 +215,11 @@ pub(super) fn tracking_section(
             p,
             "Minimum visible fraction",
             "Stops at the edge when too little of the box remains",
-            d.recovery.enabled,
+            d.engine.recovery.enabled,
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.recovery.min_visible_fraction)
+                    egui::DragValue::new(&mut d.engine.recovery.min_visible_fraction)
                         .range(0.01..=1.0)
                         .speed(0.01),
                 )
@@ -233,11 +233,11 @@ pub(super) fn tracking_section(
             p,
             "Other-track overlap limit",
             "Stops when IoU with another track exceeds this value",
-            d.recovery.enabled,
+            d.engine.recovery.enabled,
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.recovery.max_cross_iou)
+                    egui::DragValue::new(&mut d.engine.recovery.max_cross_iou)
                         .range(0.0..=1.0)
                         .speed(0.01),
                 )
@@ -256,7 +256,7 @@ pub(super) fn tracking_section(
             "Recover missed beginnings",
             "Offline reverse pass from a reliable box (kept on by default)",
             true,
-            &mut d.backfill.enabled,
+            &mut d.engine.backfill.enabled,
         );
         if resp.changed() {
             edited = true;
@@ -266,11 +266,11 @@ pub(super) fn tracking_section(
             p,
             "Reverse limit per track",
             "Zero allows tracking to the start of the clip",
-            d.backfill.enabled,
+            d.engine.backfill.enabled,
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.backfill.max_frames_per_track)
+                    egui::DragValue::new(&mut d.engine.backfill.max_frames_per_track)
                         .range(0..=100_000)
                         .suffix(" frames"),
                 )
@@ -284,11 +284,11 @@ pub(super) fn tracking_section(
             p,
             "Minimum seed side",
             "Skips seeds with a shorter side below this size",
-            d.backfill.enabled,
+            d.engine.backfill.enabled,
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.backfill.min_seed_side_px)
+                    egui::DragValue::new(&mut d.engine.backfill.min_seed_side_px)
                         .range(1..=512)
                         .suffix(" px"),
                 )
@@ -304,7 +304,7 @@ pub(super) fn tracking_section(
     edited
 }
 
-pub(super) fn editor_section(ui: &mut egui::Ui, p: &Palette, d: &mut SettingsUi) -> bool {
+pub(super) fn editor_section(ui: &mut egui::Ui, p: &Palette, d: &mut UserSettings) -> bool {
     let mut edited = false;
     ui.heading("Editor & masks");
     ui.label(meta(
@@ -320,7 +320,7 @@ pub(super) fn editor_section(ui: &mut egui::Ui, p: &Palette, d: &mut SettingsUi)
             "Snap newly drawn boxes",
             "Uses mask refinement to fit a manually drawn box (start state)",
             true,
-            &mut d.editor.snap_new_boxes,
+            &mut d.preferences.snap_new_boxes,
         );
         if resp.changed() {
             edited = true;
@@ -331,7 +331,7 @@ pub(super) fn editor_section(ui: &mut egui::Ui, p: &Palette, d: &mut SettingsUi)
             "Enable mask refinement",
             "Requires the optional EfficientViT-SAM-L0 pack. With it off, Refine to mask explains itself as disabled",
             true,
-            &mut d.masks_enabled,
+            &mut d.engine.masks.enabled,
         );
         if resp.changed() {
             edited = true;
@@ -342,7 +342,7 @@ pub(super) fn editor_section(ui: &mut egui::Ui, p: &Palette, d: &mut SettingsUi)
             "Show annotation overlays on open",
             "Default for the live overlay control when the editor opens",
             true,
-            &mut d.editor.show_review_overlays,
+            &mut d.engine.render.review_overlays_default,
         );
         if resp.changed() {
             edited = true;
@@ -360,7 +360,7 @@ pub(super) fn editor_section(ui: &mut egui::Ui, p: &Palette, d: &mut SettingsUi)
 pub(super) fn models_section(
     ui: &mut egui::Ui,
     p: &Palette,
-    d: &mut SettingsUi,
+    d: &mut UserSettings,
     caps: &CapabilitiesUi,
     delivery_statuses: &[PackDeliveryStatusUi],
     action: &mut Option<SettingsAction>,
@@ -527,7 +527,7 @@ pub(super) fn models_section(
 pub(super) fn export_section(
     ui: &mut egui::Ui,
     p: &Palette,
-    d: &mut SettingsUi,
+    d: &mut UserSettings,
     err: Option<&ValidationError>,
 ) -> bool {
     let mut edited = false;
@@ -546,7 +546,7 @@ pub(super) fn export_section(
             "Redaction effect",
             "Choose the initial rendering method",
             |ui| {
-                let current = d.render.effect;
+                let current = d.engine.render.effect;
                 egui::ComboBox::from_id_salt("f-effect")
                     .selected_text(current.as_str())
                     .width(132.0)
@@ -554,7 +554,7 @@ pub(super) fn export_section(
                         let mut changed = false;
                         for v in EffectUi::ALL {
                             if ui.selectable_label(current == v, v.as_str()).clicked() {
-                                d.render.effect = v;
+                                d.engine.render.effect = v;
                                 changed = true;
                             }
                         }
@@ -573,7 +573,7 @@ pub(super) fn export_section(
             "Box shape",
             "Auto: ovals for faces, rectangles for plates and everything else. Masks keep their own outline",
             |ui| {
-                let current = d.render.shape;
+                let current = d.engine.render.shape;
                 egui::ComboBox::from_id_salt("f-shape")
                     .selected_text(current.as_str())
                     .width(132.0)
@@ -581,7 +581,7 @@ pub(super) fn export_section(
                         let mut changed = false;
                         for v in [ShapeUi::Auto, ShapeUi::Ellipse, ShapeUi::Rectangle] {
                             if ui.selectable_label(current == v, v.as_str()).clicked() {
-                                d.render.shape = v;
+                                d.engine.render.shape = v;
                                 changed = true;
                             }
                         }
@@ -596,8 +596,8 @@ pub(super) fn export_section(
         }
         // Dependent fields stay VISIBLE but disabled when their effect is
         // not active (the value persists so a switch back re-enables the previous number).
-        let blur_on = d.render.effect.is_blur();
-        let pixel_on = d.render.effect == EffectUi::Pixelate;
+        let blur_on = d.engine.render.effect.is_blur();
+        let pixel_on = d.engine.render.effect == EffectUi::Pixelate;
         let resp = number_row(
             ui,
             p,
@@ -607,7 +607,7 @@ pub(super) fn export_section(
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.render.blur_radius_px)
+                    egui::DragValue::new(&mut d.engine.render.blur_radius_px)
                         .range(1..=200)
                         .suffix(" px"),
                 )
@@ -629,7 +629,7 @@ pub(super) fn export_section(
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.render.pixelate_block_px)
+                    egui::DragValue::new(&mut d.engine.render.pixelate_block_px)
                         .range(1..=200)
                         .suffix(" px"),
                 )
@@ -651,7 +651,7 @@ pub(super) fn export_section(
             |ui| {
                 ui.add_sized(
                     [90.0, 0.0],
-                    egui::DragValue::new(&mut d.export.video_crf).range(0..=51),
+                    egui::DragValue::new(&mut d.engine.export.video_crf).range(0..=51),
                 )
             },
         );
@@ -668,16 +668,16 @@ pub(super) fn export_section(
             "Encoding speed and compression trade-off",
             |ui| {
                 egui::ComboBox::from_id_salt("f-preset")
-                    .selected_text(d.export.video_preset.clone())
+                    .selected_text(d.engine.export.video_preset.clone())
                     .width(132.0)
                     .show_ui(ui, |ui| {
                         let mut changed = false;
                         for preset in X264_PRESETS {
                             if ui
-                                .selectable_label(d.export.video_preset == preset, preset)
+                                .selectable_label(d.engine.export.video_preset == preset, preset)
                                 .clicked()
                             {
-                                d.export.video_preset = preset.to_string();
+                                d.engine.export.video_preset = preset.to_string();
                                 changed = true;
                             }
                         }
@@ -696,7 +696,7 @@ pub(super) fn export_section(
             "Also save an editable project",
             "Default for direct automatic export (per-export override stays in the dialog)",
             true,
-            &mut d.export.also_save_project,
+            &mut d.engine.export.also_save_project,
         );
         if resp.changed() {
             edited = true;
@@ -707,7 +707,7 @@ pub(super) fn export_section(
             "Mute / strip audio on export",
             "Omit all source audio streams from exported videos for audio privacy",
             true,
-            &mut d.export.strip_audio,
+            &mut d.engine.export.strip_audio,
         );
         if resp.changed() {
             edited = true;

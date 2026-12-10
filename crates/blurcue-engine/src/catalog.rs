@@ -18,6 +18,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::delivery::{ManifestError, canonical_bytes, verify_signature_bytes};
 
+/// Catalog contract violation: this app is too old for the catalog, or a
+/// declared file path would install outside its pack directory. The
+/// `Display` text is user-facing (Model Settings, import errors).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CatalogError {
+    #[error("app version {current} is older than the catalog requires ({required})")]
+    AppTooOld { current: String, required: String },
+    #[error("pack {pack} requires app version {required} or newer (this is {current})")]
+    PackNeedsNewerApp {
+        pack: String,
+        required: String,
+        current: String,
+    },
+    #[error("pack {pack}: file {path:?} does not live under the install prefix {prefix:?}")]
+    OutsideInstallPrefix {
+        pack: String,
+        path: String,
+        prefix: String,
+    },
+    #[error("pack {pack}: file {path:?} strips to empty")]
+    EmptyInstallPath { pack: String, path: String },
+    #[error("pack {pack}: installed path {path:?} has an unsafe component")]
+    UnsafeComponent { pack: String, path: String },
+    #[error("pack {pack}: unsafe file path {path:?}")]
+    UnsafePath { pack: String, path: String },
+}
+
 /// The signed catalog shipped with this build.
 pub const CATALOG_JSON: &str = include_str!("../catalog/models.json");
 
@@ -157,22 +184,20 @@ impl ModelCatalog {
 
     /// Runtime compatibility: this app must satisfy the catalog's and each
     /// pack's minimum version bound.
-    pub fn compatible(&self) -> Result<(), String> {
+    pub fn compatible(&self) -> Result<(), CatalogError> {
         if !version_at_least(app_version(), &self.min_app_version) {
-            return Err(format!(
-                "app version {} is older than the catalog requires ({})",
-                app_version(),
-                self.min_app_version
-            ));
+            return Err(CatalogError::AppTooOld {
+                current: app_version().to_owned(),
+                required: self.min_app_version.clone(),
+            });
         }
         for pack in &self.packs {
             if !version_at_least(app_version(), &pack.min_app_version) {
-                return Err(format!(
-                    "pack {} requires app version {} or newer (this is {})",
-                    pack.id,
-                    pack.min_app_version,
-                    app_version()
-                ));
+                return Err(CatalogError::PackNeedsNewerApp {
+                    pack: pack.id.clone(),
+                    required: pack.min_app_version.clone(),
+                    current: app_version().to_owned(),
+                });
             }
         }
         Ok(())
@@ -186,31 +211,33 @@ impl ModelCatalog {
 /// Repo-relative published path → installed relative path (strip prefix),
 /// with strict safety rules. Unique, non-empty, no escapes, no absolute
 /// paths, forward slashes only.
-pub fn installed_rel_path(pack: &CatalogPack, repo_path: &str) -> Result<String, String> {
+pub fn installed_rel_path(pack: &CatalogPack, repo_path: &str) -> Result<String, CatalogError> {
     let stripped = repo_path
         .strip_prefix(&pack.install_strip_prefix)
-        .ok_or_else(|| {
-            format!(
-                "pack {}: file {repo_path:?} does not live under the install prefix {:?}",
-                pack.id, pack.install_strip_prefix
-            )
+        .ok_or_else(|| CatalogError::OutsideInstallPrefix {
+            pack: pack.id.clone(),
+            path: repo_path.to_owned(),
+            prefix: pack.install_strip_prefix.clone(),
         })?;
     if stripped.is_empty() {
-        return Err(format!(
-            "pack {}: file {repo_path:?} strips to empty",
-            pack.id
-        ));
+        return Err(CatalogError::EmptyInstallPath {
+            pack: pack.id.clone(),
+            path: repo_path.to_owned(),
+        });
     }
     for part in stripped.split('/') {
         if part.is_empty() || part == "." || part == ".." {
-            return Err(format!(
-                "pack {}: installed path {stripped:?} has an unsafe component",
-                pack.id
-            ));
+            return Err(CatalogError::UnsafeComponent {
+                pack: pack.id.clone(),
+                path: stripped.to_owned(),
+            });
         }
     }
     if repo_path.starts_with('/') || repo_path.contains('\\') {
-        return Err(format!("pack {}: unsafe file path {repo_path:?}", pack.id));
+        return Err(CatalogError::UnsafePath {
+            pack: pack.id.clone(),
+            path: repo_path.to_owned(),
+        });
     }
     Ok(stripped.to_owned())
 }
@@ -243,9 +270,10 @@ impl CatalogPack {
         }
         // The manifest must be a declared file, named by its INSTALLED
         // relative path (repo paths carry the publish prefix).
-        let has_manifest = self.files.iter().any(|f| {
-            installed_rel_path(self, &f.path).as_deref() == Ok(self.manifest_file.as_str())
-        });
+        let has_manifest = self
+            .files
+            .iter()
+            .any(|f| installed_rel_path(self, &f.path).is_ok_and(|p| p == self.manifest_file));
         if !has_manifest {
             return Err(ManifestError::Parse(format!(
                 "pack {} does not declare its manifest {}",
@@ -272,7 +300,7 @@ impl CatalogPack {
                     self.id, f.path
                 )));
             }
-            installed_rel_path(self, &f.path).map_err(ManifestError::Parse)?;
+            installed_rel_path(self, &f.path).map_err(|e| ManifestError::Parse(e.to_string()))?;
             if !seen.insert(f.path.clone()) {
                 return Err(ManifestError::Parse(format!(
                     "pack {} declares {} twice",

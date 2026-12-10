@@ -95,7 +95,7 @@ impl DirectAnalyzer {
             selected_classes: self.class_ids.clone(),
             merge_iou: self.settings.detector.merge_iou,
             margin: 0.0, // raw geometry; margin applied only for rendering
-            view_schedule: self.settings.detector.view_schedule.into(),
+            view_schedule: self.settings.detector.view_schedule().into(),
             roi_zoom_refine: self.settings.detector.roi_zoom_refine,
             roi_hints,
             max_batch_size: self.settings.detector.max_batch_size.max(1) as usize,
@@ -666,7 +666,7 @@ fn run_direct_export_complete(
                 audio_packets_written: render_receipt.audio_packets_written,
                 revision: None,
                 detector_schedule: schedule_receipt(
-                    &opts.settings.detector.view_schedule,
+                    &opts.settings.detector.view_schedule(),
                     &trace,
                     render_receipt.frames_written,
                 ),

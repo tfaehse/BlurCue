@@ -83,17 +83,23 @@ pub struct Workers {
 
 impl Workers {
     /// `shared_frames` is where the canvas preview publishes the frame on
-    /// screen; mask probes for that frame skip decoding entirely.
-    pub fn spawn(device: DeviceChoice, shared_frames: crate::frame_share::RecentRawFrame) -> Self {
+    /// screen; mask probes for that frame skip decoding entirely. Packs are
+    /// resolved under `dirs` (the runtime's user root).
+    pub fn spawn(
+        device: DeviceChoice,
+        shared_frames: crate::frame_share::RecentRawFrame,
+        dirs: crate::resources::UserDirs,
+    ) -> Self {
+        let mask_dirs = dirs.clone();
         let (track_tx, track_rx) = mpsc::channel::<TrackMsg>();
         let (mask_tx, mask_rx) = mpsc::channel::<MaskMsg>();
         std::thread::Builder::new()
             .name("blurcue-track-worker".into())
-            .spawn(move || track_worker(track_rx, device))
+            .spawn(move || track_worker(track_rx, device, dirs))
             .expect("spawn track worker");
         std::thread::Builder::new()
             .name("blurcue-mask-worker".into())
-            .spawn(move || mask_worker(mask_rx, device, shared_frames))
+            .spawn(move || mask_worker(mask_rx, device, shared_frames, mask_dirs))
             .expect("spawn mask worker");
         Self { track_tx, mask_tx }
     }
@@ -160,7 +166,7 @@ impl Workers {
     }
 }
 
-fn track_worker(rx: Receiver<TrackMsg>, device: DeviceChoice) {
+fn track_worker(rx: Receiver<TrackMsg>, device: DeviceChoice, dirs: crate::resources::UserDirs) {
     let mut graph: Option<UeTrackGraph> = None;
     while let Ok(msg) = rx.recv() {
         match msg {
@@ -173,7 +179,8 @@ fn track_worker(rx: Receiver<TrackMsg>, device: DeviceChoice) {
                 cancel,
                 progress,
             } => {
-                let result = walk_with_warm_session(&mut graph, &plan, device, cancel, progress);
+                let result =
+                    walk_with_warm_session(&mut graph, &dirs, &plan, device, cancel, progress);
                 let _ = respond.send(result);
             }
         }
@@ -182,6 +189,7 @@ fn track_worker(rx: Receiver<TrackMsg>, device: DeviceChoice) {
 
 fn walk_with_warm_session(
     graph: &mut Option<UeTrackGraph>,
+    dirs: &crate::resources::UserDirs,
     plan: &WalkPlan,
     device: DeviceChoice,
     cancel: crate::pipeline::CancelFlag,
@@ -193,7 +201,7 @@ fn walk_with_warm_session(
     if graph.is_none() {
         // Same variant preference as the analysis path: UETrack-B when
         // installed, UETrack-S as the explicit low-resource fallback.
-        let (_kind, pack_dir) = crate::resources::preferred_tracking_pack().ok_or_else(|| {
+        let (_kind, pack_dir) = dirs.preferred_tracking_pack().ok_or_else(|| {
             EngineError::Config("tracking requires a tracking model pack (Models → Import)".into())
         })?;
         *graph =
@@ -208,6 +216,7 @@ fn mask_worker(
     rx: Receiver<MaskMsg>,
     device: DeviceChoice,
     shared_frames: crate::frame_share::RecentRawFrame,
+    dirs: crate::resources::UserDirs,
 ) {
     let mut session: Option<EfficientSam> = None;
     let mut frames = MaskFrameSource::new(Some(shared_frames));
@@ -229,13 +238,14 @@ fn mask_worker(
                     continue;
                 }
                 let started = Instant::now();
-                let result = probe_with_warm_session(&mut session, &mut frames, &request, device)
-                    .and_then(|candidate| {
-                        candidate
-                            .check_centre(&request)
-                            .map(|()| candidate)
-                            .map_err(EngineError::Job)
-                    });
+                let result =
+                    probe_with_warm_session(&mut session, &dirs, &mut frames, &request, device)
+                        .and_then(|candidate| {
+                            candidate
+                                .check_centre(&request)
+                                .map(|()| candidate)
+                                .map_err(EngineError::Job)
+                        });
                 let out = result.and_then(|candidate| match candidate.tight_snap_box() {
                     Some(rect) if plausible_snap(&request.rect, &rect) => Ok(SnapBox {
                         rect,
@@ -266,13 +276,14 @@ fn mask_worker(
                     let _ = respond.send(Err(EngineError::Cancelled));
                     continue;
                 }
-                let result = probe_with_warm_session(&mut session, &mut frames, &request, device)
-                    .and_then(|candidate| {
-                        candidate
-                            .check_centre(&request)
-                            .map(|()| candidate)
-                            .map_err(EngineError::Job)
-                    });
+                let result =
+                    probe_with_warm_session(&mut session, &dirs, &mut frames, &request, device)
+                        .and_then(|candidate| {
+                            candidate
+                                .check_centre(&request)
+                                .map(|()| candidate)
+                                .map_err(EngineError::Job)
+                        });
                 let _ = respond.send(result);
             }
         }
@@ -281,19 +292,19 @@ fn mask_worker(
 
 fn probe_with_warm_session(
     session: &mut Option<EfficientSam>,
+    dirs: &crate::resources::UserDirs,
     frames: &mut MaskFrameSource,
     request: &MaskRefineRequest,
     device: DeviceChoice,
 ) -> Result<MaskCandidate, EngineError> {
     if session.is_none() {
-        let pack_dir =
-            crate::resources::installed_model_pack(crate::resources::PackKind::Segmentation)
-                .ok_or_else(|| {
-                    EngineError::Config(
-                        "mask refinement requires the segmentation model pack (Models → Import)"
-                            .into(),
-                    )
-                })?;
+        let pack_dir = dirs
+            .installed_model_pack(crate::resources::PackKind::Segmentation)
+            .ok_or_else(|| {
+                EngineError::Config(
+                    "mask refinement requires the segmentation model pack (Models → Import)".into(),
+                )
+            })?;
         *session = Some(EfficientSam::open_verified(&pack_dir, device).map_err(|e| {
             EngineError::Config(format!("segmentation pack failed to activate: {e}"))
         })?);

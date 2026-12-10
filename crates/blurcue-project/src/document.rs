@@ -732,8 +732,27 @@ impl ProjectDocument {
         store::observations_for_track(&self.conn, track)
     }
 
-    pub fn observations_except_track(&self, exclude: TrackId) -> ProjectResult<Vec<Observation>> {
-        store::observations_except_track(&self.conn, exclude)
+    /// Visible observations of `tracks` (every track when `None`), grouped
+    /// by track, in one SQL pass; same visibility and order as
+    /// [`Self::observations_for_track`]. Tracks without visible
+    /// observations are absent.
+    pub fn observations_for_tracks(
+        &self,
+        tracks: Option<&[TrackId]>,
+    ) -> ProjectResult<std::collections::BTreeMap<TrackId, Vec<Observation>>> {
+        store::observations_for_tracks(&self.conn, tracks)
+    }
+
+    /// Visible observations of every track except `exclude` on frames
+    /// `from..=to` of `source` (frame, then track order).
+    pub fn observations_in_frames_except_track(
+        &self,
+        exclude: TrackId,
+        source: SourceId,
+        from: FrameIndex,
+        to: FrameIndex,
+    ) -> ProjectResult<Vec<Observation>> {
+        store::observations_in_frames_except_track(&self.conn, exclude, source, from, to)
     }
 
     pub fn mask(&self, mask: MaskId) -> ProjectResult<Option<RoiMask>> {

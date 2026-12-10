@@ -127,6 +127,7 @@ fn staged_opts(project: &Path, base: blurcue_domain::RevisionId) -> StagedAnalys
         detector_device: blurcue_engine::DeviceChoice::Auto,
         caps: Default::default(),
         backfill: Default::default(),
+        user_dirs: blurcue_engine::resources::UserDirs::from_os(),
     }
 }
 

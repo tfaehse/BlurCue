@@ -19,7 +19,8 @@
 use std::collections::BTreeMap;
 
 use blurcue_domain::{
-    DocumentId, EditCommand, FrameKey, NormalizedRect, RevisionId, TrackId, TrackingPatchBox,
+    DocumentId, EditCommand, EditFootprint, FrameKey, NormalizedRect, RevisionId, TrackId,
+    TrackingPatchBox,
 };
 
 use crate::EngineError;
@@ -182,6 +183,8 @@ pub struct Applied {
     /// The committed box of a [`EditorJobKind::BoxSnap`] (the keyframe's new
     /// geometry); None for walks.
     pub snapped: Option<NormalizedRect>,
+    /// What the commit touched (read models re-read only this).
+    pub footprint: EditFootprint,
 }
 
 /// What happened to a result.
@@ -426,12 +429,13 @@ impl EditorResults {
                     )
                     .map_or_else(
                         |o| o,
-                        |revision| {
+                        |(revision, footprint)| {
                             ResultOutcome::Applied(Applied {
                                 revision,
                                 frames: 1,
                                 stop_reasons: Vec::new(),
                                 snapped: Some(rect),
+                                footprint,
                             })
                         },
                     ),
@@ -635,7 +639,7 @@ fn commit(
     session: Option<&mut EditorSession>,
     pin: &ResultPin,
     cmd: EditCommand,
-) -> Result<RevisionId, ResultOutcome> {
+) -> Result<(RevisionId, EditFootprint), ResultOutcome> {
     verify(session.as_deref(), pin)?;
     let Some(session) = session else {
         return Err(ResultOutcome::DroppedStale {
@@ -643,7 +647,7 @@ fn commit(
         });
     };
     match session.apply_edit(cmd, pin.base) {
-        Ok(outcome) => Ok(outcome.revision),
+        Ok(outcome) => Ok((outcome.revision, outcome.footprint)),
         Err(EngineError::StaleEdit { expected, head }) => Err(ResultOutcome::DroppedStale {
             reason: StaleReason::RevisionMoved {
                 base: RevisionId(expected),
@@ -680,11 +684,12 @@ fn walk_outcome(
         pin,
         EditCommand::ApplyTrackingPatch { track, seed, boxes },
     ) {
-        Ok(revision) => ResultOutcome::Applied(Applied {
+        Ok((revision, footprint)) => ResultOutcome::Applied(Applied {
             revision,
             frames,
             stop_reasons,
             snapped: None,
+            footprint,
         }),
         Err(outcome) => outcome,
     }

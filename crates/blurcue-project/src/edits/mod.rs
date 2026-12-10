@@ -29,18 +29,20 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use blurcue_domain::{
-    ClassId, EditCommand, FrameIndex, FrameKey, FrameSpan, MaskId, NormalizedRect,
+    ClassId, EditCommand, EditFootprint, FrameIndex, FrameKey, FrameSpan, MaskId, NormalizedRect,
     ObservationAnchor, ObservationOrigin, RevisionId, TrackEndReason, TrackId, TrackOrigin,
     TrackStatus,
 };
 
 mod execute;
+mod footprint;
 #[cfg(test)]
 mod golden;
 mod inverse;
 mod materialize;
 
 pub(crate) use execute::execute;
+use footprint::FootprintCollector;
 pub(crate) use inverse::compute_inverse;
 pub(crate) use materialize::materialize;
 
@@ -55,6 +57,9 @@ pub struct EditOutcome {
     pub created_tracks: Vec<TrackId>,
     /// Suppression ids created by this edit.
     pub created_suppressions: Vec<u64>,
+    /// What the edit touched (tracks, track list, suppressions, stale
+    /// spans): read models re-read only this.
+    pub footprint: EditFootprint,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -431,6 +436,26 @@ fn record_and_finish(
     Ok(seq)
 }
 
+/// Executes `forward`, recording what it (and its `inverse`, when given)
+/// touches into `footprint`. Ids named without their track resolve against
+/// the state before AND after execution.
+fn execute_tracked(
+    tx: &Connection,
+    forward: &StoredCommand,
+    inverse: Option<&StoredCommand>,
+    rev: RevisionId,
+    footprint: &mut FootprintCollector,
+) -> ProjectResult<Effects> {
+    footprint.collect(forward);
+    if let Some(inverse) = inverse {
+        footprint.collect(inverse);
+    }
+    footprint.resolve(tx)?;
+    let effects = execute(tx, forward, rev)?;
+    footprint.resolve(tx)?;
+    Ok(effects)
+}
+
 fn apply_one_user_edit(
     tx: &Connection,
     cmd: EditCommand,
@@ -440,7 +465,8 @@ fn apply_one_user_edit(
     let live_top_before = store::live_top(tx)?;
     let materialized = materialize(tx, cmd, rev)?;
     let inverse = compute_inverse(tx, &materialized)?;
-    let effects = execute(tx, &materialized, rev)?;
+    let mut footprint = FootprintCollector::default();
+    let effects = execute_tracked(tx, &materialized, Some(&inverse), rev, &mut footprint)?;
     record_and_finish(
         tx,
         &PendingEdit {
@@ -457,6 +483,7 @@ fn apply_one_user_edit(
         revision: rev,
         created_tracks: effects.created_tracks,
         created_suppressions: effects.created_suppressions,
+        footprint: footprint.finish(),
     })
 }
 
@@ -487,17 +514,20 @@ pub(crate) fn apply_user_edits_batch(
     }
     let mut created_tracks = Vec::new();
     let mut created_suppressions = Vec::new();
+    let mut footprint = EditFootprint::default();
     for cmd in cmds {
         let outcome = apply_one_user_edit(&tx, cmd, head)?;
         head = outcome.revision;
         created_tracks.extend(outcome.created_tracks);
         created_suppressions.extend(outcome.created_suppressions);
+        footprint.merge(&outcome.footprint);
     }
     tx.commit()?;
     Ok(EditOutcome {
         revision: head,
         created_tracks,
         created_suppressions,
+        footprint,
     })
 }
 
@@ -521,6 +551,7 @@ pub(crate) fn apply_user_edits_grouped(
             revision: head,
             created_tracks: Vec::new(),
             created_suppressions: Vec::new(),
+            footprint: EditFootprint::default(),
         });
     }
     let rev = RevisionId(head.0 + 1);
@@ -529,10 +560,12 @@ pub(crate) fn apply_user_edits_grouped(
     let mut inverses = Vec::with_capacity(cmds.len());
     let mut created_tracks = Vec::new();
     let mut created_suppressions = Vec::new();
+    let mut footprint = FootprintCollector::default();
     for cmd in cmds {
         let materialized = materialize(&tx, cmd, rev)?;
-        inverses.push(compute_inverse(&tx, &materialized)?);
-        let effects = execute(&tx, &materialized, rev)?;
+        let inverse = compute_inverse(&tx, &materialized)?;
+        let effects = execute_tracked(&tx, &materialized, Some(&inverse), rev, &mut footprint)?;
+        inverses.push(inverse);
         created_tracks.extend(effects.created_tracks);
         created_suppressions.extend(effects.created_suppressions);
         forwards.push(materialized);
@@ -555,6 +588,7 @@ pub(crate) fn apply_user_edits_grouped(
         revision: rev,
         created_tracks,
         created_suppressions,
+        footprint: footprint.finish(),
     })
 }
 
@@ -576,7 +610,8 @@ pub(crate) fn undo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
     let forward = parse_stored(&tx, &row.inverse_json, row.format_version)?;
     let inverse = parse_stored(&tx, &row.command_json, row.format_version)?;
     let rev = RevisionId(head.0 + 1);
-    let effects = execute(&tx, &forward, rev)?;
+    let mut footprint = FootprintCollector::default();
+    let effects = execute_tracked(&tx, &forward, Some(&inverse), rev, &mut footprint)?;
     record_and_finish(
         &tx,
         &PendingEdit {
@@ -604,6 +639,7 @@ pub(crate) fn undo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
         revision: rev,
         created_tracks: effects.created_tracks,
         created_suppressions: effects.created_suppressions,
+        footprint: footprint.finish(),
     })
 }
 
@@ -634,7 +670,8 @@ pub(crate) fn redo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
     let inverse = parse_stored(&tx, &inverse_json, format)?;
     let rev = RevisionId(head.0 + 1);
     let live_top_before = store::live_top(&tx)?;
-    let effects = execute(&tx, &forward, rev)?;
+    let mut footprint = FootprintCollector::default();
+    let effects = execute_tracked(&tx, &forward, Some(&inverse), rev, &mut footprint)?;
     record_and_finish(
         &tx,
         &PendingEdit {
@@ -656,6 +693,7 @@ pub(crate) fn redo(conn: &mut Connection, expected: RevisionId) -> ProjectResult
         revision: rev,
         created_tracks: effects.created_tracks,
         created_suppressions: effects.created_suppressions,
+        footprint: footprint.finish(),
     })
 }
 
@@ -677,9 +715,10 @@ pub(crate) fn apply_machine_edits(
     let head = store::head_revision(&tx)?;
     let mut created_tracks = Vec::new();
     let mut created_suppressions = Vec::new();
+    let mut footprint = FootprintCollector::default();
     for cmd in cmds {
         let materialized = materialize(&tx, cmd, head)?;
-        let effects = execute(&tx, &materialized, head)?;
+        let effects = execute_tracked(&tx, &materialized, None, head, &mut footprint)?;
         created_tracks.extend(effects.created_tracks);
         created_suppressions.extend(effects.created_suppressions);
     }
@@ -688,6 +727,7 @@ pub(crate) fn apply_machine_edits(
         revision: head,
         created_tracks,
         created_suppressions,
+        footprint: footprint.finish(),
     })
 }
 

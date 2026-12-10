@@ -52,6 +52,9 @@ pub struct StagedAnalysisOptions {
     /// coverage policy: one Auto-annotate action fills missed beginnings
     /// before review).
     pub backfill: crate::pipeline::backfill::BackfillOptions,
+    /// Where the detector and tracking packs are resolved (the runtime's
+    /// own root).
+    pub user_dirs: crate::resources::UserDirs,
 }
 
 impl StagedAnalysisOptions {
@@ -107,13 +110,14 @@ pub fn run_auto_annotate_staged(
     trace: Arc<PipelineTrace>,
 ) -> Result<StagedAnalysis, EngineError> {
     let device = opts.detector_device;
+    let dirs = opts.user_dirs.clone();
     run_analyze_staged(
         opts,
         cancel,
         trace,
         Box::new(move |staging_path, settings| {
             let project = ProjectDocument::open(staging_path)?;
-            let analyzer = build_detector_analyzer(Some(project), settings.clone(), device)?;
+            let analyzer = build_detector_analyzer(&dirs, Some(project), settings.clone(), device)?;
             Ok(Box::new(analyzer) as Box<dyn FrameAnalyzer>)
         }),
     )
@@ -150,6 +154,7 @@ pub fn run_analyze_staged(
     }
 
     let result = run_project_analysis(
+        &opts.user_dirs,
         &staging,
         &opts.settings,
         &opts.backfill,
@@ -186,6 +191,7 @@ pub fn run_analyze_staged(
 /// document. Used by both staged auto-annotate and pass 1 of direct export.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_project_analysis(
+    dirs: &crate::resources::UserDirs,
     project_path: &Path,
     settings: &crate::settings::Settings,
     backfill: &crate::pipeline::backfill::BackfillOptions,
@@ -199,9 +205,7 @@ pub(crate) fn run_project_analysis(
     let mut staged = ProjectDocument::open(project_path)?;
     // Record the exact detector and tracker variants this job will use in the generation hash.
     let mut recorded = settings.clone();
-    if let Some((_, manifest_path)) =
-        crate::resources::resolve_detector_for_choice(settings.detector.variant)
-    {
+    if let Some((_, manifest_path)) = dirs.resolve_detector_for_choice(settings.detector.variant) {
         if let Ok(m) = blurcue_inference::DetectorManifest::load(&manifest_path) {
             if let Some(&size) = m.io.input_shape.get(2) {
                 recorded.detector.variant = match size {
@@ -214,7 +218,7 @@ pub(crate) fn run_project_analysis(
         }
     }
     if settings.recovery.enabled {
-        if let Some(v) = crate::resources::resolve_tracker_variant(settings.recovery.variant) {
+        if let Some(v) = dirs.resolve_tracker_variant(settings.recovery.variant) {
             recorded.recovery.variant = match v {
                 blurcue_inference::tracking::TrackerVariant::Base => {
                     crate::settings::TrackerVariantChoice::Base
@@ -256,6 +260,7 @@ pub(crate) fn run_project_analysis(
 
     if backfill.enabled && !cancel.is_cancelled() {
         let report = crate::pipeline::backfill::run_backward_backfill(
+            dirs,
             project_path,
             &recorded,
             backfill,

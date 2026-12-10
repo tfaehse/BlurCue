@@ -140,6 +140,7 @@ mod tests {
             })
             .unwrap();
         }
+        doc.finish_generation().unwrap();
     }
 
     #[test]

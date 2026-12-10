@@ -304,12 +304,11 @@ impl ProjectDocument {
             }
         }
 
-        // 1. First-seen events. A session that also has a detection in this
-        // frame defers its track resolution to that detection, so the
-        // cross-generation reconciliation can use its geometry; a first sight
-        // without geometry always allocates a new track.
+        // 1. First-seen events. Within a generation, each session track gets a
+        // fresh project track here; cross-generation reconciliation runs once
+        // the full trajectory is ingested in `finish_generation`, so a single
+        // crossing frame can never attach a suppression to another object.
         let mut new_tracks = Vec::new();
-        let mut first_seen: HashMap<u64, (ClassId, TrackOrigin)> = HashMap::new();
         for event in &frame.track_events {
             if let TrackEvent::SessionFirstSeen {
                 session_track,
@@ -317,21 +316,12 @@ impl ProjectDocument {
                 origin,
             } = event
             {
-                if frame
-                    .detections
-                    .iter()
-                    .any(|d| d.session_track == *session_track)
-                {
-                    first_seen.insert(*session_track, (*class, *origin));
-                    continue;
-                }
                 resolve_session(
                     &tx,
                     &mut self.session_cache,
                     generation,
                     *session_track,
                     Some((*class, *origin)),
-                    None,
                     head,
                     &mut new_tracks,
                 )?;
@@ -353,13 +343,7 @@ impl ProjectDocument {
                 &mut self.session_cache,
                 generation,
                 det.session_track,
-                Some(
-                    first_seen
-                        .get(&det.session_track)
-                        .copied()
-                        .unwrap_or((det.class, TrackOrigin::Detection)),
-                ),
-                Some((frame.key, det.rect)),
+                Some((det.class, TrackOrigin::Detection)),
                 head,
                 &mut new_tracks,
             )?;
@@ -463,7 +447,6 @@ impl ProjectDocument {
                         generation,
                         *session_track,
                         None,
-                        None,
                         head,
                         &mut new_tracks,
                     )?;
@@ -515,7 +498,29 @@ impl ProjectDocument {
     }
 
     /// Marks the end of the current analysis generation's ingest.
+    ///
+    /// On a reanalysis generation (`generation > 0`), this also:
+    /// 1. Reconciles any track newly allocated during this generation against
+    ///    unclaimed earlier-generation analysis tracks of the same class using
+    ///    full-trajectory spatial overlap (catching objects whose first
+    ///    detection shifted by more than `RECONCILE_FRAME_WINDOW` frames);
+    /// 2. Prunes un-refreshed earlier-generation generated observations
+    ///    (`origin` in `detection`/`recovery`, no accepted mask, not
+    ///    referenced by live undo/redo history) so objects dropped by a
+    ///    reanalysis do not linger as ghosts.
     pub fn finish_generation(&mut self) -> ProjectResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let generation = store::current_generation(&tx)?;
+        if generation > 0 {
+            let head = store::head_revision(&tx)?;
+            let protected = edits::history_protected(&tx)?;
+            reconcile_new_tracks_at_finish(&tx, self.source, generation, head, &protected)?;
+            prune_stale_generation_observations(&tx, self.source, generation, &protected)?;
+            self.session_cache.clear();
+        }
+        tx.commit()?;
         // Passive checkpoint bounds WAL growth at generation boundaries; it
         // never blocks readers and cannot corrupt anything on interruption.
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
@@ -885,7 +890,8 @@ impl ProjectDocument {
     /// Updates geometry in-place for existing machine-origin, mask-less
     /// observations (e.g. offline RTS Kalman smoothing) in a single SQLite
     /// transaction without altering `origin`, `score`, or `anchor` stamps.
-    /// Manual rows and observations with accepted masks are silently skipped.
+    /// Manual rows, observations with accepted masks, and rows/slots
+    /// referenced by the live undo/redo history are silently skipped.
     pub fn smooth_machine_observations(
         &mut self,
         updates: &[(TrackId, FrameKey, NormalizedRect)],
@@ -895,12 +901,19 @@ impl ProjectDocument {
         }
         let rev = self.head_revision()?;
         let tx = self.conn.unchecked_transaction()?;
+        let protected = edits::history_protected(&tx)?;
         let mut updated = 0usize;
         for &(track, frame, rect) in updates {
+            if protected.frames.contains(&(track, frame)) {
+                continue;
+            }
             let Some(row) = store::observation_row_at(&tx, track, frame)? else {
                 continue;
             };
-            if row.origin.is_manual() || row.mask_id.is_some() {
+            if row.origin.is_manual()
+                || row.mask_id.is_some()
+                || protected.observations.contains(&row.obs_id)
+            {
                 continue;
             }
             store::set_observation_geometry(&tx, row.obs_id, rect, row.origin, rev)?;
@@ -921,41 +934,42 @@ impl ProjectDocument {
     }
 }
 
-/// Minimum IoU between a first-sight detection and an earlier generation's
-/// row for the session to continue that earlier track.
+/// Minimum IoU between a new-generation detection and an earlier
+/// generation's row to count as a spatial match during finish-time
+/// trajectory reconciliation.
 const RECONCILE_MIN_IOU: f32 = 0.3;
 
-/// Frames either side of the first sight searched for earlier-generation
-/// rows (a borderline detection may start a track a frame earlier or later).
+/// Frames either side searched for earlier-generation rows (a borderline
+/// detection may start or skip a frame earlier or later).
 const RECONCILE_FRAME_WINDOW: u32 = 2;
+/// Finish-time trajectory matching: share of the new track's frames that
+/// overlap the earlier track in time (have an earlier row within
+/// [`RECONCILE_FRAME_WINDOW`]) and must also match it spatially. A different
+/// object that merely crosses (or enters over) the earlier track's position
+/// for a few frames stays far below this and keeps its own track.
+const RECONCILE_MIN_COVERAGE: f32 = 0.6;
+/// Finish-time trajectory matching: minimum spatially matching frames (or
+/// every time-overlapping frame, when fewer overlap).
+const RECONCILE_MIN_MATCHED: usize = 3;
 
-/// Looks up (or allocates) the stable project track for an inference session
-/// track. `create` carries the class/origin for allocation on first sight;
-/// `None` requires an existing mapping in the current generation. `sight` is
-/// the frame and detection rect of the first sight, when there is one.
+/// Looks up (or allocates) the project track for an inference session track
+/// within `generation`. `create` carries the class/origin for allocation on
+/// first sight; `None` requires an existing mapping in the current
+/// generation.
 ///
 /// Session ids restart per analysis run and ByteTrack numbers tracks in
 /// creation order, so a session id says nothing about which object it is in
-/// another generation: a rerun with different settings (or one changed
-/// borderline detection) renumbers everything. A session seen for the first
-/// time in a generation therefore continues an existing track only when that
-/// track has the same class, came from analysis (an earlier generation's
-/// session map names it; user-drawn tracks are never claimed), is not yet
-/// claimed by another session of this generation, and has a row within
-/// [`RECONCILE_FRAME_WINDOW`] frames whose IoU with the first-sight
-/// detection is at least [`RECONCILE_MIN_IOU`]. The best IoU wins; ties go
-/// to the nearer frame, then the lower track id. Otherwise a new track is
-/// allocated. That continuity keeps generated-observation replacement and
-/// suppressions with the object they were made on. A free function so it can
-/// be called while a transaction borrows the connection.
-#[allow(clippy::too_many_arguments)]
+/// another generation. Every session track first seen in a generation gets
+/// its own generation-local track here; cross-generation reconciliation runs
+/// once the full trajectory is ingested in [`ProjectDocument::finish_generation`]
+/// (`reconcile_new_tracks_at_finish`) so a single overlapping entry frame can
+/// never hand a suppression to a different object.
 fn resolve_session(
     tx: &Connection,
     cache: &mut HashMap<(u32, u64), TrackId>,
     generation: u32,
     session_track: u64,
     create: Option<(ClassId, TrackOrigin)>,
-    sight: Option<(FrameKey, NormalizedRect)>,
     head: RevisionId,
     new_tracks: &mut Vec<TrackId>,
 ) -> ProjectResult<TrackId> {
@@ -985,16 +999,6 @@ fn resolve_session(
     if !store::class_exists(tx, class)? {
         return Err(InvalidEdit(format!("unknown class {class:?}")));
     }
-    if let Some((frame, rect)) = sight
-        && let Some(track) = reconcile_track(tx, generation, class, frame, rect)?
-    {
-        tx.execute(
-            "INSERT INTO session_map (generation, session_track, track_id) VALUES (?1, ?2, ?3)",
-            params![generation as i64, session_track as i64, track.0 as i64],
-        )?;
-        cache.insert((generation, session_track), track);
-        return Ok(track);
-    }
     let track = TrackId(store::bump_counter(tx, store::META_NEXT_TRACK)? as u64);
     store::insert_track(
         tx,
@@ -1016,71 +1020,308 @@ fn resolve_session(
     Ok(track)
 }
 
-/// The earlier analysis track a first-sight detection continues, if any (see
-/// [`resolve_session`] for the rule).
-fn reconcile_track(
+/// Post-ingest trajectory reconciliation for a reanalysis generation: any
+/// analysis track newly allocated in `generation` (e.g. because its first
+/// detection landed more than `RECONCILE_FRAME_WINDOW` frames before or after
+/// the earlier generation's observations) is matched by full-trajectory
+/// spatial overlap against unclaimed earlier-generation analysis tracks of
+/// the same class and merged onto the winning track.
+fn reconcile_new_tracks_at_finish(
     tx: &Connection,
+    source: SourceId,
     generation: u32,
-    class: ClassId,
-    frame: FrameKey,
-    rect: NormalizedRect,
-) -> ProjectResult<Option<TrackId>> {
-    let from = frame.index.0.saturating_sub(RECONCILE_FRAME_WINDOW);
-    let to = frame.index.0.saturating_add(RECONCILE_FRAME_WINDOW);
-    let mut stmt = tx.prepare(
-        "SELECT o.track_id, o.frame_index, o.x, o.y, o.w, o.h
-         FROM observations o JOIN tracks t ON t.track_id = o.track_id
-         WHERE t.class_id = ?1 AND o.source_id = ?2
-           AND o.frame_index BETWEEN ?3 AND ?4
+    head: RevisionId,
+    protected: &edits::HistoryProtected,
+) -> ProjectResult<()> {
+    struct NewTrack {
+        id: TrackId,
+        class: ClassId,
+        status: TrackStatus,
+    }
+
+    let mut new_stmt = tx.prepare(
+        "SELECT t.track_id, t.class_id, t.label, t.origin, t.status, t.end_frame, t.end_reason, t.revision
+         FROM tracks t
+         WHERE t.origin != 'manual'
            AND EXISTS (SELECT 1 FROM session_map m
-                       WHERE m.track_id = o.track_id AND m.generation < ?5)
+                       WHERE m.track_id = t.track_id AND m.generation = ?1)
            AND NOT EXISTS (SELECT 1 FROM session_map m
-                           WHERE m.track_id = o.track_id AND m.generation = ?5)",
+                           WHERE m.track_id = t.track_id AND m.generation < ?1)
+         ORDER BY t.track_id",
     )?;
-    let rows = stmt.query_map(
-        params![
-            class.0 as i64,
-            frame.source.0 as i64,
-            from as i64,
-            to as i64,
-            generation as i64
-        ],
-        |r| {
+    let new_tracks: Vec<NewTrack> = new_stmt
+        .query_map(params![generation as i64], store::read_track_row)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|t| !protected.tracks.contains(&t.track_id.0))
+        .map(|t| NewTrack {
+            id: t.track_id,
+            class: t.class,
+            status: t.status,
+        })
+        .collect();
+    if new_tracks.is_empty() {
+        return Ok(());
+    }
+
+    let mut old_stmt = tx.prepare(
+        "SELECT t.track_id, t.class_id
+         FROM tracks t
+         WHERE EXISTS (SELECT 1 FROM session_map m
+                       WHERE m.track_id = t.track_id AND m.generation < ?1)
+           AND NOT EXISTS (SELECT 1 FROM session_map m
+                           WHERE m.track_id = t.track_id AND m.generation = ?1)
+         ORDER BY t.track_id",
+    )?;
+    let old_tracks: Vec<(TrackId, ClassId)> = old_stmt
+        .query_map(params![generation as i64], |r| {
             Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, f64>(2)?,
-                r.get::<_, f64>(3)?,
-                r.get::<_, f64>(4)?,
-                r.get::<_, f64>(5)?,
+                TrackId(r.get::<_, i64>(0)? as u64),
+                ClassId(r.get::<_, i64>(1)? as u8),
             ))
-        },
-    )?;
-    // Best IoU, then nearer frame, then lower track id.
-    let mut best: Option<(f32, u32, u64)> = None;
-    for row in rows {
-        let (track, frame_index, x, y, w, h) = row?;
-        let Ok(other) = NormalizedRect::new(x as f32, y as f32, w as f32, h as f32) else {
-            continue;
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if old_tracks.is_empty() {
+        return Ok(());
+    }
+
+    let load_frames =
+        |track: TrackId, gen_cmp: &str| -> ProjectResult<Vec<(u32, NormalizedRect)>> {
+            let sql = format!(
+                "SELECT frame_index, x, y, w, h
+             FROM observations
+             WHERE track_id = ?1 AND source_id = ?2 AND generation {gen_cmp} ?3
+             ORDER BY frame_index"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![track.0 as i64, source.0 as i64, generation as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u32,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, f64>(3)?,
+                        r.get::<_, f64>(4)?,
+                    ))
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (f, x, y, w, h) = row?;
+                if let Ok(rect) = NormalizedRect::new(x as f32, y as f32, w as f32, h as f32) {
+                    out.push((f, rect));
+                }
+            }
+            Ok(out)
         };
-        let iou = rect.iou(&other);
-        if iou < RECONCILE_MIN_IOU {
+
+    let mut new_obs_map: HashMap<TrackId, Vec<(u32, NormalizedRect)>> = HashMap::new();
+    for nt in &new_tracks {
+        new_obs_map.insert(nt.id, load_frames(nt.id, "=")?);
+    }
+    let mut old_obs_map: HashMap<TrackId, Vec<(u32, NormalizedRect)>> = HashMap::new();
+    for &(old_id, _) in &old_tracks {
+        old_obs_map.insert(old_id, load_frames(old_id, "<")?);
+    }
+
+    // Score every same-class (new, old) pair by total overlapping IoU.
+    let mut candidates: Vec<(f32, usize, TrackId, TrackId)> = Vec::new();
+    for nt in &new_tracks {
+        let n_frames = &new_obs_map[&nt.id];
+        if n_frames.is_empty() {
             continue;
         }
-        let dist = (frame_index as u32).abs_diff(frame.index.0);
-        let track = track as u64;
-        let better = match best {
-            None => true,
-            Some((b_iou, b_dist, b_track)) => {
-                iou > b_iou
-                    || (iou == b_iou && (dist < b_dist || (dist == b_dist && track < b_track)))
+        for &(old_id, old_class) in &old_tracks {
+            if old_class != nt.class {
+                continue;
             }
-        };
-        if better {
-            best = Some((iou, dist, track));
+            let o_frames = &old_obs_map[&old_id];
+            if o_frames.is_empty() {
+                continue;
+            }
+            let mut total_iou = 0.0f32;
+            let mut matched = 0usize;
+            let mut overlapping = 0usize;
+            for &(nf, nr) in n_frames {
+                let mut best_iou = 0.0f32;
+                let mut overlaps = false;
+                for &(of, or) in o_frames {
+                    if of.abs_diff(nf) > RECONCILE_FRAME_WINDOW {
+                        continue;
+                    }
+                    overlaps = true;
+                    let iou = nr.iou(&or);
+                    if iou > best_iou {
+                        best_iou = iou;
+                    }
+                }
+                if overlaps {
+                    overlapping += 1;
+                }
+                if best_iou >= RECONCILE_MIN_IOU {
+                    total_iou += best_iou;
+                    matched += 1;
+                }
+            }
+            // The same object matches over most of the time both tracks
+            // exist; a passer-by matches only while crossing. Inheriting the
+            // earlier track's suppressions on a weak match would unredact a
+            // different object, so a weak match keeps the new track separate
+            // (which errs toward redacting).
+            let enough = matched >= RECONCILE_MIN_MATCHED.min(overlapping)
+                && matched as f32 >= RECONCILE_MIN_COVERAGE * overlapping as f32;
+            if matched > 0 && enough {
+                candidates.push((total_iou, matched, nt.id, old_id));
+            }
         }
     }
-    Ok(best.map(|(_, _, track)| TrackId(track)))
+
+    candidates.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.3.0.cmp(&b.3.0))
+            .then_with(|| a.2.0.cmp(&b.2.0))
+    });
+
+    let mut used_new = std::collections::HashSet::new();
+    let mut used_old = std::collections::HashSet::new();
+    let status_by_new: HashMap<TrackId, TrackStatus> =
+        new_tracks.iter().map(|t| (t.id, t.status)).collect();
+
+    for (_, _, new_id, old_id) in candidates {
+        if !used_new.insert(new_id) || !used_old.insert(old_id) {
+            continue;
+        }
+        let mut obs_stmt = tx.prepare(&format!(
+            "SELECT {} FROM observations WHERE track_id = ?1 ORDER BY frame_index",
+            store::OBS_COLS
+        ))?;
+        let new_rows: Vec<store::ObsRow> = obs_stmt
+            .query_map(params![new_id.0 as i64], store::read_obs_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(obs_stmt);
+
+        for new_row in new_rows {
+            let existing = store::observation_row_at(tx, old_id, new_row.frame)?;
+            match existing {
+                Some(old) if old.origin.is_manual() => {
+                    store::delete_observation_by_id(tx, new_row.obs_id)?;
+                }
+                Some(old) if new_row.origin.is_generated() => {
+                    if let Some(m) = old.mask_id
+                        && old.rect != new_row.rect
+                    {
+                        store::set_observation_mask(tx, old.obs_id, None, head)?;
+                        mask_store::delete_mask(tx, m)?;
+                    }
+                    let mut updated = old;
+                    updated.rect = new_row.rect;
+                    updated.origin = new_row.origin;
+                    updated.score = new_row.score;
+                    updated.generation = new_row.generation;
+                    updated.anchor = new_row.anchor;
+                    updated.anchor_criterion = new_row.anchor_criterion;
+                    updated.extent = None;
+                    updated.stale = false;
+                    store::update_observation_content(tx, &updated)?;
+                    store::delete_observation_by_id(tx, new_row.obs_id)?;
+                }
+                Some(_) => {
+                    store::delete_observation_by_id(tx, new_row.obs_id)?;
+                }
+                // Never insert into an empty slot referenced by undo/redo
+                // history (e.g. a deleted frame or an undone AddObservation on
+                // the redo stack): keep the slot empty so Undo/Redo replays
+                // cleanly, while still reconciling the rest of the track.
+                None if protected.frames.contains(&(old_id, new_row.frame)) => {
+                    store::delete_observation_by_id(tx, new_row.obs_id)?;
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE observations SET track_id = ?1 WHERE obs_id = ?2",
+                        params![old_id.0 as i64, new_row.obs_id],
+                    )?;
+                }
+            }
+        }
+
+        if let Some(TrackStatus::Ended { last_frame, reason }) = status_by_new.get(&new_id).copied()
+            && !store::has_manual_anchor_after(tx, old_id, last_frame)?
+        {
+            store::set_track_status(tx, old_id, TrackStatus::Ended { last_frame, reason }, head)?;
+        }
+
+        tx.execute(
+            "UPDATE session_map SET track_id = ?1 WHERE generation = ?2 AND track_id = ?3",
+            params![old_id.0 as i64, generation as i64, new_id.0 as i64],
+        )?;
+        store::delete_track_rows(tx, new_id)?;
+    }
+
+    Ok(())
+}
+
+/// Removes un-refreshed generated observations from earlier analysis
+/// generations (`generation < current_generation`), while strictly sparing:
+/// - manual / edited rows (only `detection` and `recovery` origins are pruned);
+/// - observations carrying a user-accepted mask (`mask_id IS NOT NULL`);
+/// - any observation id or `(track, frame)` slot referenced by the live undo
+///   chain or redo stack.
+fn prune_stale_generation_observations(
+    tx: &Connection,
+    source: SourceId,
+    generation: u32,
+    protected: &edits::HistoryProtected,
+) -> ProjectResult<()> {
+    let mut stmt = tx.prepare(
+        "SELECT obs_id, track_id, frame_index
+         FROM observations
+         WHERE source_id = ?1
+           AND generation < ?2
+           AND origin IN ('detection', 'recovery')
+           AND mask_id IS NULL",
+    )?;
+    let stale: Vec<(i64, TrackId, FrameKey)> = stmt
+        .query_map(params![source.0 as i64, generation as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                TrackId(r.get::<_, i64>(1)? as u64),
+                FrameKey::new(source, FrameIndex(r.get::<_, i64>(2)? as u32)),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (obs_id, track, frame) in stale {
+        if protected.observations.contains(&obs_id) || protected.frames.contains(&(track, frame)) {
+            continue;
+        }
+        store::delete_observation_by_id(tx, obs_id)?;
+    }
+
+    // Drop analysis tracks that pruning left completely empty (no observations,
+    // no suppressions, not referenced by undo/redo history) so stricter reruns
+    // do not leave ghost lanes in the track list.
+    let mut empty_stmt = tx.prepare(
+        "SELECT t.track_id
+         FROM tracks t
+         WHERE t.origin != 'manual'
+           AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.track_id = t.track_id)
+           AND NOT EXISTS (SELECT 1 FROM suppressions s WHERE s.track_id = t.track_id)",
+    )?;
+    let empty_tracks: Vec<TrackId> = empty_stmt
+        .query_map([], |r| Ok(TrackId(r.get::<_, i64>(0)? as u64)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(empty_stmt);
+    for track in empty_tracks {
+        if protected.tracks.contains(&track.0) {
+            continue;
+        }
+        store::delete_track_rows(tx, track)?;
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for ProjectDocument {
@@ -1204,7 +1445,8 @@ mod tests {
         // Turn it back into a v1 file.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE edit_mask_blobs;
+            "DROP INDEX IF EXISTS session_map_track;
+             DROP TABLE edit_mask_blobs;
              ALTER TABLE edits DROP COLUMN format_version;
              ALTER TABLE redo_stack DROP COLUMN format_version;
              UPDATE meta SET value = '1' WHERE key = 'schema_version';",
@@ -1213,7 +1455,7 @@ mod tests {
         drop(conn);
 
         let mut doc = ProjectDocument::open(&path).unwrap();
-        let (version, has_table) = doc
+        let (version, has_table, has_index) = doc
             .with_connection(|c| {
                 let v: String = c.query_row(
                     "SELECT value FROM meta WHERE key = 'schema_version'",
@@ -1225,11 +1467,17 @@ mod tests {
                     [],
                     |r| r.get(0),
                 )?;
-                Ok((v, t))
+                let idx: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'session_map_track'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((v, t, idx))
             })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION.to_string());
         assert_eq!(has_table, 1);
+        assert_eq!(has_index, 1);
         doc.close().unwrap();
         let backup = path.with_file_name(format!(
             "{}.v1.bak",

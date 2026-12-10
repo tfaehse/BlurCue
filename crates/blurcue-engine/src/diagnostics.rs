@@ -15,9 +15,11 @@ use blurcue_inference::detector::FrameDetector;
 #[derive(Debug)]
 pub struct SelfcheckRequest {
     pub fixture: std::path::PathBuf,
-    /// Explicit model override (None = resolve bundled resource).
+    /// Explicit model override (None = resolve from `user_dirs` / bundled resources).
     pub model: Option<std::path::PathBuf>,
     pub manifest: Option<std::path::PathBuf>,
+    /// Per-user model root (`UserDirs::from_os()` in the app; a temp root in tests).
+    pub user_dirs: crate::resources::UserDirs,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -139,14 +141,12 @@ fn run_inner(req: &SelfcheckRequest, checks: &mut Vec<String>) -> Result<Selfche
     checks.push(format!("decoded {frames_decoded} frames"));
 
     // --- 2. detector (optional on the lean install) -----------------------
+    let resolved = req.user_dirs.resolve_detector();
     let model_path = req
         .model
         .clone()
-        .or_else(crate::resources::bundled_detector_model);
-    let manifest_path = req
-        .manifest
-        .clone()
-        .or_else(crate::resources::bundled_detector_manifest);
+        .or_else(|| resolved.as_ref().map(|(m, _)| m.clone()));
+    let manifest_path = req.manifest.clone().or_else(|| resolved.map(|(_, m)| m));
     let (report, model_sha256, detections, compositor_shapes) = match (model_path, manifest_path) {
         (Some(model_path), Some(manifest_path)) => {
             checks.push(format!("detector: {}", model_path.display()));

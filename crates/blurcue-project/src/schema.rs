@@ -17,7 +17,7 @@ use crate::{ProjectError, ProjectResult};
 pub const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 1;
 
 /// Current on-disk schema version written by `create` and targeted by `open`.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Schema DDL, embedded at compile time.
 pub(crate) const INITIAL_SQL: &str = include_str!(concat!(
@@ -50,6 +50,14 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         sql: include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/schema/003_edit_format_version.sql"
+        )),
+    },
+    Migration {
+        from: 3,
+        to: 4,
+        sql: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/schema/004_session_map_index.sql"
         )),
     },
 ];

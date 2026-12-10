@@ -183,9 +183,6 @@ impl BlurCueApp {
                     self.dialogs.export_dialog.progress_total = total;
                 }
             }
-            // Bridge-internal staged-analysis handoff: consumed by the real
-            // bridge's poll loop; the UI never sees it.
-            JobEventUi::StagedReady { .. } => {}
             JobEventUi::OverlaysFound {
                 job: _,
                 document_id,
@@ -210,8 +207,6 @@ impl BlurCueApp {
                     document_id,
                 });
             }
-            // Engine-internal raw editor results never surface here.
-            JobEventUi::EditorRaw(_) => {}
             // A snap / walk / retrack / both-direction run settled in the
             // engine (pin-checked and, when current, committed as one
             // undoable edit): present it.

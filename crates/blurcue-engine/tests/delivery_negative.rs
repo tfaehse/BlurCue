@@ -647,7 +647,7 @@ fn simultaneous_requests_dedupe_into_one_worker() {
         if url.ends_with("l0_encoder.onnx") {
             while !gate2.load(Ordering::SeqCst) {
                 if cancel.load(Ordering::SeqCst) {
-                    return Err("cancelled".into());
+                    return Err(blurcue_engine::download::FetchError::Cancelled);
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -707,7 +707,7 @@ fn cancel_mid_download_cleans_up_and_preserves_state() {
         if url.ends_with("l0_encoder.onnx") {
             while !gate2.load(Ordering::SeqCst) {
                 if cancel.load(Ordering::SeqCst) {
-                    return Err("cancelled".into());
+                    return Err(blurcue_engine::download::FetchError::Cancelled);
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -722,7 +722,10 @@ fn cancel_mid_download_cleans_up_and_preserves_state() {
                 .map(|(_, b)| b.clone())
                 .unwrap_or_default()
         };
-        std::fs::write(dst, &bytes).map_err(|e| e.to_string())?;
+        std::fs::write(dst, &bytes).map_err(|source| blurcue_engine::download::FetchError::Io {
+            context: "write fixture".into(),
+            source,
+        })?;
         Ok(bytes.len() as u64)
     }));
 

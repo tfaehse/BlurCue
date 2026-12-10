@@ -17,6 +17,7 @@ pub fn run(args: &SelfcheckArgs) -> i32 {
         fixture: args.fixture.clone(),
         model: None,
         manifest: None,
+        user_dirs: blurcue_engine::resources::UserDirs::from_os(),
     };
     match diagnostics::run_selfcheck(&req) {
         Ok(receipt) => match diagnostics::write_receipt(&receipt, &args.receipt) {

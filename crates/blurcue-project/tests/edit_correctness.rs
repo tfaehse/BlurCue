@@ -175,6 +175,7 @@ fn ingest(doc: &mut ProjectDocument, frame: u32, r: NormalizedRect, first: bool)
         },
     })
     .unwrap();
+    doc.finish_generation().unwrap();
 }
 
 // ---------------------------------------------------------------------------

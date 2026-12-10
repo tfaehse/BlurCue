@@ -252,11 +252,29 @@ pub enum PackImportError {
     Resource(#[from] ResourceError),
 }
 
+/// Failure returned by a [`Fetcher`] while streaming one pack file.
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    #[error("cancelled")]
+    Cancelled,
+    #[error("HTTP {status} from {url}")]
+    Http { status: u16, url: String },
+    #[error("{0}")]
+    Transport(String),
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
 /// Disk-space probe: free bytes on the filesystem containing a path.
 pub type FreeProbe = Box<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 /// Fetch entry point: URL, destination, cancel flag, per-chunk progress.
-pub type Fetcher =
-    Box<dyn Fn(&str, &Path, &AtomicBool, &mut dyn FnMut(u64)) -> Result<u64, String> + Send + Sync>;
+pub type Fetcher = Box<
+    dyn Fn(&str, &Path, &AtomicBool, &mut dyn FnMut(u64)) -> Result<u64, FetchError> + Send + Sync,
+>;
 
 /// The model delivery service. One instance per process (held by the
 /// desktop bridge); state is a snapshot map guarded by a mutex.
@@ -562,7 +580,11 @@ impl StateHandle {
                         received = bytes;
                         break;
                     }
-                    Err(e) if cancel.load(Ordering::SeqCst) => {
+                    Err(FetchError::Cancelled) => {
+                        self.cancelled(pack, &staging_root);
+                        return;
+                    }
+                    Err(_) if cancel.load(Ordering::SeqCst) => {
                         self.cancelled(pack, &staging_root);
                         return;
                     }
@@ -727,9 +749,6 @@ impl StateHandle {
     }
 }
 
-/// Cancellation marker error from the fetcher.
-const CANCELLED_FETCH: &str = "cancelled";
-
 /// Verify a LOCAL pack directory against the signed catalog: every
 /// catalog-declared file must be present with the SIGNED digest (by its
 /// installed relative path), and the format-specific verification must
@@ -816,31 +835,41 @@ fn fetch_to_file(
     dst: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
-) -> Result<u64, String> {
+) -> Result<u64, FetchError> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(CONNECT_TIMEOUT)
         .redirects(4)
         .build();
     let response = agent.get(url).call().map_err(|e| match e {
-        ureq::Error::Status(code, resp) => format!("HTTP {code} from {}", resp.get_url()),
-        other => other.to_string(),
+        ureq::Error::Status(code, resp) => FetchError::Http {
+            status: code,
+            url: resp.get_url().to_owned(),
+        },
+        other => FetchError::Transport(other.to_string()),
     })?;
     let mut reader = response.into_reader();
-    let mut out =
-        std::fs::File::create(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let mut out = std::fs::File::create(dst).map_err(|source| FetchError::Io {
+        context: format!("create {}", dst.display()),
+        source,
+    })?;
     let mut count = 0u64;
     let mut buf = [0u8; 64 * 1024];
     loop {
         if cancel.load(Ordering::SeqCst) {
-            return Err(CANCELLED_FETCH.to_owned());
+            return Err(FetchError::Cancelled);
         }
-        let n = reader.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|source| FetchError::Io {
+            context: "read".into(),
+            source,
+        })?;
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n])
-            .map_err(|e| format!("write staging: {e}"))?;
+        out.write_all(&buf[..n]).map_err(|source| FetchError::Io {
+            context: "write staging".into(),
+            source,
+        })?;
         count += n as u64;
         progress(count);
     }

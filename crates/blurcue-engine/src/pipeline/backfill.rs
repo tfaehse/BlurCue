@@ -33,7 +33,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use blurcue_domain::{
@@ -229,7 +228,7 @@ pub fn run_backward_backfill(
         find_backfill_candidates(&tracks, &obs_by_track, &suppressions, dw, dh, options);
     let total = candidates.len() as u64;
     if let Some(t) = trace {
-        t.backfill_tracks_total.store(total, Ordering::SeqCst);
+        t.progress().set_backfill_total(total);
     }
 
     let mut report = BackfillReport::default();
@@ -299,7 +298,7 @@ pub fn run_backward_backfill(
             p(d, total);
         }
         if let Some(t) = trace {
-            t.backfill_tracks_done.store(d, Ordering::SeqCst);
+            t.progress().set_backfill_done(d);
         }
     }
     report.total_ms = started.elapsed().as_millis() as u64;
@@ -481,7 +480,7 @@ fn backfill_one_track(
         reader,
         warm_tracker(tracker, device)?,
         cancel.clone(),
-        trace.map(|t| Arc::clone(&t.backfill_frames)),
+        trace.map(|t| t.progress().backfill_frames_counter()),
     )?;
 
     // Suspicious stops get an independent forward verification: re-track

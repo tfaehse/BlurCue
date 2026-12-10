@@ -17,10 +17,7 @@ use std::time::{Duration, Instant};
 
 use blurcue_engine::catalog::ModelCatalog;
 use blurcue_engine::download::{DeliveryEvent, DeliveryPhase, DeliveryService};
-use blurcue_engine::resources;
-
-/// Tests share one process-wide user-dir override: serialize everything.
-static USER_DIR_LOCK: Mutex<()> = Mutex::new(());
+use blurcue_engine::resources::{self, UserDirs};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -354,10 +351,10 @@ fn parse_catalog(json: &str) -> ModelCatalog {
 }
 
 fn service_for(catalog_json: &str, user_dir: &Path) -> Arc<DeliveryService> {
-    resources::set_user_data_dir_for_tests(user_dir.to_path_buf());
-    Arc::new(DeliveryService::with_catalog(Arc::new(parse_catalog(
-        catalog_json,
-    ))))
+    Arc::new(DeliveryService::with_catalog(
+        Arc::new(parse_catalog(catalog_json)),
+        UserDirs::at(user_dir),
+    ))
 }
 
 /// Poll events until a terminal event for `pack_id` arrives (10 s budget).
@@ -404,7 +401,11 @@ fn assert_pack_installed(user_dir: &Path, fixture: &Fixture) {
         sha256_hex(&std::fs::read(dir.join("l0_encoder.onnx")).expect("read")),
         sha256_hex(&graph)
     );
-    assert!(resources::installed_model_pack(resources::PackKind::Segmentation).is_some());
+    assert!(
+        UserDirs::at(user_dir)
+            .installed_model_pack(resources::PackKind::Segmentation)
+            .is_some()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +414,6 @@ fn assert_pack_installed(user_dir: &Path, fixture: &Fixture) {
 
 #[test]
 fn download_installs_atomically_and_survives_across_events() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-ok-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -460,7 +460,6 @@ fn download_installs_atomically_and_survives_across_events() {
 
 #[test]
 fn wrong_bytes_fail_and_existing_install_survives() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-bad-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -533,7 +532,6 @@ fn wrong_bytes_fail_and_existing_install_survives() {
 
 #[test]
 fn truncated_download_fails_with_retry_then_actionable_error() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-trunc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -573,7 +571,6 @@ fn truncated_download_fails_with_retry_then_actionable_error() {
 
 #[test]
 fn network_failure_fails_cleanly() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-net-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -602,7 +599,6 @@ fn network_failure_fails_cleanly() {
 
 #[test]
 fn insufficient_disk_space_refuses_before_network() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-disk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -630,7 +626,6 @@ fn insufficient_disk_space_refuses_before_network() {
 
 #[test]
 fn simultaneous_requests_dedupe_into_one_worker() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-dup-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -696,7 +691,6 @@ fn simultaneous_requests_dedupe_into_one_worker() {
 
 #[test]
 fn cancel_mid_download_cleans_up_and_preserves_state() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-cancel-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -757,7 +751,6 @@ fn cancel_mid_download_cleans_up_and_preserves_state() {
 
 #[test]
 fn offline_import_rejects_a_replaced_manifest_with_matching_file() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-import-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -799,17 +792,17 @@ fn offline_import_rejects_a_replaced_manifest_with_matching_file() {
         .clone();
     std::fs::write(imported.join("LICENSE"), license).expect("write");
 
-    resources::set_user_data_dir_for_tests(root.clone());
+    let dirs = UserDirs::at(&root);
     let catalog = parse_catalog(&setup_detector_catalog(&fixture)); // any catalog fixture
     // Build a segmentation catalog matching the GOOD pack bytes.
     let (_port, catalog_json) = setup_pack_server(&fixture, |_r, s| s);
     let seg_catalog = parse_catalog(&catalog_json);
     let pack = seg_catalog.pack("segmentation").expect("pack");
 
-    let err = blurcue_engine::download::import_pack_dir(&imported, pack)
+    let err = blurcue_engine::download::import_pack_dir(&dirs, &imported, pack)
         .expect_err("a replaced manifest with a matching file must fail");
     assert!(
-        err.contains("signed catalog digest"),
+        err.to_string().contains("signed catalog digest"),
         "failure names the trust decision: {err}"
     );
     // Nothing was installed.
@@ -824,7 +817,6 @@ fn offline_import_rejects_a_replaced_manifest_with_matching_file() {
 
 #[test]
 fn offline_import_accepts_exact_published_bytes() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-import-ok-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -838,20 +830,22 @@ fn offline_import_accepts_exact_published_bytes() {
         std::fs::write(imported.join(name), bytes).expect("write");
     }
 
-    resources::set_user_data_dir_for_tests(root.clone());
+    let dirs = UserDirs::at(&root);
     let (_port, catalog_json) = setup_pack_server(&fixture, |_r, s| s);
     let catalog = parse_catalog(&catalog_json);
     let pack = catalog.pack("segmentation").expect("pack");
-    let installed = blurcue_engine::download::import_pack_dir(&imported, pack)
+    let installed = blurcue_engine::download::import_pack_dir(&dirs, &imported, pack)
         .expect("exact bytes import cleanly");
     assert_eq!(installed, root.join("segmentation-pack"));
-    assert!(resources::installed_model_pack(resources::PackKind::Segmentation).is_some());
+    assert!(
+        dirs.installed_model_pack(resources::PackKind::Segmentation)
+            .is_some()
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn missing_file_fails_import_as_interrupted_install() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-missing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
@@ -868,13 +862,13 @@ fn missing_file_fails_import_as_interrupted_install() {
         std::fs::write(imported.join(name), bytes).expect("write");
     }
 
-    resources::set_user_data_dir_for_tests(root.clone());
+    let dirs = UserDirs::at(&root);
     let (_port, catalog_json) = setup_pack_server(&fixture, |_r, s| s);
     let catalog = parse_catalog(&catalog_json);
     let pack = catalog.pack("segmentation").expect("pack");
-    let err = blurcue_engine::download::import_pack_dir(&imported, pack)
+    let err = blurcue_engine::download::import_pack_dir(&dirs, &imported, pack)
         .expect_err("missing file must fail");
-    let lowered = err.to_lowercase();
+    let lowered = err.to_string().to_lowercase();
     assert!(
         lowered.contains("missing") || lowered.contains("notice"),
         "names the missing file: {err}"
@@ -890,13 +884,12 @@ fn missing_file_fails_import_as_interrupted_install() {
 
 #[test]
 fn detector_install_via_catalog_lands_in_the_user_model_root() {
-    let _guard = USER_DIR_LOCK.lock().expect("lock");
     let root = std::env::temp_dir().join(format!("delivery-det-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("root");
     let fixture = make_fixture(11);
     let catalog_json = setup_detector_catalog(&fixture);
-    resources::set_user_data_dir_for_tests(root.clone());
+    let dirs = UserDirs::at(&root);
     let catalog = parse_catalog(&catalog_json);
     let pack = catalog.pack("detection").expect("pack");
 
@@ -914,12 +907,12 @@ fn detector_install_via_catalog_lands_in_the_user_model_root() {
     std::fs::write(imported.join("pack/rfdetr-nano.onnx"), &model).expect("write");
 
     let installed =
-        blurcue_engine::download::import_pack_dir(&imported, pack).expect("detector import");
+        blurcue_engine::download::import_pack_dir(&dirs, &imported, pack).expect("detector import");
     assert_eq!(installed, root.join("models/detection"));
     assert!(installed.join("manifest.toml").is_file());
     assert!(installed.join("rfdetr-nano.onnx").is_file());
     // resolve_detector now finds the USER-INSTALLED pair (no bundle needed).
-    let (model_path, manifest_path) = resources::resolve_detector().expect("resolvable");
+    let (model_path, manifest_path) = dirs.resolve_detector().expect("resolvable");
     assert_eq!(model_path, installed.join("rfdetr-nano.onnx"));
     assert_eq!(manifest_path, installed.join("manifest.toml"));
 
@@ -927,13 +920,13 @@ fn detector_install_via_catalog_lands_in_the_user_model_root() {
     let mut evil = model.clone();
     evil[3] ^= 1;
     std::fs::write(imported.join("pack/rfdetr-nano.onnx"), &evil).expect("write evil");
-    let err = blurcue_engine::download::import_pack_dir(&imported, pack)
+    let err = blurcue_engine::download::import_pack_dir(&dirs, &imported, pack)
         .expect_err("corrupt detector must fail");
     assert!(
-        err.contains("signed catalog digest") || err.contains("digest"),
+        err.to_string().contains("signed catalog digest") || err.to_string().contains("digest"),
         "digest failure surfaced: {err}"
     );
     // The good installation survives.
-    assert!(resources::resolve_detector().is_some());
+    assert!(dirs.resolve_detector().is_some());
     let _ = std::fs::remove_dir_all(&root);
 }

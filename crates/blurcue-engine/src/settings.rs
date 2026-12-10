@@ -1,12 +1,38 @@
-//! Engine settings: canonical schema for `config/desktop.toml` plus
-//! programmatic overrides. Settings freeze at job start (direct export pins
-//! them for the whole pass).
+//! The one settings model shared by the desktop app and the CLI.
+//!
+//! [`Settings`] is the engine's settings (canonical schema of
+//! `config/desktop.toml`); [`Preferences`] holds the few choices that do not
+//! shape engine output (job device, editor defaults). [`UserSettings`] is
+//! both together — what the desktop settings dialog edits and what the user
+//! settings file stores. The file schema is the same TOML schema for every
+//! layer, and a round trip through it is lossless.
+//!
+//! # Resolution order
+//!
+//! Desktop and CLI resolve settings identically ([`UserSettings::resolve`]),
+//! later layers filling only what earlier layers leave out:
+//!
+//! 1. the user settings file `<user data dir>/settings.toml`, written by the
+//!    desktop settings dialog (the CLI's `--config` replaces this layer).
+//!    A `settings.json` from versions before the shared schema is read in
+//!    its place when no `settings.toml` exists yet;
+//! 2. the installed `desktop.toml` resource next to the executable
+//!    ([`installed_config_path`]); debug builds also accept the checkout's
+//!    `config/desktop.toml`. The working directory is never searched;
+//! 3. the compiled-in defaults ([`Settings::default`], kept equal to
+//!    `config/desktop.toml` by a test).
+//!
+//! A layer that exists but does not parse is an error, never a silent
+//! fallback. Settings freeze at job start (direct export pins them for the
+//! whole pass).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use blurcue_domain::NormalizedRect;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::EngineError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -14,6 +40,8 @@ pub struct Settings {
     pub tracking: TrackingSettings,
     /// UETrack-S visual recovery + propagation (pack-dependent).
     pub recovery: RecoverySettings,
+    /// Offline reverse pass after analysis (direct export and auto-annotate).
+    pub backfill: BackfillSettings,
     /// EfficientViT-SAM-L0 mask refinement (pack-dependent).
     pub masks: MaskSettings,
     pub render: RenderSettings,
@@ -21,11 +49,23 @@ pub struct Settings {
 }
 
 /// Per-class detection threshold and render-margin overrides.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClassDetectorSettings {
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "ser_opt_f32"
+    )]
     pub high_score_threshold: Option<f32>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "ser_opt_f32"
+    )]
     pub low_score_threshold: Option<f32>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "ser_opt_f32"
+    )]
     pub box_margin: Option<f32>,
 }
 
@@ -35,7 +75,16 @@ pub struct DetectorSettings {
     pub low_score_threshold: f32,
     /// Class names selected for redaction ("face", "plate" default).
     pub selected_classes: Vec<String>,
-    pub view_schedule: ViewSchedule,
+    /// Automatic tiling vs full frame only. Stored INDEPENDENTLY of the tile
+    /// parameters so switching modes never erases tuning (the tile values
+    /// stay dormant while full frame only is active); jobs build the
+    /// engine schedule with [`DetectorSettings::view_schedule`].
+    pub schedule_mode: ScheduleMode,
+    pub tile_size_px: u32,
+    pub tile_overlap: f32,
+    /// Tiling engages only when the LONGER image edge strictly exceeds this
+    /// (px); the full-frame view alone runs at or below it.
+    pub min_full_frame_dim: u32,
     pub merge_iou: f32,
     pub box_margin: f32,
     /// Which RF-DETR variant this job uses (`Auto` resolves at job start to
@@ -68,6 +117,36 @@ impl DetectorSettings {
             );
         }
         map
+    }
+
+    /// The engine view schedule for a job: the mode plus the stored
+    /// (possibly dormant) tile values.
+    pub fn view_schedule(&self) -> ViewSchedule {
+        match self.schedule_mode {
+            ScheduleMode::FullFrameOnly => ViewSchedule::FullFrameOnly,
+            ScheduleMode::Auto => ViewSchedule::Auto {
+                tile_size_px: self.tile_size_px,
+                tile_overlap: self.tile_overlap,
+                min_full_frame_dim: self.min_full_frame_dim,
+            },
+        }
+    }
+
+    /// Set the schedule; `FullFrameOnly` keeps the dormant tile values.
+    pub fn set_view_schedule(&mut self, schedule: ViewSchedule) {
+        match schedule {
+            ViewSchedule::FullFrameOnly => self.schedule_mode = ScheduleMode::FullFrameOnly,
+            ViewSchedule::Auto {
+                tile_size_px,
+                tile_overlap,
+                min_full_frame_dim,
+            } => {
+                self.schedule_mode = ScheduleMode::Auto;
+                self.tile_size_px = tile_size_px;
+                self.tile_overlap = tile_overlap;
+                self.min_full_frame_dim = min_full_frame_dim;
+            }
+        }
     }
 
     pub fn high_threshold_for(&self, class_name: &str) -> f32 {
@@ -154,6 +233,33 @@ impl DetectorVariantChoice {
             DetectorVariantChoice::Auto | DetectorVariantChoice::Large => "detection",
             DetectorVariantChoice::Medium => "detection-medium",
             DetectorVariantChoice::Nano => "detection-nano",
+        }
+    }
+}
+
+/// Detector view scheduling mode (config spelling `auto | full`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScheduleMode {
+    /// Full-frame view plus overlapping tiles on large sources.
+    #[default]
+    Auto,
+    /// One full-frame view per frame.
+    FullFrameOnly,
+}
+
+impl ScheduleMode {
+    pub const fn config_str(self) -> &'static str {
+        match self {
+            ScheduleMode::Auto => "auto",
+            ScheduleMode::FullFrameOnly => "full",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(ScheduleMode::Auto),
+            "full" => Some(ScheduleMode::FullFrameOnly),
+            _ => None,
         }
     }
 }
@@ -245,6 +351,28 @@ pub struct RecoverySettings {
     pub variant: TrackerVariantChoice,
 }
 
+/// Offline reverse pass: track backward from reliable boxes to recover
+/// missed beginnings (engine `BackfillOptions`, frozen per job).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackfillSettings {
+    pub enabled: bool,
+    /// Upper bound on walked frames per track (0 = walk to the clip start).
+    pub max_frames_per_track: u32,
+    /// Minimum seed box side in source pixels for a reverse walk.
+    pub min_seed_side_px: u32,
+}
+
+impl BackfillSettings {
+    /// The job options these settings freeze into.
+    pub fn options(&self) -> crate::pipeline::backfill::BackfillOptions {
+        crate::pipeline::backfill::BackfillOptions {
+            enabled: self.enabled,
+            max_frames_per_track: self.max_frames_per_track,
+            min_seed_side_px: self.min_seed_side_px as f32,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskSettings {
     pub enabled: bool,
@@ -277,6 +405,15 @@ impl ShapeChoice {
             ShapeChoice::Auto => "Auto",
             ShapeChoice::Rectangle => "Rectangle",
             ShapeChoice::Ellipse => "Ellipse",
+        }
+    }
+
+    /// The config/CLI spelling (inverse of [`ShapeChoice::parse`]).
+    pub const fn config_str(self) -> &'static str {
+        match self {
+            ShapeChoice::Auto => "auto",
+            ShapeChoice::Rectangle => "rectangle",
+            ShapeChoice::Ellipse => "ellipse",
         }
     }
 
@@ -322,6 +459,16 @@ impl EffectChoice {
         }
     }
 
+    /// The config/CLI spelling (inverse of [`EffectChoice::parse`]).
+    pub const fn config_str(self) -> &'static str {
+        match self {
+            EffectChoice::Blur => "blur",
+            EffectChoice::SoftBlur => "soft-blur",
+            EffectChoice::Pixelate => "pixelate",
+            EffectChoice::Blackout => "blackout",
+        }
+    }
+
     /// Whether the blur radius applies to this effect.
     pub const fn is_blur(self) -> bool {
         matches!(self, EffectChoice::Blur | EffectChoice::SoftBlur)
@@ -357,11 +504,10 @@ impl Default for Settings {
                 high_score_threshold: 0.5,
                 low_score_threshold: 0.3,
                 selected_classes: vec!["face".into(), "plate".into()],
-                view_schedule: ViewSchedule::Auto {
-                    tile_size_px: 1080,
-                    tile_overlap: 0.15,
-                    min_full_frame_dim: 1280,
-                },
+                schedule_mode: ScheduleMode::Auto,
+                tile_size_px: 1080,
+                tile_overlap: 0.15,
+                min_full_frame_dim: 1280,
                 merge_iou: 0.5,
                 box_margin: 0.0,
                 variant: DetectorVariantChoice::Auto,
@@ -386,6 +532,11 @@ impl Default for Settings {
                 max_cross_iou: 0.7,
                 variant: TrackerVariantChoice::Auto,
             },
+            backfill: BackfillSettings {
+                enabled: true,
+                max_frames_per_track: 0,
+                min_seed_side_px: 8,
+            },
             masks: MaskSettings { enabled: true },
             render: RenderSettings {
                 effect: EffectChoice::Blur,
@@ -404,84 +555,210 @@ impl Default for Settings {
     }
 }
 
-/// Serde mirror of the TOML schema. Unknown fields are an error in shipped
-/// configs (the file is canonical), but loader-level defaults apply when the
-/// file is missing entirely.
-#[derive(Deserialize, Debug, Default)]
-#[serde(default, deny_unknown_fields)]
-struct SettingsFile {
-    detector: Option<DetectorFile>,
-    tracking: Option<TrackingFile>,
-    recovery: Option<RecoveryFile>,
-    masks: Option<MasksFile>,
-    render: Option<RenderFile>,
-    export: Option<ExportFile>,
+/// Device the desktop requests for detector jobs (the CLI's `--device`
+/// overrides it per run). Not an engine setting: it does not change what a
+/// job produces, only where it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DevicePreference {
+    /// Measured-best available accelerator, CPU fallback.
+    #[default]
+    Auto,
+    /// Force CPU box mode.
+    Cpu,
 }
 
-#[derive(Deserialize, Debug)]
+impl DevicePreference {
+    /// The config spelling (`auto | cpu`).
+    pub const fn config_str(self) -> &'static str {
+        match self {
+            DevicePreference::Auto => "auto",
+            DevicePreference::Cpu => "cpu",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(DevicePreference::Auto),
+            "cpu" => Some(DevicePreference::Cpu),
+            _ => None,
+        }
+    }
+
+    pub const fn device_choice(self) -> crate::DeviceChoice {
+        match self {
+            DevicePreference::Auto => crate::DeviceChoice::Auto,
+            DevicePreference::Cpu => crate::DeviceChoice::Cpu,
+        }
+    }
+}
+
+/// Choices stored next to the engine settings that do not shape engine
+/// output (TOML section `[preferences]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preferences {
+    /// Requested compute device for jobs (the export dialog defaults to it).
+    pub device: DevicePreference,
+    /// Editor default: snap newly drawn boxes to the object (background SAM
+    /// snap on draw). Overlays-on-open is the engine's
+    /// `render.review_overlays_default`.
+    pub snap_new_boxes: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            device: DevicePreference::Auto,
+            snap_new_boxes: true,
+        }
+    }
+}
+
+/// Everything the user settings file stores: the engine settings, losslessly,
+/// plus the [`Preferences`]. The desktop settings dialog edits this; the CLI
+/// resolves the same value (see the module docs for the resolution order).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UserSettings {
+    pub engine: Settings,
+    pub preferences: Preferences,
+}
+
+/// File name of the user settings file inside the user data dir.
+pub const USER_SETTINGS_FILE: &str = "settings.toml";
+/// User settings written before the shared schema (read when no
+/// [`USER_SETTINGS_FILE`] exists yet; the next save writes the TOML file).
+const LEGACY_USER_SETTINGS_FILE: &str = "settings.json";
+
+/// The user settings file inside `user_data_dir`.
+pub fn user_settings_path(user_data_dir: &Path) -> PathBuf {
+    user_data_dir.join(USER_SETTINGS_FILE)
+}
+
+/// The installed `desktop.toml` resource: macOS `<exe>/../Resources`,
+/// Linux `<exe>/../share/blurcue`, Windows `<exe>/resources` (the layouts
+/// the packaging scripts produce). Debug builds additionally fall back to
+/// the checkout's `config/desktop.toml`. The working directory is never
+/// searched. `None` leaves the compiled-in defaults in charge.
+pub fn installed_config_path() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("Resources/desktop.toml"));
+            candidates.push(parent.join("share/blurcue/desktop.toml"));
+        }
+        candidates.push(dir.join("resources/desktop.toml"));
+    }
+    #[cfg(debug_assertions)]
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/desktop.toml"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Serialize an `f32` through its shortest decimal form so the file reads
+/// `0.15`, not `0.15000000596046448` (parsing it back yields the same f32).
+fn ser_f32<S: Serializer>(v: &f32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(format!("{v}").parse().unwrap_or(f64::from(*v)))
+}
+
+fn ser_opt_f32<S: Serializer>(v: &Option<f32>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(v) => ser_f32(v, s),
+        None => s.serialize_none(),
+    }
+}
+
+/// Serde mirror of the TOML schema (every layer: installed `desktop.toml`,
+/// the user settings file, `--config`). Unknown fields are an error; omitted
+/// fields take the compiled-in defaults.
+#[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(default, deny_unknown_fields)]
+struct SettingsFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detector: Option<DetectorFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracking: Option<TrackingFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<RecoveryFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backfill: Option<BackfillFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    masks: Option<MasksFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render: Option<RenderFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export: Option<ExportFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preferences: Option<PreferencesFile>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 struct DetectorFile {
+    #[serde(serialize_with = "ser_f32")]
     high_score_threshold: f32,
+    #[serde(serialize_with = "ser_f32")]
     low_score_threshold: f32,
     selected_classes: Vec<String>,
+    /// "auto" | "full".
     view_schedule: String,
     tile_size: u32,
+    #[serde(serialize_with = "ser_f32")]
     tile_overlap: f32,
-    /// Tiling engages only when the LONGER image edge strictly exceeds
-    /// this (px); the full-frame view alone runs at or below it.
     min_full_frame_dim: u32,
+    #[serde(serialize_with = "ser_f32")]
     merge_iou: f32,
+    #[serde(serialize_with = "ser_f32")]
     box_margin: f32,
     /// "auto" | "large" | "medium" | "nano" — which RF-DETR variant to use.
     variant: String,
     roi_zoom_refine: bool,
     max_batch_size: u32,
+    #[serde(serialize_with = "ser_f32")]
     velocity_margin_scale: f32,
     classes: BTreeMap<String, ClassDetectorSettings>,
 }
 
-impl Default for DetectorFile {
-    fn default() -> Self {
-        let d = Settings::default().detector;
-        let ViewSchedule::Auto {
-            tile_size_px,
-            tile_overlap,
-            min_full_frame_dim,
-        } = d.view_schedule
-        else {
-            unreachable!("engine defaults schedule Auto");
-        };
+impl From<&DetectorSettings> for DetectorFile {
+    fn from(d: &DetectorSettings) -> Self {
         Self {
             high_score_threshold: d.high_score_threshold,
             low_score_threshold: d.low_score_threshold,
             selected_classes: d.selected_classes.clone(),
-            view_schedule: "auto".into(),
-            tile_size: tile_size_px,
-            tile_overlap,
-            min_full_frame_dim,
+            view_schedule: d.schedule_mode.config_str().into(),
+            tile_size: d.tile_size_px,
+            tile_overlap: d.tile_overlap,
+            min_full_frame_dim: d.min_full_frame_dim,
             merge_iou: d.merge_iou,
             box_margin: d.box_margin,
             variant: d.variant.as_str().into(),
             roi_zoom_refine: d.roi_zoom_refine,
             max_batch_size: d.max_batch_size,
             velocity_margin_scale: d.velocity_margin_scale,
-            classes: d.classes,
+            classes: d.classes.clone(),
         }
     }
 }
 
-#[derive(Deserialize, Debug)]
+impl Default for DetectorFile {
+    fn default() -> Self {
+        Self::from(&Settings::default().detector)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 struct TrackingFile {
+    #[serde(serialize_with = "ser_f32")]
     high_gate_distance: f32,
+    #[serde(serialize_with = "ser_f32")]
     low_gate_distance: f32,
     max_age_frames: u32,
     min_hits: u32,
 }
 
-impl Default for TrackingFile {
-    fn default() -> Self {
-        let t = Settings::default().tracking;
+impl From<&TrackingSettings> for TrackingFile {
+    fn from(t: &TrackingSettings) -> Self {
         Self {
             high_gate_distance: t.high_gate_distance,
             low_gate_distance: t.low_gate_distance,
@@ -491,22 +768,30 @@ impl Default for TrackingFile {
     }
 }
 
-#[derive(Deserialize, Debug)]
+impl Default for TrackingFile {
+    fn default() -> Self {
+        Self::from(&Settings::default().tracking)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 struct RecoveryFile {
     enabled: bool,
     max_recovery_gap_frames: u32,
+    #[serde(serialize_with = "ser_f32")]
     min_confidence: f32,
     max_failed_attempts: u32,
+    #[serde(serialize_with = "ser_f32")]
     min_visible_fraction: f32,
+    #[serde(serialize_with = "ser_f32")]
     max_cross_iou: f32,
     /// "auto" | "base" | "small" — which UETrack variant to use.
     variant: String,
 }
 
-impl Default for RecoveryFile {
-    fn default() -> Self {
-        let s = Settings::default().recovery;
+impl From<&RecoverySettings> for RecoveryFile {
+    fn from(s: &RecoverySettings) -> Self {
         Self {
             enabled: s.enabled,
             max_recovery_gap_frames: s.max_recovery_gap_frames,
@@ -519,7 +804,37 @@ impl Default for RecoveryFile {
     }
 }
 
-#[derive(Deserialize, Debug)]
+impl Default for RecoveryFile {
+    fn default() -> Self {
+        Self::from(&Settings::default().recovery)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+struct BackfillFile {
+    enabled: bool,
+    max_frames_per_track: u32,
+    min_seed_side_px: u32,
+}
+
+impl From<&BackfillSettings> for BackfillFile {
+    fn from(b: &BackfillSettings) -> Self {
+        Self {
+            enabled: b.enabled,
+            max_frames_per_track: b.max_frames_per_track,
+            min_seed_side_px: b.min_seed_side_px,
+        }
+    }
+}
+
+impl Default for BackfillFile {
+    fn default() -> Self {
+        Self::from(&Settings::default().backfill)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 struct MasksFile {
     enabled: bool,
@@ -527,12 +842,13 @@ struct MasksFile {
 
 impl Default for MasksFile {
     fn default() -> Self {
-        let m = Settings::default().masks;
-        Self { enabled: m.enabled }
+        Self {
+            enabled: Settings::default().masks.enabled,
+        }
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 struct RenderFile {
     effect: String,
@@ -542,12 +858,11 @@ struct RenderFile {
     review_overlays_default: bool,
 }
 
-impl Default for RenderFile {
-    fn default() -> Self {
-        let r = Settings::default().render;
+impl From<&RenderSettings> for RenderFile {
+    fn from(r: &RenderSettings) -> Self {
         Self {
-            effect: "blur".into(),
-            shape: "auto".into(),
+            effect: r.effect.config_str().into(),
+            shape: r.shape.config_str().into(),
             blur_radius_px: r.blur_radius_px,
             pixelate_block_px: r.pixelate_block_px,
             review_overlays_default: r.review_overlays_default,
@@ -555,7 +870,13 @@ impl Default for RenderFile {
     }
 }
 
-#[derive(Deserialize, Debug)]
+impl Default for RenderFile {
+    fn default() -> Self {
+        Self::from(&Settings::default().render)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 struct ExportFile {
     also_save_project: bool,
@@ -564,61 +885,102 @@ struct ExportFile {
     strip_audio: bool,
 }
 
-impl Default for ExportFile {
-    fn default() -> Self {
-        let e = Settings::default().export;
+impl From<&ExportSettings> for ExportFile {
+    fn from(e: &ExportSettings) -> Self {
         Self {
             also_save_project: e.also_save_project,
             video_crf: e.video_crf,
-            video_preset: e.video_preset,
+            video_preset: e.video_preset.clone(),
             strip_audio: e.strip_audio,
         }
     }
 }
 
-impl Settings {
-    pub fn load(path: &Path) -> Result<Self, crate::EngineError> {
-        let raw = std::fs::read_to_string(path).map_err(|e| {
-            crate::EngineError::Config(format!("cannot read {}: {e}", path.display()))
-        })?;
-        Self::parse(&raw)
+impl Default for ExportFile {
+    fn default() -> Self {
+        Self::from(&Settings::default().export)
     }
+}
 
-    pub fn parse(raw: &str) -> Result<Self, crate::EngineError> {
-        let file: SettingsFile = toml::from_str(raw)
-            .map_err(|e| crate::EngineError::Config(format!("invalid settings: {e}")))?;
-        let mut s = Self::default();
-        if let Some(d) = file.detector {
-            s.detector.high_score_threshold = d.high_score_threshold;
-            s.detector.low_score_threshold = d.low_score_threshold;
-            s.detector.selected_classes = d.selected_classes;
-            s.detector.view_schedule = match d.view_schedule.as_str() {
-                "full" => ViewSchedule::FullFrameOnly,
-                "auto" => ViewSchedule::Auto {
-                    tile_size_px: d.tile_size,
-                    tile_overlap: d.tile_overlap,
-                    min_full_frame_dim: d.min_full_frame_dim,
-                },
-                other => {
-                    return Err(crate::EngineError::Config(format!(
-                        "unknown view_schedule: {other}"
-                    )));
-                }
-            };
-            s.detector.merge_iou = d.merge_iou;
-            s.detector.box_margin = d.box_margin;
-            s.detector.roi_zoom_refine = d.roi_zoom_refine;
-            s.detector.max_batch_size = d.max_batch_size.max(1);
-            s.detector.velocity_margin_scale = d.velocity_margin_scale;
-            s.detector.classes = d.classes;
-            s.detector.variant = DetectorVariantChoice::parse(&d.variant).ok_or_else(|| {
-                crate::EngineError::Config(format!(
-                    "unknown detector variant: {:?} (expected auto|large|medium|nano)",
-                    d.variant
-                ))
-            })?;
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+struct PreferencesFile {
+    /// "auto" | "cpu".
+    device: String,
+    snap_new_boxes: bool,
+}
+
+impl From<&Preferences> for PreferencesFile {
+    fn from(p: &Preferences) -> Self {
+        Self {
+            device: p.device.config_str().into(),
+            snap_new_boxes: p.snap_new_boxes,
         }
-        if let Some(t) = file.tracking {
+    }
+}
+
+impl Default for PreferencesFile {
+    fn default() -> Self {
+        Self::from(&Preferences::default())
+    }
+}
+
+impl From<&UserSettings> for SettingsFile {
+    fn from(u: &UserSettings) -> Self {
+        let s = &u.engine;
+        Self {
+            detector: Some((&s.detector).into()),
+            tracking: Some((&s.tracking).into()),
+            recovery: Some((&s.recovery).into()),
+            backfill: Some((&s.backfill).into()),
+            masks: Some(MasksFile {
+                enabled: s.masks.enabled,
+            }),
+            render: Some((&s.render).into()),
+            export: Some((&s.export).into()),
+            preferences: Some((&u.preferences).into()),
+        }
+    }
+}
+
+fn config_err(msg: String) -> EngineError {
+    EngineError::Config(msg)
+}
+
+impl SettingsFile {
+    /// Validate and convert; sections left out keep the compiled-in defaults.
+    fn into_user_settings(self) -> Result<UserSettings, EngineError> {
+        let mut u = UserSettings::default();
+        let s = &mut u.engine;
+        if let Some(d) = self.detector {
+            s.detector = DetectorSettings {
+                high_score_threshold: d.high_score_threshold,
+                low_score_threshold: d.low_score_threshold,
+                selected_classes: d.selected_classes,
+                schedule_mode: ScheduleMode::parse(&d.view_schedule).ok_or_else(|| {
+                    config_err(format!(
+                        "unknown view_schedule: {} (expected auto|full)",
+                        d.view_schedule
+                    ))
+                })?,
+                tile_size_px: d.tile_size,
+                tile_overlap: d.tile_overlap,
+                min_full_frame_dim: d.min_full_frame_dim,
+                merge_iou: d.merge_iou,
+                box_margin: d.box_margin,
+                variant: DetectorVariantChoice::parse(&d.variant).ok_or_else(|| {
+                    config_err(format!(
+                        "unknown detector variant: {:?} (expected auto|large|medium|nano)",
+                        d.variant
+                    ))
+                })?,
+                roi_zoom_refine: d.roi_zoom_refine,
+                max_batch_size: d.max_batch_size.max(1),
+                velocity_margin_scale: d.velocity_margin_scale,
+                classes: d.classes,
+            };
+        }
+        if let Some(t) = self.tracking {
             s.tracking = TrackingSettings {
                 high_gate_distance: t.high_gate_distance,
                 low_gate_distance: t.low_gate_distance,
@@ -626,45 +988,52 @@ impl Settings {
                 min_hits: t.min_hits,
             };
         }
-        if let Some(recovery) = file.recovery {
+        if let Some(r) = self.recovery {
             s.recovery = RecoverySettings {
-                enabled: recovery.enabled,
-                max_recovery_gap_frames: recovery.max_recovery_gap_frames,
-                min_confidence: recovery.min_confidence,
-                max_failed_attempts: recovery.max_failed_attempts,
-                min_visible_fraction: recovery.min_visible_fraction,
-                max_cross_iou: recovery.max_cross_iou,
-                variant: TrackerVariantChoice::parse(&recovery.variant).ok_or_else(|| {
-                    crate::EngineError::Config(format!(
+                enabled: r.enabled,
+                max_recovery_gap_frames: r.max_recovery_gap_frames,
+                min_confidence: r.min_confidence,
+                max_failed_attempts: r.max_failed_attempts,
+                min_visible_fraction: r.min_visible_fraction,
+                max_cross_iou: r.max_cross_iou,
+                variant: TrackerVariantChoice::parse(&r.variant).ok_or_else(|| {
+                    config_err(format!(
                         "unknown tracker variant: {:?} (expected auto|base|small)",
-                        recovery.variant
+                        r.variant
                     ))
                 })?,
             };
         }
-        if let Some(masks) = file.masks {
-            s.masks = MaskSettings {
-                enabled: masks.enabled,
+        if let Some(b) = self.backfill {
+            s.backfill = BackfillSettings {
+                enabled: b.enabled,
+                max_frames_per_track: b.max_frames_per_track,
+                min_seed_side_px: b.min_seed_side_px,
             };
         }
-        if let Some(r) = file.render {
-            s.render.effect = EffectChoice::parse(&r.effect).ok_or_else(|| {
-                crate::EngineError::Config(format!(
-                    "unknown effect: {} (expected blur|soft-blur|pixelate|blackout)",
-                    r.effect
-                ))
-            })?;
-            s.render.shape = ShapeChoice::parse(&r.shape).ok_or_else(|| {
-                crate::EngineError::Config(format!(
-                    "unknown shape: {} (expected auto|rectangle|ellipse)",
-                    r.shape
-                ))
-            })?;
-            s.render.blur_radius_px = r.blur_radius_px;
-            s.render.pixelate_block_px = r.pixelate_block_px;
-            s.render.review_overlays_default = r.review_overlays_default;
+        if let Some(m) = self.masks {
+            s.masks = MaskSettings { enabled: m.enabled };
         }
-        if let Some(e) = file.export {
+        if let Some(r) = self.render {
+            s.render = RenderSettings {
+                effect: EffectChoice::parse(&r.effect).ok_or_else(|| {
+                    config_err(format!(
+                        "unknown effect: {} (expected blur|soft-blur|pixelate|blackout)",
+                        r.effect
+                    ))
+                })?,
+                shape: ShapeChoice::parse(&r.shape).ok_or_else(|| {
+                    config_err(format!(
+                        "unknown shape: {} (expected auto|rectangle|ellipse)",
+                        r.shape
+                    ))
+                })?,
+                blur_radius_px: r.blur_radius_px,
+                pixelate_block_px: r.pixelate_block_px,
+                review_overlays_default: r.review_overlays_default,
+            };
+        }
+        if let Some(e) = self.export {
             s.export = ExportSettings {
                 also_save_project: e.also_save_project,
                 video_crf: e.video_crf,
@@ -672,23 +1041,309 @@ impl Settings {
                 strip_audio: e.strip_audio,
             };
         }
-        Ok(s)
+        if let Some(p) = self.preferences {
+            u.preferences = Preferences {
+                device: DevicePreference::parse(&p.device).ok_or_else(|| {
+                    config_err(format!("unknown device: {} (expected auto|cpu)", p.device))
+                })?,
+                snap_new_boxes: p.snap_new_boxes,
+            };
+        }
+        Ok(u)
     }
+}
 
-    /// Locate the canonical config: exe-relative resource dirs, CWD, repo
-    /// layout. Returns None when nothing exists (pure defaults then apply).
-    pub fn find_config() -> Option<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        candidates.push(PathBuf::from("config/desktop.toml"));
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push(dir.join("resources/desktop.toml"));
-                if let Some(parent) = dir.parent() {
-                    candidates.push(parent.join("Resources/desktop.toml"));
-                }
+/// Merge `over` into `base`: tables merge key by key, any other value
+/// (including arrays) replaces.
+fn merge_tables(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge_tables(b, o),
+            (_, value) => {
+                base.insert(key, value);
             }
         }
-        candidates.into_iter().find(|p| p.is_file())
+    }
+}
+
+/// Read one settings layer; `Ok(None)` when the file does not exist.
+fn read_layer(path: &Path) -> Result<Option<String>, EngineError> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(config_err(format!("cannot read {}: {e}", path.display()))),
+    }
+}
+
+/// Parse and fully validate one layer, naming the file in every error.
+fn parse_layer(path: &Path, raw: &str) -> Result<toml::Table, EngineError> {
+    let table: toml::Table = toml::from_str(raw)
+        .map_err(|e| config_err(format!("invalid settings in {}: {e}", path.display())))?;
+    UserSettings::parse(raw).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+    Ok(table)
+}
+
+impl Settings {
+    /// One settings file over the compiled-in defaults (no layering).
+    pub fn load(path: &Path) -> Result<Self, EngineError> {
+        Ok(UserSettings::load(path)?.engine)
+    }
+
+    /// Parse one settings document over the compiled-in defaults.
+    pub fn parse(raw: &str) -> Result<Self, EngineError> {
+        Ok(UserSettings::parse(raw)?.engine)
+    }
+}
+
+impl UserSettings {
+    /// One settings file over the compiled-in defaults (no layering).
+    pub fn load(path: &Path) -> Result<Self, EngineError> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| config_err(format!("cannot read {}: {e}", path.display())))?;
+        Self::parse(&raw).map_err(|e| config_err(format!("{}: {e}", path.display())))
+    }
+
+    /// Parse one settings document over the compiled-in defaults.
+    pub fn parse(raw: &str) -> Result<Self, EngineError> {
+        let file: SettingsFile =
+            toml::from_str(raw).map_err(|e| config_err(format!("invalid settings: {e}")))?;
+        file.into_user_settings()
+    }
+
+    /// The full settings as a TOML document in the shared schema (every
+    /// field written, so the file alone reproduces these settings).
+    pub fn to_toml(&self) -> String {
+        let body =
+            toml::to_string(&SettingsFile::from(self)).expect("settings always serialize to TOML");
+        format!(
+            "# BlurCue user settings, written by the desktop settings dialog.\n\
+             # Same schema as the installed desktop.toml; also read by blurcue-cli.\n\n{body}"
+        )
+    }
+
+    /// Write the settings file atomically (temp file + rename), so a crash
+    /// mid-write never leaves a truncated file behind.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, self.to_toml())?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Resolve the settings desktop and CLI run with, from the user settings
+    /// in `user_data_dir` over the installed `desktop.toml` over the
+    /// compiled-in defaults (see the module docs).
+    pub fn resolve(user_data_dir: &Path) -> Result<Self, EngineError> {
+        let installed = installed_config_path();
+        let user_file = user_settings_path(user_data_dir);
+        if read_layer(&user_file)?.is_some() {
+            return Self::resolve_layers(Some(&user_file), installed.as_deref());
+        }
+        let mut settings = Self::resolve_layers(None, installed.as_deref())?;
+        let legacy = user_data_dir.join(LEGACY_USER_SETTINGS_FILE);
+        if let Some(raw) = read_layer(&legacy)? {
+            legacy::apply(&raw, &mut settings).map_err(|e| {
+                config_err(format!("invalid settings in {}: {e}", legacy.display()))
+            })?;
+        }
+        Ok(settings)
+    }
+
+    /// The settings without any user layer: the installed `desktop.toml`
+    /// over the compiled-in defaults.
+    pub fn resolve_installed() -> Result<Self, EngineError> {
+        Self::resolve_layers(None, installed_config_path().as_deref())
+    }
+
+    /// Layer `user` over `installed` over the compiled-in defaults. A given
+    /// file that does not exist is skipped; one that exists must parse on
+    /// its own. Omitted fields fall through to the next layer.
+    pub fn resolve_layers(
+        user: Option<&Path>,
+        installed: Option<&Path>,
+    ) -> Result<Self, EngineError> {
+        let mut merged = toml::Table::new();
+        for path in [installed, user].into_iter().flatten() {
+            if let Some(raw) = read_layer(path)? {
+                merge_tables(&mut merged, parse_layer(path, &raw)?);
+            }
+        }
+        let file: SettingsFile = toml::Value::Table(merged)
+            .try_into()
+            .map_err(|e| config_err(format!("invalid settings: {e}")))?;
+        file.into_user_settings()
+    }
+}
+
+/// Reader for the desktop's `settings.json` from before the shared schema
+/// (field names of the old UI mirror). Every field is optional; whatever
+/// the file leaves out keeps the resolved installed value.
+mod legacy {
+    use serde::Deserialize;
+
+    use super::{
+        DetectorVariantChoice, DevicePreference, EffectChoice, ScheduleMode, ShapeChoice,
+        TrackerVariantChoice, UserSettings,
+    };
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct File {
+        detector: Option<Detector>,
+        tracking: Option<Tracking>,
+        recovery: Option<Recovery>,
+        backfill: Option<Backfill>,
+        masks_enabled: Option<bool>,
+        editor: Option<Editor>,
+        device: Option<DevicePreference>,
+        render: Option<Render>,
+        export: Option<Export>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Detector {
+        high_score_threshold: Option<f32>,
+        low_score_threshold: Option<f32>,
+        selected_classes: Option<Vec<String>>,
+        variant: Option<DetectorVariantChoice>,
+        schedule_mode: Option<ScheduleMode>,
+        tile_size_px: Option<u32>,
+        tile_overlap: Option<f32>,
+        min_full_frame_dim: Option<u32>,
+        merge_iou: Option<f32>,
+        box_margin: Option<f32>,
+        roi_zoom_refine: Option<bool>,
+        max_batch_size: Option<u32>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Tracking {
+        high_gate_distance: Option<f32>,
+        low_gate_distance: Option<f32>,
+        max_age_frames: Option<u32>,
+        min_hits: Option<u32>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Recovery {
+        enabled: Option<bool>,
+        max_recovery_gap_frames: Option<u32>,
+        min_confidence: Option<f32>,
+        max_failed_attempts: Option<u32>,
+        min_visible_fraction: Option<f32>,
+        max_cross_iou: Option<f32>,
+        variant: Option<TrackerVariantChoice>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Backfill {
+        enabled: Option<bool>,
+        max_frames_per_track: Option<u32>,
+        min_seed_side_px: Option<u32>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Editor {
+        snap_new_boxes: Option<bool>,
+        show_review_overlays: Option<bool>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Render {
+        effect: Option<EffectChoice>,
+        shape: Option<ShapeChoice>,
+        blur_radius_px: Option<u32>,
+        pixelate_block_px: Option<u32>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Export {
+        also_save_project: Option<bool>,
+        video_crf: Option<u32>,
+        video_preset: Option<String>,
+        strip_audio: Option<bool>,
+    }
+
+    fn set<T>(slot: &mut T, value: Option<T>) {
+        if let Some(v) = value {
+            *slot = v;
+        }
+    }
+
+    pub(super) fn apply(raw: &str, out: &mut UserSettings) -> Result<(), serde_json::Error> {
+        let file: File = serde_json::from_str(raw)?;
+        let s = &mut out.engine;
+        if let Some(d) = file.detector {
+            let o = &mut s.detector;
+            set(&mut o.high_score_threshold, d.high_score_threshold);
+            set(&mut o.low_score_threshold, d.low_score_threshold);
+            set(&mut o.selected_classes, d.selected_classes);
+            set(&mut o.variant, d.variant);
+            set(&mut o.schedule_mode, d.schedule_mode);
+            set(&mut o.tile_size_px, d.tile_size_px);
+            set(&mut o.tile_overlap, d.tile_overlap);
+            set(&mut o.min_full_frame_dim, d.min_full_frame_dim);
+            set(&mut o.merge_iou, d.merge_iou);
+            set(&mut o.box_margin, d.box_margin);
+            set(&mut o.roi_zoom_refine, d.roi_zoom_refine);
+            set(&mut o.max_batch_size, d.max_batch_size.map(|n| n.max(1)));
+        }
+        if let Some(t) = file.tracking {
+            let o = &mut s.tracking;
+            set(&mut o.high_gate_distance, t.high_gate_distance);
+            set(&mut o.low_gate_distance, t.low_gate_distance);
+            set(&mut o.max_age_frames, t.max_age_frames);
+            set(&mut o.min_hits, t.min_hits);
+        }
+        if let Some(r) = file.recovery {
+            let o = &mut s.recovery;
+            set(&mut o.enabled, r.enabled);
+            set(&mut o.max_recovery_gap_frames, r.max_recovery_gap_frames);
+            set(&mut o.min_confidence, r.min_confidence);
+            set(&mut o.max_failed_attempts, r.max_failed_attempts);
+            set(&mut o.min_visible_fraction, r.min_visible_fraction);
+            set(&mut o.max_cross_iou, r.max_cross_iou);
+            set(&mut o.variant, r.variant);
+        }
+        if let Some(b) = file.backfill {
+            let o = &mut s.backfill;
+            set(&mut o.enabled, b.enabled);
+            set(&mut o.max_frames_per_track, b.max_frames_per_track);
+            set(&mut o.min_seed_side_px, b.min_seed_side_px);
+        }
+        set(&mut s.masks.enabled, file.masks_enabled);
+        if let Some(e) = file.editor {
+            set(&mut out.preferences.snap_new_boxes, e.snap_new_boxes);
+            set(
+                &mut s.render.review_overlays_default,
+                e.show_review_overlays,
+            );
+        }
+        set(&mut out.preferences.device, file.device);
+        if let Some(r) = file.render {
+            let o = &mut s.render;
+            set(&mut o.effect, r.effect);
+            set(&mut o.shape, r.shape);
+            set(&mut o.blur_radius_px, r.blur_radius_px);
+            set(&mut o.pixelate_block_px, r.pixelate_block_px);
+        }
+        if let Some(e) = file.export {
+            let o = &mut s.export;
+            set(&mut o.also_save_project, e.also_save_project);
+            set(&mut o.video_crf, e.video_crf);
+            set(&mut o.video_preset, e.video_preset);
+            set(&mut o.strip_audio, e.strip_audio);
+        }
+        Ok(())
     }
 }
 
@@ -744,20 +1399,159 @@ mod tests {
         )
         .expect("parse");
         assert_eq!(
-            s.detector.view_schedule,
+            s.detector.view_schedule(),
             ViewSchedule::Auto {
                 tile_size_px: 768,
                 tile_overlap: 0.27,
                 min_full_frame_dim: 1536,
             }
         );
-        // Full frame only ignores the tile values (mode is independent).
+        // Full frame only schedules no tiles but keeps the dormant values.
         let full = Settings::parse(
             "[detector]\nview_schedule = \"full\"\ntile_size = 768\n\
              tile_overlap = 0.27\nmin_full_frame_dim = 1536\n",
         )
         .expect("parse full");
-        assert_eq!(full.detector.view_schedule, ViewSchedule::FullFrameOnly);
+        assert_eq!(full.detector.view_schedule(), ViewSchedule::FullFrameOnly);
+        assert_eq!(full.detector.tile_size_px, 768);
+    }
+
+    #[test]
+    fn compiled_in_defaults_equal_the_shipped_config() {
+        let shipped = UserSettings::parse(include_str!("../../../config/desktop.toml")).unwrap();
+        assert_eq!(shipped, UserSettings::default());
+    }
+
+    /// Everything the desktop can edit survives the user file unchanged,
+    /// including the fields the old UI mirror could not represent.
+    #[test]
+    fn user_settings_round_trip_losslessly() {
+        let mut u = UserSettings::default();
+        let d = &mut u.engine.detector;
+        d.schedule_mode = ScheduleMode::FullFrameOnly;
+        d.tile_size_px = 768;
+        d.tile_overlap = 0.27;
+        d.min_full_frame_dim = 1536;
+        d.velocity_margin_scale = 0.35;
+        d.classes.get_mut("plate").unwrap().high_score_threshold = Some(0.61);
+        d.classes.get_mut("face").unwrap().box_margin = None;
+        d.variant = DetectorVariantChoice::Nano;
+        u.engine.recovery.variant = TrackerVariantChoice::Small;
+        u.engine.backfill = BackfillSettings {
+            enabled: false,
+            max_frames_per_track: 120,
+            min_seed_side_px: 12,
+        };
+        u.engine.render.effect = EffectChoice::SoftBlur;
+        u.engine.render.shape = ShapeChoice::Ellipse;
+        u.engine.render.review_overlays_default = false;
+        u.engine.export.strip_audio = true;
+        u.preferences = Preferences {
+            device: DevicePreference::Cpu,
+            snap_new_boxes: false,
+        };
+        let text = u.to_toml();
+        assert!(text.contains("tile_overlap = 0.27\n"), "{text}");
+        assert_eq!(UserSettings::parse(&text).unwrap(), u);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "blurcue-settings-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn layers_fill_what_the_user_file_leaves_out() {
+        let dir = temp_dir("layers");
+        let installed = dir.join("desktop.toml");
+        let user = dir.join("settings.toml");
+        std::fs::write(
+            &installed,
+            "[render]\nblur_radius_px = 40\neffect = \"pixelate\"\n",
+        )
+        .unwrap();
+        std::fs::write(&user, "[render]\neffect = \"blackout\"\n").unwrap();
+        let s = UserSettings::resolve_layers(Some(&user), Some(&installed)).unwrap();
+        assert_eq!(s.engine.render.effect, EffectChoice::Blackout, "user wins");
+        assert_eq!(s.engine.render.blur_radius_px, 40, "installed fills");
+        assert_eq!(s.engine.export, Settings::default().export, "defaults last");
+        // A missing user file is skipped; a broken one is an error.
+        let none = UserSettings::resolve_layers(Some(&dir.join("absent.toml")), Some(&installed));
+        assert_eq!(none.unwrap().engine.render.effect, EffectChoice::Pixelate);
+        std::fs::write(&user, "[render]\neffect = \"sparkle\"\n").unwrap();
+        let err = UserSettings::resolve_layers(Some(&user), Some(&installed)).unwrap_err();
+        assert!(err.to_string().contains("settings.toml"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_file_is_what_resolve_reads_back() {
+        let dir = temp_dir("save");
+        let mut u = UserSettings::resolve(&dir).unwrap();
+        u.engine.export.video_crf = 33;
+        u.save(&user_settings_path(&dir)).unwrap();
+        assert_eq!(UserSettings::resolve(&dir).unwrap(), u);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `settings.json` written by the old UI mirror (no `render.shape`, no
+    /// tile values) still loads when no `settings.toml` exists yet.
+    #[test]
+    fn legacy_json_settings_still_load() {
+        let dir = temp_dir("legacy");
+        let legacy = r#"{
+            "detector": {"high_score_threshold": 0.55, "low_score_threshold": 0.2,
+                "selected_classes": ["face"], "merge_iou": 0.4, "box_margin": 0.01,
+                "schedule_mode": "FullFrameOnly"},
+            "tracking": {"high_gate_distance": 0.7, "low_gate_distance": 0.4,
+                "max_age_frames": 40, "min_hits": 2},
+            "recovery": {"enabled": true, "max_recovery_gap_frames": 45, "min_confidence": 0.1,
+                "max_failed_attempts": 2, "min_visible_fraction": 0.35, "max_cross_iou": 0.7,
+                "variant": "Small"},
+            "backfill": {"enabled": false, "max_frames_per_track": 0, "min_seed_side_px": 8},
+            "masks_enabled": false,
+            "editor": {"snap_new_boxes": false, "show_review_overlays": false},
+            "device": "Cpu",
+            "render": {"effect": "Pixelate", "blur_radius_px": 31, "pixelate_block_px": 24},
+            "export": {"also_save_project": true, "video_crf": 22, "video_preset": "fast"}
+        }"#;
+        std::fs::write(dir.join("settings.json"), legacy).unwrap();
+        let u = UserSettings::resolve(&dir).unwrap();
+        let s = &u.engine;
+        assert_eq!(s.detector.selected_classes, vec!["face"]);
+        assert_eq!(s.detector.schedule_mode, ScheduleMode::FullFrameOnly);
+        assert_eq!(
+            s.detector.tile_size_px, 1080,
+            "missing fields keep defaults"
+        );
+        assert_eq!(s.tracking.max_age_frames, 40);
+        assert_eq!(s.recovery.variant, TrackerVariantChoice::Small);
+        assert!(!s.backfill.enabled);
+        assert!(!s.masks.enabled);
+        assert!(!s.render.review_overlays_default);
+        assert_eq!(s.render.effect, EffectChoice::Pixelate);
+        assert_eq!(s.render.shape, ShapeChoice::Auto);
+        assert_eq!(s.render.blur_radius_px, 31);
+        assert_eq!(s.export.video_preset, "fast");
+        assert!(!s.export.strip_audio);
+        assert_eq!(u.preferences.device, DevicePreference::Cpu);
+        assert!(!u.preferences.snap_new_boxes);
+        // Once saved, the TOML file takes over.
+        u.save(&user_settings_path(&dir)).unwrap();
+        assert_eq!(UserSettings::resolve(&dir).unwrap(), u);
+        // A broken legacy file is an error, not silent defaults.
+        std::fs::remove_file(user_settings_path(&dir)).unwrap();
+        std::fs::write(dir.join("settings.json"), "{not json").unwrap();
+        assert!(UserSettings::resolve(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

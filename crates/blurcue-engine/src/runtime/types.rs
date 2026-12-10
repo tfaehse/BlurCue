@@ -195,13 +195,11 @@ pub enum JobOutcomeUi {
     Failed(String),
 }
 
-/// Mirror of the engine's job events (FrameReady is produced by the real
-/// bridge once analysis jobs land). `SnapReady`/`WalkReady`/`MaskReady` are
-/// desktop-only editor-job completions; every one is PINNED to the open
-/// document and the head revision it started from — the UI drops a result
-/// when that pin no longer matches (a late snap, walk or retrack after
-/// another edit, delete, undo or a project switch can never change current
-/// geometry).
+/// Mirror of the engine's job events. Editor-job results are PINNED to the
+/// open document and the head revision they started from: snaps and walks
+/// are settled by the engine (`EditorResult`; a late result after another
+/// edit, delete, undo or project switch never changes current geometry);
+/// `MaskReady` carries its pin for the UI's preview/accept flow.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
 pub enum JobEventUi {
@@ -221,40 +219,19 @@ pub enum JobEventUi {
         /// tracks" after the forward pass); None = the default stage.
         stage: Option<String>,
     },
-    /// Box snap: the mask's tight bounds as a BOX (redaction stays a box;
-    /// the UI applies it as one undoable SetObservationRect to the same
-    /// human keyframe or discards it).
-    SnapReady {
+    /// Engine-internal: a box-snap or walk worker delivered its raw
+    /// result. Consumed by [`super::EngineRuntime::poll_job_event`], which
+    /// settles it (pin check, both-direction combine, commit) and surfaces
+    /// [`JobEventUi::EditorResult`] instead. Never reaches the UI.
+    #[doc(hidden)]
+    EditorRaw(crate::session::RawJobResult),
+    /// A box snap, tracking walk, span retrack or "Track both directions"
+    /// run settled: the engine already pin-checked the result and, when it
+    /// was still current, committed it as ONE undoable edit. The UI only
+    /// presents the outcome (and refreshes its caches on `Applied`).
+    EditorResult {
         job: u64,
-        document_id: String,
-        base_revision: u64,
-        track: TrackId,
-        frame: FrameKey,
-        /// None: the snap failed or was empty — keep the drawn box.
-        tight: Option<NormalizedRect>,
-        /// Stopwatch split for the editor diagnostics (inference / total).
-        inference_ms: u64,
-        total_ms: u64,
-    },
-    /// A tracking walk (Track forwards/backwards, or an automatic span
-    /// retrack) finished. The UI commits the boxes as ONE revision-checked
-    /// patch when the pin still matches.
-    WalkReady {
-        job: u64,
-        document_id: String,
-        base_revision: u64,
-        track: TrackId,
-        seed: FrameKey,
-        boxes: Vec<blurcue_domain::TrackingPatchBox>,
-        /// Each direction's walk narration, forward first.
-        stop_text: Vec<String>,
-        /// True when the job came from an automatic post-edit retrack
-        /// (silent success; failures surface as review gaps).
-        automatic: bool,
-        /// Updating range the UI marked at submission (cleared on settle).
-        span: (u32, u32),
-        inference_ms: u64,
-        total_ms: u64,
+        result: crate::session::EditorResult,
     },
     /// Refine-to-mask probe finished (explicit preview/accept flow). The
     /// candidate carries the exact tight-packed bitmap; Accept applies one
@@ -292,7 +269,8 @@ pub struct DirectExportUi {
     /// project from the same pass. Default is video-only.
     pub also_save_project: bool,
     pub project_output: Option<PathBuf>,
-    pub settings: SettingsUi,
+    /// Engine settings frozen for the job (backfill policy included).
+    pub settings: Settings,
     pub device: DeviceChoiceUi,
 }
 
@@ -302,210 +280,22 @@ pub struct DirectExportUi {
 pub struct ReviewedExportUi {
     pub project_path: PathBuf,
     pub output_video: PathBuf,
-    pub settings: SettingsUi,
+    pub settings: Settings,
 }
 
-/// Detector device choice (mirrors the inference layer's DeviceChoice).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DeviceChoiceUi {
-    #[default]
-    Auto,
-    Cpu,
-}
-
-/// UI-editable mirror of the engine settings schema (`config/desktop.toml`).
-/// Serialized to the per-user settings file (bridge_real persistence);
-/// defaults MUST match the shipped `config/desktop.toml` so a fresh install
-/// behaves exactly like the documented default configuration.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct SettingsUi {
-    pub detector: DetectorSettingsUi,
-    /// ByteTrack association (engine `TrackingSettings`).
-    pub tracking: TrackingSettingsUi,
-    /// UETrack-S visual recovery (engine `RecoverySettings`).
-    pub recovery: RecoverySettingsUi,
-    /// Offline reverse pass (engine `BackfillOptions`, analysis stage).
-    pub backfill: BackfillSettingsUi,
-    /// EfficientViT-SAM-L0 mask refinement toggle (engine `MaskSettings`).
-    pub masks_enabled: bool,
-    /// Editor defaults (app-owned; applied when a project opens).
-    pub editor: EditorDefaultsUi,
-    /// Requested compute device for jobs (export dialog defaults to it).
-    pub device: DeviceChoiceUi,
-    pub render: RenderSettingsUi,
-    pub export: ExportSettingsUi,
-}
-
-// Engine settings types re-exported directly (no 1:1 UI mirror structs).
+// Settings: the desktop edits the engine's own settings model directly
+// (`crate::settings::UserSettings` = engine `Settings` + `Preferences`);
+// these are plain re-exports, not mirrors.
 pub use crate::settings::{
-    DetectorVariantChoice as DetectorVariantUi, EffectChoice as EffectUi,
-    ExportSettings as ExportSettingsUi, RecoverySettings as RecoverySettingsUi,
-    ShapeChoice as ShapeUi, TrackerVariantChoice as TrackerVariantUi,
-    TrackingSettings as TrackingSettingsUi, ViewSchedule as ViewScheduleUi,
+    DetectorVariantChoice as DetectorVariantUi, DevicePreference as DeviceChoiceUi,
+    EffectChoice as EffectUi, Preferences, ScheduleMode as ScheduleModeUi, Settings,
+    ShapeChoice as ShapeUi, TrackerVariantChoice as TrackerVariantUi, UserSettings,
+    ViewSchedule as ViewScheduleUi,
 };
-
-/// Offline reverse pass (analysis backfill stage; engine `BackfillOptions`).
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct BackfillSettingsUi {
-    /// Track backward from reliable boxes to recover missed beginnings
-    /// (on by default — the shipped coverage policy).
-    pub enabled: bool,
-    /// Upper bound on walked frames per track (0 = walk to the clip start).
-    pub max_frames_per_track: u32,
-    /// Minimum seed box side in source pixels for a reverse walk.
-    pub min_seed_side_px: u32,
-}
-
-/// Editor defaults applied when a project opens (live toggles stay on the
-/// tool rail; these are the starting states, app-owned, not engine fields).
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct EditorDefaultsUi {
-    /// Snap newly drawn boxes to the object (background SAM snap on draw).
-    pub snap_new_boxes: bool,
-    /// Show annotation overlays when the editor opens.
-    pub show_review_overlays: bool,
-}
-
-fn default_tile_size_px() -> u32 {
-    SettingsUi::default().detector.tile_size_px
-}
-fn default_max_batch_size() -> u32 {
-    SettingsUi::default().detector.max_batch_size
-}
-fn default_tile_overlap() -> f32 {
-    SettingsUi::default().detector.tile_overlap
-}
-fn default_min_full_frame_dim() -> u32 {
-    SettingsUi::default().detector.min_full_frame_dim
-}
 
 /// Result of probing the safe GPU batch size for a detector model (re-exported
 /// directly from the engine — no duplicate UI mirror).
 pub use crate::diagnostics::BatchProbeReport as BatchProbeUi;
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct DetectorSettingsUi {
-    pub high_score_threshold: f32,
-    pub low_score_threshold: f32,
-    /// Class names selected for redaction ("face", "plate" default).
-    pub selected_classes: Vec<String>,
-    /// Which RF-DETR model to run: Automatic prefers Large 704 and falls
-    /// back to an installed Medium 576 or Nano 384 pack.
-    #[serde(default)]
-    pub variant: DetectorVariantUi,
-    /// Automatic tiling vs Full frame only — stored INDEPENDENTLY of the
-    /// tile parameters so switching modes never erases tuning (the saved
-    /// values stay dormant while Full frame only is active).
-    #[serde(default)]
-    pub schedule_mode: ScheduleModeUi,
-    #[serde(default = "default_tile_size_px")]
-    pub tile_size_px: u32,
-    #[serde(default = "default_tile_overlap")]
-    pub tile_overlap: f32,
-    /// The longer source edge must strictly exceed this for tiling.
-    #[serde(default = "default_min_full_frame_dim")]
-    pub min_full_frame_dim: u32,
-    pub merge_iou: f32,
-    pub box_margin: f32,
-    /// Optional dynamic ROI-zoom refinement around low-confidence detections
-    /// and small active tracks (off by default).
-    #[serde(default)]
-    pub roi_zoom_refine: bool,
-    /// Maximum number of views per batched GPU inference call (`>= 1`).
-    #[serde(default = "default_max_batch_size")]
-    pub max_batch_size: u32,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ScheduleModeUi {
-    #[default]
-    Auto,
-    FullFrameOnly,
-}
-
-impl DetectorSettingsUi {
-    /// The engine view schedule for a JOB: built from the mode plus the
-    /// stored (possibly dormant) tile values at job start — never earlier.
-    pub fn view_schedule(&self) -> ViewScheduleUi {
-        match self.schedule_mode {
-            ScheduleModeUi::FullFrameOnly => ViewScheduleUi::FullFrameOnly,
-            ScheduleModeUi::Auto => ViewScheduleUi::Auto {
-                tile_size_px: self.tile_size_px,
-                tile_overlap: self.tile_overlap,
-                min_full_frame_dim: self.min_full_frame_dim,
-            },
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RenderSettingsUi {
-    pub effect: EffectUi,
-    /// Missing in settings saved by older versions: defaults to Auto.
-    #[serde(default)]
-    pub shape: ShapeUi,
-    pub blur_radius_px: u32,
-    pub pixelate_block_px: u32,
-}
-
-impl Default for SettingsUi {
-    /// Derived directly from `crate::settings::Settings::default()`
-    /// so there is one canonical source of truth for shipped defaults.
-    fn default() -> Self {
-        let eng = crate::settings::Settings::default();
-        let (schedule_mode, tile_size_px, tile_overlap, min_full_frame_dim) =
-            match eng.detector.view_schedule {
-                ViewScheduleUi::FullFrameOnly => (ScheduleModeUi::FullFrameOnly, 1080, 0.15, 1280),
-                ViewScheduleUi::Auto {
-                    tile_size_px,
-                    tile_overlap,
-                    min_full_frame_dim,
-                } => (
-                    ScheduleModeUi::Auto,
-                    tile_size_px,
-                    tile_overlap,
-                    min_full_frame_dim,
-                ),
-            };
-        let backfill = crate::pipeline::backfill::BackfillOptions::default();
-        Self {
-            detector: DetectorSettingsUi {
-                high_score_threshold: eng.detector.high_score_threshold,
-                low_score_threshold: eng.detector.low_score_threshold,
-                selected_classes: eng.detector.selected_classes,
-                variant: eng.detector.variant,
-                schedule_mode,
-                tile_size_px,
-                tile_overlap,
-                min_full_frame_dim,
-                merge_iou: eng.detector.merge_iou,
-                box_margin: eng.detector.box_margin,
-                roi_zoom_refine: eng.detector.roi_zoom_refine,
-                max_batch_size: eng.detector.max_batch_size,
-            },
-            tracking: eng.tracking,
-            recovery: eng.recovery,
-            backfill: BackfillSettingsUi {
-                enabled: backfill.enabled,
-                max_frames_per_track: backfill.max_frames_per_track,
-                min_seed_side_px: backfill.min_seed_side_px as u32,
-            },
-            masks_enabled: eng.masks.enabled,
-            editor: EditorDefaultsUi {
-                snap_new_boxes: true,
-                show_review_overlays: eng.render.review_overlays_default,
-            },
-            device: DeviceChoiceUi::Auto,
-            render: RenderSettingsUi {
-                effect: eng.render.effect,
-                shape: eng.render.shape,
-                blur_radius_px: eng.render.blur_radius_px,
-                pixelate_block_px: eng.render.pixelate_block_px,
-            },
-            export: eng.export,
-        }
-    }
-}
 
 /// What the running process can actually do (diagnostics + status line).
 #[derive(Clone, Debug, PartialEq)]
@@ -603,6 +393,9 @@ pub enum BridgeError {
     StaleEdit { expected: u64, head: u64 },
     #[error("no project open")]
     NoProject,
+    /// The project is open but has no track with this id (deleted/merged).
+    #[error("unknown track {}", .0.0)]
+    UnknownTrack(TrackId),
     #[error("project error: {0}")]
     Project(String),
     #[error("media error: {0}")]

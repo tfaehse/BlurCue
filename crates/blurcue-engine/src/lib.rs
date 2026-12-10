@@ -17,6 +17,7 @@ pub mod pipeline;
 pub mod preview;
 pub mod resources;
 pub mod runtime;
+pub mod session;
 pub mod settings;
 pub mod tracking;
 pub mod workers;
@@ -41,6 +42,21 @@ pub enum EngineError {
     StaleCoverage(String),
     #[error("job failed: {0}")]
     Job(String),
+    /// Local resource / model-pack resolution, verification or install.
+    #[error("{0}")]
+    Resource(resources::ResourceError),
+    /// Signed model catalog contract (compatibility, unsafe paths).
+    #[error("{0}")]
+    Catalog(#[from] catalog::CatalogError),
+    /// Model download / offline import.
+    #[error("{0}")]
+    Delivery(#[from] download::DeliveryError),
+    #[error("{0}")]
+    PackImport(#[from] download::PackImportError),
+    /// A worker thread the job depends on is gone (stopped, disconnected or
+    /// panicked); names the worker.
+    #[error("job failed: {0}")]
+    WorkerGone(&'static str),
     #[error("cancelled")]
     Cancelled,
     #[error("configuration error: {0}")]

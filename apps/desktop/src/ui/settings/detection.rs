@@ -7,7 +7,7 @@ use super::*;
 pub(super) fn detection_section(
     ui: &mut egui::Ui,
     p: &Palette,
-    d: &mut SettingsUi,
+    d: &mut UserSettings,
     err: Option<&ValidationError>,
     probe_running: bool,
     probe_note: Option<&str>,
@@ -48,7 +48,7 @@ pub(super) fn detection_section(
                 "Bicycles are selected for redaction",
             ),
         ] {
-            let mut on = d.detector.selected_classes.iter().any(|c| c == name);
+            let mut on = d.engine.detector.selected_classes.iter().any(|c| c == name);
             // Name/value/error linked for assistive tech: the hint text
             // rides the same widget (tooltip + AccessKit description).
             let changed = form_row(ui, p, label, hint, |ui| {
@@ -57,11 +57,11 @@ pub(super) fn detection_section(
             if changed {
                 edited = true;
                 if on {
-                    if !d.detector.selected_classes.iter().any(|c| c == name) {
-                        d.detector.selected_classes.push(name.to_string());
+                    if !d.engine.detector.selected_classes.iter().any(|c| c == name) {
+                        d.engine.detector.selected_classes.push(name.to_string());
                     }
                 } else {
-                    d.detector.selected_classes.retain(|c| c != name);
+                    d.engine.detector.selected_classes.retain(|c| c != name);
                 }
             }
         }
@@ -75,7 +75,7 @@ pub(super) fn detection_section(
             "RF-DETR model",
             "Choose a detector model based on your hardware speed and accuracy needs",
             |ui| {
-                let current = match d.detector.variant {
+                let current = match d.engine.detector.variant {
                     DetectorVariantUi::Auto => "Automatic (best installed)",
                     DetectorVariantUi::Large => DETECTOR_OPTIONS[0].1,
                     DetectorVariantUi::Medium => DETECTOR_OPTIONS[1].1,
@@ -93,10 +93,10 @@ pub(super) fn detection_section(
                             (DetectorVariantUi::Nano, DETECTOR_OPTIONS[2].1),
                         ] {
                             if ui
-                                .selectable_label(d.detector.variant == v, label)
+                                .selectable_label(d.engine.detector.variant == v, label)
                                 .clicked()
                             {
-                                d.detector.variant = v;
+                                d.engine.detector.variant = v;
                                 changed = true;
                             }
                         }
@@ -127,27 +127,27 @@ pub(super) fn detection_section(
                 ui.vertical(|ui| {
                     if ui
                         .radio(
-                            d.detector.schedule_mode == ScheduleModeUi::Auto,
+                            d.engine.detector.schedule_mode == ScheduleModeUi::Auto,
                             "Automatic tiling",
                         )
                         .on_hover_text("Adds views on large frames to find small objects")
                         .clicked()
                     {
-                        if d.detector.schedule_mode != ScheduleModeUi::Auto {
-                            d.detector.schedule_mode = ScheduleModeUi::Auto;
+                        if d.engine.detector.schedule_mode != ScheduleModeUi::Auto {
+                            d.engine.detector.schedule_mode = ScheduleModeUi::Auto;
                         }
                         mode_changed = true;
                     }
                     if ui
                         .radio(
-                            d.detector.schedule_mode == ScheduleModeUi::FullFrameOnly,
+                            d.engine.detector.schedule_mode == ScheduleModeUi::FullFrameOnly,
                             "Full frame only",
                         )
                         .on_hover_text("One detector view per frame")
                         .clicked()
                     {
-                        if d.detector.schedule_mode != ScheduleModeUi::FullFrameOnly {
-                            d.detector.schedule_mode = ScheduleModeUi::FullFrameOnly;
+                        if d.engine.detector.schedule_mode != ScheduleModeUi::FullFrameOnly {
+                            d.engine.detector.schedule_mode = ScheduleModeUi::FullFrameOnly;
                         }
                         mode_changed = true;
                     }
@@ -162,14 +162,14 @@ pub(super) fn detection_section(
     // ---- Under Automatic: one-line summary + Tile settings… disclosure ---
     // Editable always; DORMANT under Full frame only (the values persist
     // and take effect again when Automatic returns).
-    let tiled = d.detector.schedule_mode == ScheduleModeUi::Auto;
+    let tiled = d.engine.detector.schedule_mode == ScheduleModeUi::Auto;
     if tiled {
         ui.label(meta(
             format!(
                 "Large frames are searched in {} px tiles ({}% overlap) once the longer edge exceeds {} px",
-                d.detector.tile_size_px,
-                (d.detector.tile_overlap * 100.0).round() as i32,
-                d.detector.min_full_frame_dim
+                d.engine.detector.tile_size_px,
+                (d.engine.detector.tile_overlap * 100.0).round() as i32,
+                d.engine.detector.min_full_frame_dim
             ),
             p,
         ));
@@ -191,7 +191,7 @@ pub(super) fn detection_section(
                     "Side length of each detector tile",
                     |ui| {
                         let resp = ui.add(
-                            egui::DragValue::new(&mut d.detector.tile_size_px)
+                            egui::DragValue::new(&mut d.engine.detector.tile_size_px)
                                 .range(64..=4096)
                                 .suffix(" px"),
                         );
@@ -211,7 +211,7 @@ pub(super) fn detection_section(
                     "Fraction shared with the neighboring tile",
                     |ui| {
                         // Percentages: stored as a fraction, shown as %.
-                        let mut pct = d.detector.tile_overlap * 100.0;
+                        let mut pct = d.engine.detector.tile_overlap * 100.0;
                         let resp = ui.add(
                             egui::DragValue::new(&mut pct)
                                 .range(0.0..=90.0)
@@ -219,7 +219,7 @@ pub(super) fn detection_section(
                                 .suffix("%"),
                         );
                         if resp.changed() {
-                            d.detector.tile_overlap = (pct / 100.0).clamp(0.0, 0.9);
+                            d.engine.detector.tile_overlap = (pct / 100.0).clamp(0.0, 0.9);
                         }
                         if err_field == Some("f-overlap") {
                             resp.request_focus();
@@ -237,7 +237,7 @@ pub(super) fn detection_section(
                     "Tiling engages strictly above this dimension",
                     |ui| {
                         let resp = ui.add(
-                            egui::DragValue::new(&mut d.detector.min_full_frame_dim)
+                            egui::DragValue::new(&mut d.engine.detector.min_full_frame_dim)
                                 .range(1..=8192)
                                 .suffix(" px"),
                         );
@@ -261,7 +261,7 @@ pub(super) fn detection_section(
             // continuation minimum may not exceed the start minimum —
             // warned inline here and enforced on Save (the error focuses
             // the offending field).
-            let low_exceeds = d.detector.low_score_threshold > d.detector.high_score_threshold;
+            let low_exceeds = d.engine.detector.low_score_threshold > d.engine.detector.high_score_threshold;
             if low_exceeds {
                 ui.colored_label(
                     p.error,
@@ -275,7 +275,7 @@ pub(super) fn detection_section(
                     "Start a track at",
                     "Detections at or above this score can start a new track",
                     |ui| {
-                        threshold_slider(ui, &mut d.detector.high_score_threshold, err_field == Some("f-high"))
+                        threshold_slider(ui, &mut d.engine.detector.high_score_threshold, err_field == Some("f-high"))
                     },
                 );
                 form_row(
@@ -284,7 +284,7 @@ pub(super) fn detection_section(
                     "Continue a track down to",
                     "Weaker detections can keep an existing track alive down to this score",
                     |ui| {
-                        threshold_slider(ui, &mut d.detector.low_score_threshold, err_field == Some("f-low"))
+                        threshold_slider(ui, &mut d.engine.detector.low_score_threshold, err_field == Some("f-low"))
                     },
                 );
                 let changed = form_row(
@@ -294,7 +294,7 @@ pub(super) fn detection_section(
                     "Overlap threshold for merging same-class boxes across views",
                     |ui| {
                         ui.add(
-                            egui::DragValue::new(&mut d.detector.merge_iou)
+                            egui::DragValue::new(&mut d.engine.detector.merge_iou)
                                 .range(0.0..=1.0)
                                 .speed(0.01)
                         )
@@ -311,7 +311,7 @@ pub(super) fn detection_section(
                     "Extra redaction coverage around a detected box, as a fraction",
                     |ui| {
                         ui.add(
-                            egui::DragValue::new(&mut d.detector.box_margin)
+                            egui::DragValue::new(&mut d.engine.detector.box_margin)
                                 .range(0.0..=0.5)
                                 .speed(0.01)
                         )
@@ -330,7 +330,7 @@ pub(super) fn detection_section(
                         ui.horizontal(|ui| {
                             let drag_changed = ui
                                 .add(
-                                    egui::DragValue::new(&mut d.detector.max_batch_size)
+                                    egui::DragValue::new(&mut d.engine.detector.max_batch_size)
                                         .range(1..=64)
                                         .speed(1.0),
                                 )
@@ -351,8 +351,8 @@ pub(super) fn detection_section(
                                 .clicked()
                             {
                                 *action = Some(SettingsAction::ProbeBatchSize(
-                                    d.detector.variant,
-                                    d.device,
+                                    d.engine.detector.variant,
+                                    d.preferences.device,
                                 ));
                             }
                             drag_changed
@@ -374,7 +374,7 @@ pub(super) fn detection_section(
                     "ROI zoom refinement",
                     "Run extra zoomed-in crops around small or low-confidence objects (improves distant recall at the cost of extra detector calls)",
                     |ui| {
-                        ui.checkbox(&mut d.detector.roi_zoom_refine, "")
+                        ui.checkbox(&mut d.engine.detector.roi_zoom_refine, "")
                             .on_hover_text(
                                 "Schedules up to 4 centered square zoom crops around small active tracks and low-confidence detections",
                             )

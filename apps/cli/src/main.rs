@@ -11,7 +11,9 @@ use clap::Parser;
 use blurcue_engine::DeviceChoice;
 use blurcue_engine::pipeline::CancelFlag;
 use blurcue_engine::pipeline::direct::{DirectExportOptions, run_direct_export};
-use blurcue_engine::settings::Settings;
+use blurcue_engine::settings::{
+    DetectorVariantChoice, EffectChoice, ShapeChoice, TrackerVariantChoice, UserSettings,
+};
 
 #[derive(Parser)]
 #[command(
@@ -24,22 +26,26 @@ struct Args {
     /// Output directory (default: alongside each input).
     #[arg(short, long)]
     output: Option<PathBuf>,
-    /// Also save an editable project per input (default: video only).
+    /// Also save an editable project per input (default: the saved
+    /// `[export] also_save_project`, video only out of the box).
     #[arg(long)]
     also_save_project: bool,
-    /// Detector device: auto | cpu | cuda | coreml.
-    #[arg(long, default_value = "auto")]
-    device: String,
+    /// Detector device: auto | cpu | cuda | coreml (default: the saved
+    /// `[preferences] device`).
+    #[arg(long)]
+    device: Option<String>,
     /// Detector variant: auto (installed-best, Large 704 preferred), large,
-    /// medium or nano.
-    #[arg(long, default_value = "auto")]
-    detector: String,
+    /// medium or nano (default: the resolved settings).
+    #[arg(long)]
+    detector: Option<String>,
     /// Tracker variant: auto (installed-best, Base preferred), base or
     /// small (forces the variant for comparisons; missing pack fails the
-    /// job instead of silently falling back).
-    #[arg(long, default_value = "auto")]
-    tracker: String,
-    /// Settings file (default: canonical config/desktop.toml or built-ins).
+    /// job instead of silently falling back). Default: the resolved settings.
+    #[arg(long)]
+    tracker: Option<String>,
+    /// Settings file used in place of the desktop's user settings file.
+    /// Either way it layers over the installed desktop.toml and the
+    /// compiled-in defaults, exactly as the desktop app resolves settings.
     #[arg(long)]
     config: Option<PathBuf>,
     /// Strip all source audio streams from the exported video(s).
@@ -56,6 +62,12 @@ struct Args {
     crf: Option<u32>,
 }
 
+/// Report a usage/configuration error and exit with status 2.
+fn fail(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2);
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
@@ -64,80 +76,73 @@ fn main() {
         std::process::exit(2);
     }
 
-    let device = match args.device.as_str() {
-        "cpu" => DeviceChoice::Cpu,
-        "cuda" => DeviceChoice::Cuda { device_id: 0 },
-        "coreml" => DeviceChoice::CoreMl {
+    // Same resolution as the desktop app: user settings (or --config) over
+    // the installed desktop.toml over the compiled-in defaults. A settings
+    // file that exists but does not parse is an error, never ignored.
+    let resolved = match &args.config {
+        Some(p) => {
+            if !p.is_file() {
+                fail(&format!("config error: {} does not exist", p.display()));
+            }
+            UserSettings::resolve_layers(
+                Some(p),
+                blurcue_engine::settings::installed_config_path().as_deref(),
+            )
+        }
+        None => UserSettings::resolve(&blurcue_engine::resources::user_data_dir()),
+    };
+    let user = resolved.unwrap_or_else(|e| fail(&format!("config error: {e}")));
+    let mut settings = user.engine;
+
+    let device = match args.device.as_deref() {
+        None => user.preferences.device.device_choice(),
+        Some("auto") => DeviceChoice::Auto,
+        Some("cpu") => DeviceChoice::Cpu,
+        Some("cuda") => DeviceChoice::Cuda { device_id: 0 },
+        Some("coreml") => DeviceChoice::CoreMl {
             max_compute_units: None,
         },
-        _ => DeviceChoice::Auto,
+        Some(other) => fail(&format!(
+            "unknown device: {other} (expected auto|cpu|cuda|coreml)"
+        )),
     };
-
-    let mut settings = match &args.config {
-        Some(p) => match Settings::load(p) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("config error: {e}");
-                std::process::exit(2);
-            }
-        },
-        None => match Settings::find_config() {
-            Some(p) => Settings::load(&p).unwrap_or_default(),
-            None => Settings::default(),
-        },
-    };
-    match args.detector.as_str() {
-        "auto" => {}
-        "large" | "medium" | "nano" => {
-            settings.detector.variant =
-                blurcue_engine::settings::DetectorVariantChoice::parse(args.detector.as_str())
-                    .expect("known detector variant");
-        }
-        other => {
-            eprintln!("unknown detector: {other} (expected auto|large|medium|nano)");
-            std::process::exit(2);
-        }
+    if let Some(detector) = args.detector.as_deref() {
+        settings.detector.variant = DetectorVariantChoice::parse(detector).unwrap_or_else(|| {
+            fail(&format!(
+                "unknown detector: {detector} (expected auto|large|medium|nano)"
+            ))
+        });
     }
     // Per-job tracker variant override (--tracker base|small forces the
     // choice so A/B comparisons run with identical everything else).
-    match args.tracker.as_str() {
-        "auto" => {}
-        "base" | "small" => {
-            settings.recovery.variant =
-                blurcue_engine::settings::TrackerVariantChoice::parse(args.tracker.as_str())
-                    .expect("known variant");
-        }
-        other => {
-            eprintln!("unknown tracker: {other} (expected auto|base|small)");
-            std::process::exit(2);
-        }
+    if let Some(tracker) = args.tracker.as_deref() {
+        settings.recovery.variant = TrackerVariantChoice::parse(tracker).unwrap_or_else(|| {
+            fail(&format!(
+                "unknown tracker: {tracker} (expected auto|base|small)"
+            ))
+        });
     }
 
     if args.strip_audio {
         settings.export.strip_audio = true;
     }
     if let Some(shape) = args.shape.as_deref() {
-        settings.render.shape = match blurcue_engine::settings::ShapeChoice::parse(shape) {
-            Some(v) => v,
-            None => {
-                eprintln!("unknown shape: {shape} (expected auto|rectangle|ellipse)");
-                std::process::exit(2);
-            }
-        };
+        settings.render.shape = ShapeChoice::parse(shape).unwrap_or_else(|| {
+            fail(&format!(
+                "unknown shape: {shape} (expected auto|rectangle|ellipse)"
+            ))
+        });
     }
     if let Some(effect) = args.effect.as_deref() {
-        settings.render.effect = match blurcue_engine::settings::EffectChoice::parse(effect) {
-            Some(v) => v,
-            None => {
-                eprintln!("unknown effect: {effect} (expected blur|soft-blur|pixelate|blackout)");
-                std::process::exit(2);
-            }
-        };
+        settings.render.effect = EffectChoice::parse(effect).unwrap_or_else(|| {
+            fail(&format!(
+                "unknown effect: {effect} (expected blur|soft-blur|pixelate|blackout)"
+            ))
+        });
     }
     if let Some(crf) = args.crf {
         if crf > 51 {
-            eprintln!("invalid crf: {crf} (expected 0..=51)");
-            std::process::exit(2);
+            fail(&format!("invalid crf: {crf} (expected 0..=51)"));
         }
         settings.export.video_crf = crf;
     }
@@ -164,7 +169,7 @@ fn main() {
         let project_out = out_dir.join(format!("{stem}-anonymized.blurcue"));
         // The complete policy analyzes into a transient project anyway; keep
         // it when --also-save-project (or always for measurements).
-        let project_output = if args.also_save_project {
+        let project_output = if args.also_save_project || settings.export.also_save_project {
             Some(project_out.clone())
         } else {
             None
@@ -178,7 +183,7 @@ fn main() {
             settings: settings.clone(),
             detector_device: device,
             caps: Default::default(),
-            backfill: blurcue_engine::pipeline::backfill::BackfillOptions::default(),
+            backfill: settings.backfill.options(),
         };
         println!(
             "→ {} → {} (tracker {})",

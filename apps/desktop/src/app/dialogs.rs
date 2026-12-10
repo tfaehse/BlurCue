@@ -95,7 +95,6 @@ impl BlurCueApp {
                     blurcue_domain::FrameIndex(anchor),
                     rect,
                     request,
-                    false,
                 ) {
                     Ok(job) => {
                         self.propagate.open = false;
@@ -350,7 +349,7 @@ impl BlurCueApp {
             match rx.try_recv() {
                 Ok(Ok(report)) => {
                     if let Some(draft) = self.settings_page.draft.as_mut() {
-                        draft.detector.max_batch_size = report.recommended.clamp(1, 64);
+                        draft.engine.detector.max_batch_size = report.recommended.clamp(1, 64);
                     }
                     self.settings_page.batch_probe_running = false;
                     self.settings_page.batch_probe_note = Some(report.detail);
@@ -396,7 +395,7 @@ impl BlurCueApp {
                         self.refresh_capabilities();
                         // Editor defaults take effect for THIS session too
                         // (the tool-rail toggles stay live overrides).
-                        self.auto_snap = settings.editor.snap_new_boxes;
+                        self.auto_snap = settings.preferences.snap_new_boxes;
                         // The appearance choice was previewing live; the
                         // save makes it durable (Cancel/Escape would have
                         // restored the original instead).
@@ -655,20 +654,20 @@ impl BlurCueApp {
                 ui.add(egui::Label::new(tokens::mono_muted(
                     format!(
                         "Effect {} · blur {} px · pixelate {} px · CRF {}",
-                        s.render.effect.as_str(),
-                        s.render.blur_radius_px,
-                        s.render.pixelate_block_px,
-                        s.export.video_crf
+                        s.engine.render.effect.as_str(),
+                        s.engine.render.blur_radius_px,
+                        s.engine.render.pixelate_block_px,
+                        s.engine.export.video_crf
                     ),
                     &p,
                 )));
                 ui.add(egui::Label::new(tokens::mono_muted(
                     format!(
                         "Classes {} · high {:.2} · low {:.2} · margin {:.2}",
-                        s.detector.selected_classes.join(","),
-                        s.detector.high_score_threshold,
-                        s.detector.low_score_threshold,
-                        s.detector.box_margin
+                        s.engine.detector.selected_classes.join(","),
+                        s.engine.detector.high_score_threshold,
+                        s.engine.detector.low_score_threshold,
+                        s.engine.detector.box_margin
                     ),
                     &p,
                 )));
@@ -755,7 +754,7 @@ impl BlurCueApp {
         let cx = ExportContext {
             project: self.project.as_ref(),
             source_video,
-            settings: &self.model_settings,
+            settings: &self.model_settings.engine,
             stale: &self.stale,
             retrack_in_flight: !self.updating_spans.is_empty(),
             geometry_summary: &geometry_summary,

@@ -729,16 +729,16 @@ impl BlurCueApp {
         self.push_dialog(OwnedDialog::Export, self.ctx_focus());
         self.export_dialog.mode = Some(default_mode);
         self.export_dialog.output_video = default_output.display().to_string();
-        self.export_dialog.also_save_project = settings.export.also_save_project;
+        self.export_dialog.also_save_project = settings.engine.export.also_save_project;
         self.export_dialog.project_output = String::new();
-        self.export_dialog.effect = settings.render.effect;
-        self.export_dialog.blur_radius_px = settings.render.blur_radius_px;
-        self.export_dialog.pixelate_block_px = settings.render.pixelate_block_px;
-        self.export_dialog.crf = settings.export.video_crf;
-        self.export_dialog.strip_audio = settings.export.strip_audio;
+        self.export_dialog.effect = settings.engine.render.effect;
+        self.export_dialog.blur_radius_px = settings.engine.render.blur_radius_px;
+        self.export_dialog.pixelate_block_px = settings.engine.render.pixelate_block_px;
+        self.export_dialog.crf = settings.engine.export.video_crf;
+        self.export_dialog.strip_audio = settings.engine.export.strip_audio;
         // The saved requested device is the export dialog's default (the
         // dialog keeps its own per-export override).
-        self.export_dialog.device = settings.device;
+        self.export_dialog.device = settings.preferences.device;
         self.export_dialog.receipt = None;
         self.export_dialog.error = None;
     }

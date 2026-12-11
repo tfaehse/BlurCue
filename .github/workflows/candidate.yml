@@ -159,6 +159,11 @@ jobs:
         run: |
           echo "vcpkg_installed=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" >> $env:GITHUB_OUTPUT
           echo "ort_cache=$env:LOCALAPPDATA\ort.pyke.io" >> $env:GITHUB_OUTPUT
+          if ((Get-Content Cargo.lock -Raw) -match '(?m)^name = "ort-sys"\r?\nversion = "([^"]+)"') {
+            echo "ort_sys_version=$($Matches[1])" >> $env:GITHUB_OUTPUT
+          } else {
+            throw "ort-sys version not found in Cargo.lock"
+          }
       - name: Cache FFmpeg (vcpkg, x64-windows)
         id: cache-vcpkg-ffmpeg
         uses: actions/cache@v5
@@ -181,7 +186,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ steps.win-paths.outputs.ort_cache }}
-          key: ort-pyke-windows-x64-${{ hashFiles('Cargo.lock') }}
+          key: ort-pyke-windows-x64-ort-sys-${{ steps.win-paths.outputs.ort_sys_version }}
       - name: Assemble pinned detector
         run: bash ./tools/ci/assemble_detector.sh
       # CUDA execution provider (Windows/Linux NVIDIA). The pyke prebuilt
@@ -189,8 +194,20 @@ jobs:
       # archive x86_64-pc-windows-msvc+cuda13,tensorrt,nvrtx,directml) is
       # built against CUDA 13 and dlopens onnxruntime_providers_cuda.dll at
       # runtime; absence of the GPU runtime keeps CPU box mode fully usable.
+      # If rust-cache restored a compiled ort-sys while the ort.pyke.io cache
+      # missed (or was evicted), clean ort-sys so its build.rs re-downloads
+      # the provider DLLs for staging below.
       - name: Build release (x64, CUDA EP)
-        run: cargo build --release -p blurcue-desktop --features cuda
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:LOCALAPPDATA "ort.pyke.io\dfbin\x86_64-pc-windows-msvc"
+          $hits = Get-ChildItem -Path $cache -Recurse -Filter "onnxruntime_providers_cuda.dll" -ErrorAction SilentlyContinue
+          if (-not $hits) {
+            Write-Host "ORT CUDA provider DLL absent from $cache; cleaning ort-sys so build.rs downloads it"
+            cargo clean --release -p ort-sys
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo build --release -p blurcue-desktop --features cuda
       # Stage the ONNX Runtime CUDA provider DLLs. The build script extracts
       # them to %LOCALAPPDATA%\ort.pyke.io\dfbin\x86_64-pc-windows-msvc\<sha>
       # (ort-sys src/internal/dirs.rs: cache_dir + "dfbin" + target + hash).
@@ -358,19 +375,37 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: candidate-linux
+      - name: Resolve ORT cache key
+        id: ort-key
+        run: |
+          ort_ver=$(awk '/^name = "ort-sys"$/ { getline; gsub(/^version = "|"/, ""); print; exit }' Cargo.lock)
+          if [ -z "$ort_ver" ]; then
+            echo "FATAL: ort-sys version not found in Cargo.lock" >&2
+            exit 1
+          fi
+          echo "ort_sys_version=${ort_ver}" >> "$GITHUB_OUTPUT"
       - name: Cache ONNX Runtime prebuilt binaries (ort.pyke.io)
         uses: actions/cache@v5
         with:
           path: ~/.cache/ort.pyke.io
-          key: ort-pyke-linux-x86_64-${{ hashFiles('Cargo.lock') }}
+          key: ort-pyke-linux-x86_64-ort-sys-${{ steps.ort-key.outputs.ort_sys_version }}
       - name: Assemble pinned detector
         run: ./tools/ci/assemble_detector.sh
       # CUDA execution provider (NVIDIA). The pyke prebuilt onnxruntime for
       # x86_64-unknown-linux-gnu (ort-sys 2.0.0-rc.15, ONNX Runtime 1.31.0) is
       # built against CUDA 13; libonnxruntime_providers_cuda.so is dlopened at
       # runtime and its absence keeps CPU box mode fully usable.
+      # If rust-cache restored a compiled ort-sys while the ort.pyke.io cache
+      # missed (or was evicted), clean ort-sys so its build.rs re-downloads
+      # the provider libraries for staging below.
       - name: Build release (x86-64, CUDA EP)
-        run: cargo build --release -p blurcue-desktop --features cuda
+        run: |
+          cache="$HOME/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu"
+          if [ -z "$(find "$cache" -name 'libonnxruntime_providers_cuda.so' 2>/dev/null | head -1)" ]; then
+            echo "ORT CUDA provider library absent from $cache; cleaning ort-sys so build.rs downloads it"
+            cargo clean --release -p ort-sys
+          fi
+          cargo build --release -p blurcue-desktop --features cuda
       # Stage the ONNX Runtime CUDA provider shared libraries. The build
       # script extracts them to ~/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/<sha>
       # (ort-sys src/internal/dirs.rs: cache_dir + "dfbin" + target + hash).

@@ -26,7 +26,7 @@ use preprocess::{
 };
 
 /// The qualified pack revision (see `models/segmentation/pack.toml`).
-pub const SEGMENTATION_PACK_REVISION: &str = "efficientvit-sam-l0-onnx-v1";
+pub const SEGMENTATION_PACK_REVISION: &str = "efficientvit-sam-l0-onnx-v2";
 
 /// Caller-supplied cache key. The engine derives it from the media identity,
 /// the displayed frame index and the orientation/geometry actually shown, so

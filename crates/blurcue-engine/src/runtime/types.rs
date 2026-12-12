@@ -372,7 +372,8 @@ impl CapabilitiesUi {
                 unavailable_reason: Some("capability report pending".into()),
                 pack_sha256: None,
                 pack_revision: None,
-                qualified_revision: "efficientvit-sam-l0-onnx-v1".into(),
+                qualified_revision: blurcue_inference::segmentation::SEGMENTATION_PACK_REVISION
+                    .into(),
             },
             platform_os: std::env::consts::OS.into(),
             platform_arch: std::env::consts::ARCH.into(),

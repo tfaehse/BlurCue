@@ -417,7 +417,7 @@ impl PackKind {
         match self {
             PackKind::Tracking => "uetrack-s-rgb-onnx-v1",
             PackKind::TrackingBase => "uetrack-b-rgb-onnx-v1",
-            PackKind::Segmentation => "efficientvit-sam-l0-onnx-v1",
+            PackKind::Segmentation => blurcue_inference::segmentation::SEGMENTATION_PACK_REVISION,
         }
     }
 

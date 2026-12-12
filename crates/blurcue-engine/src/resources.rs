@@ -1,10 +1,10 @@
 //! Resource resolution for the installed application (engine-owned so every
 //! consumer — desktop, CLI, selfcheck — agrees).
 //!
-//! Assets (bundled detector, canonical config) resolve from the installed
-//! location first — never from a development checkout — with CWD fallbacks
-//! for development runs. The working directory may be anywhere; installed
-//! smokes rely on that.
+//! The installed app bundles no detector: it resolves from the user
+//! directory (download or verified import), with the development checkout's
+//! `models/detection*` as the only fallback for development runs. The
+//! working directory may be anywhere; installed smokes rely on that.
 //!
 //! Per-user state (installed model packs, staging, settings) lives under a
 //! [`UserDirs`] root. Production entry points use [`UserDirs::from_os`]
@@ -72,31 +72,12 @@ fn inference_err(context: &'static str) -> impl FnOnce(InferenceError) -> Resour
     move |source| ResourceError::Inference { context, source }
 }
 
-/// Executable directory (`.app/Contents/MacOS`, `C:\...\BlurCue`,
-/// `AppDir/usr/bin`).
-fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()?
-        .parent()
-        .map(Path::to_path_buf)
-}
-
-/// Resource root candidates in priority order:
-/// 1. macOS bundle: `<exe>/../Resources`
-/// 2. Linux/Windows layout: `<exe>/../share/blurcue` (AppImage/desktop)
-/// 3. Windows install dir: `<exe>/resources`
-/// 4. Development checkout: CWD, then each parent up to the repo root
-///    (test binaries and nested cargo invocations run from crate dirs)
-pub fn resource_roots() -> Vec<PathBuf> {
+/// Development checkout roots in priority order: the CWD, then each parent
+/// up to the repo root (test binaries and nested cargo invocations run from
+/// crate dirs). Installed layouts are not searched: no installer bundles a
+/// detector.
+pub fn checkout_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(dir) = exe_dir() {
-        if let Some(parent) = dir.parent() {
-            out.push(parent.join("Resources")); // macOS .app
-            out.push(parent.join("share/blurcue")); // Linux AppDir layout
-            out.push(parent.join("resources")); // Windows installer layout
-        }
-        out.push(dir.join("resources"));
-    }
     if let Ok(cwd) = std::env::current_dir() {
         out.push(cwd.clone());
         // Walk up while a plausible repo root exists (marker: .git or Cargo.toml).
@@ -113,9 +94,9 @@ pub fn resource_roots() -> Vec<PathBuf> {
     out
 }
 
-/// Find `relative` under any resource root; first hit wins.
-pub fn find_resource(relative: &str) -> Option<PathBuf> {
-    resource_roots()
+/// Find `relative` under any checkout root; first hit wins.
+fn find_in_checkout(relative: &str) -> Option<PathBuf> {
+    checkout_roots()
         .into_iter()
         .map(|root| root.join(relative))
         .find(|p| p.is_file())
@@ -239,7 +220,7 @@ impl UserDirs {
     /// files so the pair can never mix sources:
     /// 1. the USER-INSTALLED detector (download or verified import),
     ///    preferring Large 704 -> Medium 576 -> Nano 384 for `Auto`,
-    /// 2. development/resource-root layout: `<resource root>/models/detection/…`.
+    /// 2. the development checkout: `<checkout>/models/detection*/…`.
     pub fn resolve_detector_for_choice(
         &self,
         choice: crate::settings::DetectorVariantChoice,
@@ -250,24 +231,24 @@ impl UserDirs {
             DetectorVariantChoice::Auto => self.installed_detector().or_else(|| {
                 DETECTOR_SUBDIRS
                     .into_iter()
-                    .find_map(resource_detector_in_subdir)
+                    .find_map(checkout_detector_in_subdir)
             }),
             DetectorVariantChoice::Large => installed("models/detection")
-                .or_else(|| resource_detector_in_subdir("models/detection")),
+                .or_else(|| checkout_detector_in_subdir("models/detection")),
             DetectorVariantChoice::Medium => installed("models/detection-medium")
                 .or_else(|| {
                     installed("models/detection")
                         .filter(|(_, m)| detector_manifest_size(m) == Some(576))
                 })
-                .or_else(|| resource_detector_in_subdir("models/detection-medium")),
+                .or_else(|| checkout_detector_in_subdir("models/detection-medium")),
             DetectorVariantChoice::Nano => installed("models/detection-nano")
                 .or_else(|| {
                     installed("models/detection")
                         .filter(|(_, m)| detector_manifest_size(m) == Some(384))
                 })
-                .or_else(|| resource_detector_in_subdir("models/detection-nano"))
+                .or_else(|| checkout_detector_in_subdir("models/detection-nano"))
                 .or_else(|| {
-                    resource_detector_in_subdir("models/detection")
+                    checkout_detector_in_subdir("models/detection")
                         .filter(|(_, m)| detector_manifest_size(m) == Some(384))
                 }),
         }
@@ -349,7 +330,7 @@ pub fn user_data_dir() -> PathBuf {
     os_user_data_dir()
 }
 
-/// Detector pair from the OS user directory or the resource roots
+/// Detector pair from the OS user directory or the development checkout
 /// (see [`UserDirs::resolve_detector_for_choice`]).
 pub fn resolve_detector() -> Option<(PathBuf, PathBuf)> {
     UserDirs::from_os().resolve_detector()
@@ -367,25 +348,15 @@ fn detector_manifest_size(manifest_path: &Path) -> Option<i64> {
     m.io.input_shape.get(2).copied()
 }
 
-fn resource_detector_in_subdir(subdir: &str) -> Option<(PathBuf, PathBuf)> {
+fn checkout_detector_in_subdir(subdir: &str) -> Option<(PathBuf, PathBuf)> {
     let rel = format!("{subdir}/manifest.toml");
-    let manifest = find_resource(&rel)?;
+    let manifest = find_in_checkout(&rel)?;
     let m = blurcue_inference::DetectorManifest::load(&manifest).ok()?;
     let model = manifest.parent()?.join(&m.model.file);
     if model.is_file() {
         return Some((model, manifest));
     }
     None
-}
-
-/// Detector model path (the pair's model half).
-pub fn bundled_detector_model() -> Option<PathBuf> {
-    resolve_detector().map(|(model, _)| model)
-}
-
-/// Detector manifest path (the pair's manifest half).
-pub fn bundled_detector_manifest() -> Option<PathBuf> {
-    resolve_detector().map(|(_, manifest)| manifest)
 }
 
 /// Optional model pack kinds and their install locations. Weights live in
@@ -635,8 +606,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roots_never_empty() {
-        assert!(!resource_roots().is_empty());
+    fn checkout_roots_never_empty() {
+        assert!(!checkout_roots().is_empty());
     }
 
     #[test]

@@ -505,17 +505,18 @@ mod tests {
                 JobEnd::Outcome(Out::Done(0))
             },
         );
-        // Wait for the body's stores to become visible as one sample.
+        // Wait until both stores are visible. A poll can land between them
+        // and sample total=4, done=0, so wait for the full sample rather
+        // than the first one that has a total.
         let deadline = Instant::now() + Duration::from_secs(10);
         let sample = loop {
             assert!(Instant::now() < deadline);
             if let Some(Ev::Progress(_, s)) = reg.poll(job) {
-                if s.total == Some(4) {
+                if s.total == Some(4) && s.completed == 1 {
                     break s;
                 }
             }
         };
-        assert_eq!(sample.completed, 1);
         assert_eq!(sample.stage.as_deref(), Some("Stage"));
         assert_eq!(reg.poll(job), None, "unchanged sample is not repeated");
         go_tx.send(()).unwrap();

@@ -15,7 +15,7 @@ use blurcue_inference::detector::FrameDetector;
 #[derive(Debug)]
 pub struct SelfcheckRequest {
     pub fixture: std::path::PathBuf,
-    /// Explicit model override (None = resolve from `user_dirs` / bundled resources).
+    /// Explicit model override (None = resolve from `user_dirs` / the development checkout).
     pub model: Option<std::path::PathBuf>,
     pub manifest: Option<std::path::PathBuf>,
     /// Per-user model root (`UserDirs::from_os()` in the app; a temp root in tests).
@@ -30,8 +30,8 @@ pub struct SelfcheckReceipt {
     pub platform: String,
     pub provider: String,
     pub model_sha256: String,
-    /// "installed" when a detector (user-installed, bundled legacy copy or
-    /// development checkout) was loaded and exercised; "absent" when the
+    /// "installed" when a detector (user-installed or development
+    /// checkout) was loaded and exercised; "absent" when the
     /// install is detector-less (downloadable in-app) — media + compositor
     /// checks still ran, and absent is NOT a failure for the lean app.
     pub detector_state: String,

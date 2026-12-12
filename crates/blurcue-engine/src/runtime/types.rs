@@ -337,8 +337,8 @@ pub struct CapabilitiesUi {
     pub actual_provider: String,
     pub accelerated: bool,
     pub model_sha256: String,
-    /// A verified detector is loaded (user-installed download/import, a
-    /// legacy bundled copy, or the development checkout). The lean install
+    /// A verified detector is loaded (user-installed download/import or the
+    /// development checkout). The lean install
     /// starts WITHOUT one; absence is a supported, explicitly surfaced state.
     pub detector_available: bool,
     /// UETrack-S visual recovery/propagation pack.

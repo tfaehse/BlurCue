@@ -102,7 +102,7 @@ pub(crate) fn staging_path_for(project_path: &Path) -> PathBuf {
 }
 
 /// Run auto-annotate into a staged copy of the open document (production
-/// factory: bundled detector, batch-one views merged per frame, one ByteTrack
+/// factory: resolved detector, batch-one views merged per frame, one ByteTrack
 /// tick, no rendering).
 pub fn run_auto_annotate_staged(
     opts: StagedAnalysisOptions,

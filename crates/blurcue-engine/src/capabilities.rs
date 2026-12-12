@@ -15,7 +15,7 @@ pub struct DetectorCapability {
     /// SHA-256 of the active detector artifact.
     pub model_sha256: String,
     /// True when a VERIFIED detector resolves (user-installed download or
-    /// import, a legacy bundled copy, or the development checkout). The
+    /// import, or the development checkout). The
     /// lean installed app starts false; absence is a supported state and
     /// the UI offers the signed-catalog download.
     pub available: bool,
@@ -212,7 +212,7 @@ pub enum PreviewKind {
 }
 
 /// Produce the process capability report: probes available execution
-/// providers through the inference layer, verifies the bundled detector
+/// providers through the inference layer, verifies the resolved detector
 /// digest (cached), and reports optional pack availability from the managed
 /// user-directory installs. Cheap after the first call.
 /// Cached detector digest entry: resolved model path -> change stamp, digest.

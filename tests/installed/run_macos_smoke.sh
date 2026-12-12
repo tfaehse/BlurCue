@@ -34,7 +34,7 @@ assert r.get("platform") == "macos-arm64", r
 # and the detector state must be reported explicitly. A detector-less
 # install (detector_state "absent", empty model_sha256) is a PASS for the
 # lean app — media + compositor are verified without it; when a detector
-# IS present (user-installed, legacy bundle, dev checkout), its digest is
+# IS present (user-installed or dev checkout), its digest is
 # recorded.
 assert r.get("catalog_verified") is True, r
 assert r.get("detector_state") in ("installed", "absent"), r

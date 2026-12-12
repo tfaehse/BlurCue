@@ -334,7 +334,7 @@ mod in_app_flow {
     #[test]
     fn open_video_then_run_analysis_from_the_app_surface() {
         // The analysis resolves its detector model from the OS user dir /
-        // resource roots; no test redirects process-global state anymore.
+        // development checkout; no test redirects process-global state anymore.
         let work = workdir("flow");
         let project = work.join("my-video.blurcue");
 

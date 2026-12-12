@@ -453,6 +453,7 @@ fn execute_tracked(
     footprint.resolve(tx)?;
     let effects = execute(tx, forward, rev)?;
     footprint.resolve(tx)?;
+    footprint.settle();
     Ok(effects)
 }
 
@@ -1515,6 +1516,68 @@ mod tests {
         assert_eq!(logical(&state(doc)), logical(&base), "one undo removes all");
         doc.redo(doc.head_revision().unwrap()).unwrap();
         assert_eq!(logical(&state(doc)), logical(&after), "redo restores all");
+    }
+
+    /// "Refine all boxes to masks" commits thousands of masks as one grouped
+    /// edit. The commit must scale linearly: footprint ids resolve once per
+    /// part, not once per part for every id collected so far.
+    #[test]
+    fn grouped_commit_of_thousands_of_masks_is_linear() {
+        const FRAMES: u32 = 3000;
+        let dir = std::env::temp_dir().join(format!("blurcue-edits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grouped-many.blurcue");
+        let _ = std::fs::remove_file(&path);
+        let mut doc = ProjectDocument::create(&path, binding(), &ClassMap::application()).unwrap();
+        for i in 0..FRAMES {
+            doc.ingest_frame(IngestFrame {
+                key: key(i),
+                time: MediaTime::new(i64::from(i), Rational::new(1, 30)),
+                detections: vec![IngestDetection {
+                    session_track: 1,
+                    class: ClassId(1),
+                    rect: rect(0.1, 0.1, 0.2, 0.2),
+                    origin: ObservationOrigin::Detection,
+                    score: Some(0.9),
+                    anchor: None,
+                }],
+                track_events: if i == 0 {
+                    vec![crate::document::TrackEvent::SessionFirstSeen {
+                        session_track: 1,
+                        class: ClassId(1),
+                        origin: TrackOrigin::Detection,
+                    }]
+                } else {
+                    vec![]
+                },
+            })
+            .unwrap();
+        }
+        let head = doc.head_revision().unwrap();
+        let cmds: Vec<EditCommand> = (0..FRAMES)
+            .map(|i| EditCommand::AcceptMask {
+                track: TrackId(1),
+                frame: key(i),
+                mask: test_mask(),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let outcome = doc.apply_edits_grouped(cmds, head).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.revision, RevisionId(head.0 + 1));
+        assert_eq!(outcome.footprint.tracks, vec![TrackId(1)]);
+        assert_eq!(state(&doc).masks.len(), FRAMES as usize);
+        // Quadratic resolution took tens of seconds here; linear is well
+        // under one. Generous bound for slow CI machines.
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "grouped commit of {FRAMES} masks took {elapsed:?}"
+        );
+
+        doc.undo(doc.head_revision().unwrap()).unwrap();
+        assert!(state(&doc).masks.is_empty(), "one undo removes every mask");
+        drop(doc);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Edit-log rows written before schema v2 carry mask bytes inline and

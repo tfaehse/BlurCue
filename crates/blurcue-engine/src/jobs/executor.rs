@@ -235,6 +235,8 @@ impl<E: JobEvent> JobRegistry<E> {
         let thread = std::thread::Builder::new()
             .name(format!("blurcue-job-{name}"))
             .spawn(move || {
+                // Foreground speed while the person works in another window.
+                let _activity = crate::power::JobActivity::begin(&format!("BlurCue {label}"));
                 let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&ctx)));
                 let outcome = match end {
                     Ok(JobEnd::Outcome(outcome)) => outcome,

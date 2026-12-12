@@ -1,6 +1,6 @@
 {
   "catalog_version": 1,
-  "created": "2026-12-06T19:49:26+00:00",
+  "created": "2026-12-12T09:13:28+00:00",
   "min_app_version": "0.1.0",
   "packs": [
     {
@@ -216,28 +216,34 @@
     {
       "files": [
         {
-          "bytes": 2975,
+          "bytes": 3496,
           "path": "pack/pack.toml",
-          "sha256": "29e641e3c7887c4dfdf5b71a420fa9917f72d3321a80bc38cd7c34583d4d1576",
-          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/2e0440c7afc0b313a00da6a503e10044d24d6447/pack/pack.toml"
+          "sha256": "150a26402735d912f6cd6a32bee9941312e035a23f1ad8c705d4b09e3f3363ea",
+          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/11c9a6e165036af66d39a6ef8ddef61f4c6e2ef2/pack/pack.toml"
         },
         {
-          "bytes": 123112917,
+          "bytes": 123116612,
           "path": "pack/l0_encoder.onnx",
-          "sha256": "7a37ebd16e65c31253416e33897e7e6b07699127765d538e99ecbfaa3ad1e727",
-          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/2e0440c7afc0b313a00da6a503e10044d24d6447/pack/l0_encoder.onnx"
+          "sha256": "ab26cced3a58aa6836ad70453268aa270698d228bbfff84bff806db3ae8a4378",
+          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/11c9a6e165036af66d39a6ef8ddef61f4c6e2ef2/pack/l0_encoder.onnx"
         },
         {
           "bytes": 16470362,
           "path": "pack/l0_decoder.onnx",
           "sha256": "053e72c5703736a8a8a92482c9990c4a26dde9dcb7ff26b05843cf0bc433f42f",
-          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/2e0440c7afc0b313a00da6a503e10044d24d6447/pack/l0_decoder.onnx"
+          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/11c9a6e165036af66d39a6ef8ddef61f4c6e2ef2/pack/l0_decoder.onnx"
         },
         {
           "bytes": 11341,
           "path": "pack/LICENSE",
           "sha256": "3c3976a8a7a11c899b2dcdf71cb61198cb302e9542cd99cdad5f1d5d0afe3803",
-          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/2e0440c7afc0b313a00da6a503e10044d24d6447/pack/LICENSE"
+          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/11c9a6e165036af66d39a6ef8ddef61f4c6e2ef2/pack/LICENSE"
+        },
+        {
+          "bytes": 820,
+          "path": "pack/NOTICE.txt",
+          "sha256": "67f433f0b1f79af2ea3c57c61569a489cb99b4bd5715765eaff87f722085ee5c",
+          "url": "https://huggingface.co/BlurCue/efficientvit-sam-l0-onnx/resolve/11c9a6e165036af66d39a6ef8ddef61f4c6e2ef2/pack/NOTICE.txt"
         }
       ],
       "format": "pack",
@@ -248,17 +254,17 @@
       "license_file": "pack/LICENSE",
       "manifest_file": "pack.toml",
       "min_app_version": "0.1.0",
-      "notice_file": "",
+      "notice_file": "pack/NOTICE.txt",
       "publisher": "BlurCue",
       "repo": "BlurCue/efficientvit-sam-l0-onnx",
-      "revision": "2e0440c7afc0b313a00da6a503e10044d24d6447",
+      "revision": "11c9a6e165036af66d39a6ef8ddef61f4c6e2ef2",
       "title": "Mask Refinement (EfficientViT-SAM-L0, BlurCue)",
-      "total_bytes": 139597595
+      "total_bytes": 139602631
     }
   ],
   "publisher": "BlurCue",
   "signature": {
     "algorithm": "ed25519",
-    "value": "ad4efb42c5515c78e23432fa86d02d1aed49f9f19c5c83344188310d8b6299971a4a20374507baf332225c06f0bc5f93e2acf1b70be07b4ebf0512b0ce9b040c"
+    "value": "e84a1a94b26b84434e386df355d14d9fd45c0ba1369763eccfde7134465193cf94bc65b0ae268c4cd10bfe4eb014d876e4431bf2f9e7bc94a26d2b5d49112403"
   }
 }

@@ -123,6 +123,18 @@ fn pack_capability_for(dir: Option<&std::path::Path>, qualified_revision: &str) 
     }
 
     let capability = match verify_pack_dir(dir) {
+        // A verified pack from an older qualification (e.g. after an app
+        // update) is not usable: the session would refuse it at open time.
+        // Report it as absent so the UI offers the regular download.
+        Ok((revision, ..)) if revision != qualified_revision => PackCapability {
+            available: false,
+            unavailable_reason: Some(format!(
+                "installed pack {revision} is outdated; download {qualified_revision}"
+            )),
+            pack_sha256: None,
+            pack_revision: Some(revision),
+            qualified_revision: qualified_revision.into(),
+        },
         Ok((revision, sha, _files, _bytes)) => PackCapability {
             available: true,
             unavailable_reason: None,
@@ -351,15 +363,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         write_pack(&dir, false);
 
-        let first = pack_capability_for(Some(&dir), "q");
+        let first = pack_capability_for(Some(&dir), "uetrack-s-rgb-onnx-v1");
         assert!(first.available);
-        let second = pack_capability_for(Some(&dir), "q");
+        let second = pack_capability_for(Some(&dir), "uetrack-s-rgb-onnx-v1");
         assert_eq!(first, second, "unchanged stamp must serve the cache");
 
         // Rewrite pack.toml (different stamp): the cache must recompute and
         // now report the corrupt digest.
         write_pack(&dir, true);
-        let third = pack_capability_for(Some(&dir), "q");
+        let third = pack_capability_for(Some(&dir), "uetrack-s-rgb-onnx-v1");
         assert!(
             !third.available,
             "changed pack.toml must invalidate the cache"
@@ -370,6 +382,28 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("digest")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outdated_pack_revision_is_unavailable() {
+        let dir = std::env::temp_dir().join(format!("blurcue-cap-outdated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_pack(&dir, false);
+
+        let cap = pack_capability_for(Some(&dir), "uetrack-s-rgb-onnx-v2");
+        assert!(
+            !cap.available,
+            "a verified but older pack must not be offered"
+        );
+        assert_eq!(cap.pack_revision.as_deref(), Some("uetrack-s-rgb-onnx-v1"));
+        assert!(
+            cap.unavailable_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("outdated")
         );
 
         let _ = std::fs::remove_dir_all(&dir);

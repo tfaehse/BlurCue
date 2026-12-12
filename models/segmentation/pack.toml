@@ -14,12 +14,12 @@
 # pack whose files do not match the declared byte counts and SHA-256 digests
 # exactly, or that carries undeclared files.
 
-revision = "efficientvit-sam-l0-onnx-v1"
+revision = "efficientvit-sam-l0-onnx-v2"
 
 [[files]]
 name = "l0_encoder.onnx"
-sha256 = "7a37ebd16e65c31253416e33897e7e6b07699127765d538e99ecbfaa3ad1e727"
-bytes = 123112917
+sha256 = "ab26cced3a58aa6836ad70453268aa270698d228bbfff84bff806db3ae8a4378"
+bytes = 123116612
 kind = "file"
 
 [[files]]
@@ -34,6 +34,13 @@ kind = "file"
 name = "LICENSE"
 sha256 = "3c3976a8a7a11c899b2dcdf71cb61198cb302e9542cd99cdad5f1d5d0afe3803"
 bytes = 11341
+kind = "file"
+
+[[files]]
+# What BlurCue changed (Apache-2.0 section 4(b)); see `modifications`.
+name = "NOTICE.txt"
+sha256 = "67f433f0b1f79af2ea3c57c61569a489cb99b4bd5715765eaff87f722085ee5c"
+bytes = 820
 kind = "file"
 
 # Frame embedding once, box-prompted masks many times per embedded frame.
@@ -53,8 +60,8 @@ artifact_revision = "b6151036baca14445eeec84fe854ff862a1a407c"
 artifact_paths = ["onnx/l0_encoder.onnx", "onnx/l0_decoder.onnx"]
 upstream_license = "Apache-2.0 (model repo metadata and source LICENSE)"
 attribution = "EfficientViT-SAM: Accelerated Segment Anything Model Without Performance Loss (arXiv:2402.05008); MIT-HAN-Lab"
-modifications = "none: the publisher's ONNX artifacts are used byte-exact; preprocessing (aspect resize to 512, ImageNet-family mean/std, zero pad bottom-right), the 1024-long-side prompt convention, thresholding and mask restoration run in Rust"
-graph_audit = "encoder 834 nodes / decoder 1103 nodes, standard ai.onnx opset 17 only; no local functions, no custom domains, no string payloads"
+modifications = "l0_decoder.onnx byte-exact. l0_encoder.onnx: the neck's bicubic Resize nodes (16->64, 32->64; half_pixel, a=-0.75, edge clamp) are rewritten as an exact replicate-pad + fixed 5x5 Conv + DepthToSpace equivalent and the 64->64 identity resize is removed, so the encoder runs as one CoreML partition (tools/model-export/rewrite_sam_encoder_resize.py; CPU parity max |diff| ~1e-6). Weights and graph interface unchanged. Preprocessing (aspect resize to 512, ImageNet-family mean/std, zero pad bottom-right), the 1024-long-side prompt convention, thresholding and mask restoration run in Rust"
+graph_audit = "encoder 830 nodes / decoder 1103 nodes, standard ai.onnx opset 17 only; no local functions, no custom domains, no string payloads"
 packaged_by = "BlurCue model download / verified import"
 digest_policy = "sha256 per file; no dir entries in this pack"
 runtime = "ONNX Runtime via the ort crate; identical graph bytes on all platforms (CPU EP base; CUDA EP on Windows/Linux; CoreML EP on Apple silicon where qualified)"

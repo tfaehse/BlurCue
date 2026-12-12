@@ -179,7 +179,7 @@ fn encoder_decoder_parity_when_graphs_available() {
     std::fs::write(
         stage.join("pack.toml"),
         format!(
-            "revision = \"efficientvit-sam-l0-onnx-v1\"\n\
+            "revision = \"efficientvit-sam-l0-onnx-v2\"\n\
              [[files]]\nname = \"l0_encoder.onnx\"\nsha256 = \"{enc_digest}\"\nbytes = {enc_bytes}\n\
              [[files]]\nname = \"l0_decoder.onnx\"\nsha256 = \"{dec_digest}\"\nbytes = {dec_bytes}\n\
              [graph_interfaces]\ninputs = 3\n"
@@ -318,7 +318,7 @@ fn latency_mac_cpu_mask_probe() {
     std::fs::write(
         stage.join("pack.toml"),
         format!(
-            "revision = \"efficientvit-sam-l0-onnx-v1\"\n[[files]]\nname = \"l0_encoder.onnx\"\nsha256 = \"{enc_digest}\"\nbytes = {enc_bytes}\n[[files]]\nname = \"l0_decoder.onnx\"\nsha256 = \"{dec_digest}\"\nbytes = {dec_bytes}\n[graph_interfaces]\ninputs = 3\n"
+            "revision = \"efficientvit-sam-l0-onnx-v2\"\n[[files]]\nname = \"l0_encoder.onnx\"\nsha256 = \"{enc_digest}\"\nbytes = {enc_bytes}\n[[files]]\nname = \"l0_decoder.onnx\"\nsha256 = \"{dec_digest}\"\nbytes = {dec_bytes}\n[graph_interfaces]\ninputs = 3\n"
         ),
     )
     .unwrap();
@@ -386,7 +386,7 @@ fn two_boxes_on_one_frame_share_one_embedding() {
     std::fs::write(
         stage.join("pack.toml"),
         format!(
-            "revision = \"efficientvit-sam-l0-onnx-v1\"\n[[files]]\nname = \"l0_encoder.onnx\"\nsha256 = \"{enc_digest}\"\nbytes = {enc_bytes}\n[[files]]\nname = \"l0_decoder.onnx\"\nsha256 = \"{dec_digest}\"\nbytes = {dec_bytes}\n[graph_interfaces]\ninputs = 3\n"
+            "revision = \"efficientvit-sam-l0-onnx-v2\"\n[[files]]\nname = \"l0_encoder.onnx\"\nsha256 = \"{enc_digest}\"\nbytes = {enc_bytes}\n[[files]]\nname = \"l0_decoder.onnx\"\nsha256 = \"{dec_digest}\"\nbytes = {dec_bytes}\n[graph_interfaces]\ninputs = 3\n"
         ),
     )
     .unwrap();
@@ -479,7 +479,7 @@ fn cuda_placement_for_the_real_graphs() {
     std::fs::write(
         stage.join("pack.toml"),
         format!(
-            "revision = \"efficientvit-sam-l0-onnx-v1\"\n[[files]]\nname = \"l0_encoder.onnx\"\nsha256 = \"{enc_digest}\"\nbytes = {enc_bytes}\n[[files]]\nname = \"l0_decoder.onnx\"\nsha256 = \"{dec_digest}\"\nbytes = {dec_bytes}\n[graph_interfaces]\ninputs = 3\n"
+            "revision = \"efficientvit-sam-l0-onnx-v2\"\n[[files]]\nname = \"l0_encoder.onnx\"\nsha256 = \"{enc_digest}\"\nbytes = {enc_bytes}\n[[files]]\nname = \"l0_decoder.onnx\"\nsha256 = \"{dec_digest}\"\nbytes = {dec_bytes}\n[graph_interfaces]\ninputs = 3\n"
         ),
     )
     .unwrap();

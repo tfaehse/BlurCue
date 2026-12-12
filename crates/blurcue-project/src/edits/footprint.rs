@@ -7,6 +7,11 @@
 //! pre- and post-edit state. Observation and suppression ids that a command
 //! names without their track (mask commands, `RemoveSuppression`) are
 //! resolved against the document before and after execution.
+//!
+//! Ids are resolved only around the execution of the part that named them.
+//! A grouped edit feeds thousands of parts through one collector; re-resolving
+//! every earlier id at every later part made its commit quadratic. Later
+//! parts that move rows between tracks name both tracks themselves.
 
 use super::*;
 use blurcue_domain::EditFootprint;
@@ -16,8 +21,9 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(crate) struct FootprintCollector {
     tracks: BTreeSet<TrackId>,
-    observations: BTreeSet<i64>,
-    suppression_ids: BTreeSet<u64>,
+    /// Ids named by the part being executed, resolved before and after it.
+    pending_observations: BTreeSet<i64>,
+    pending_suppressions: BTreeSet<u64>,
     track_rows: bool,
     suppressions: bool,
     stale: bool,
@@ -33,10 +39,10 @@ impl FootprintCollector {
             StoredCommand::AddObservation { track, .. }
             | StoredCommand::SetObservationExtent { track, .. } => self.track(*track),
             StoredCommand::AcceptMask { mask } | StoredCommand::RestoreMaskRow { row: mask } => {
-                self.observations.insert(mask.obs_id);
+                self.pending_observations.insert(mask.obs_id);
             }
             StoredCommand::ClearMask { observation } => {
-                self.observations.insert(*observation);
+                self.pending_observations.insert(*observation);
             }
             StoredCommand::SuppressSpan { track, .. } => {
                 self.track(*track);
@@ -154,7 +160,7 @@ impl FootprintCollector {
                 self.stale = true;
             }
             EditCommand::RemoveSuppression { suppression } => {
-                self.suppression_ids.insert(*suppression);
+                self.pending_suppressions.insert(*suppression);
                 self.suppressions = true;
             }
         }
@@ -169,7 +175,7 @@ impl FootprintCollector {
         self.tracks.extend(observations.iter().map(|r| r.track));
         // A mask row restored onto an observation the command does not carry
         // names only the observation id.
-        self.observations.extend(
+        self.pending_observations.extend(
             masks
                 .iter()
                 .map(|m| m.obs_id)
@@ -177,21 +183,32 @@ impl FootprintCollector {
         );
     }
 
-    /// Resolve the observation and suppression ids collected so far to their
-    /// current tracks. Called before AND after execution: an id that exists
-    /// on only one side of the edit is still attributed.
+    /// Resolve the pending observation and suppression ids to their current
+    /// tracks. Called before AND after executing a part: an id that exists on
+    /// only one side of the edit is still attributed.
     pub(crate) fn resolve(&mut self, conn: &Connection) -> ProjectResult<()> {
-        for obs in &self.observations {
-            if let Some(row) = store::observation_row_by_id(conn, *obs)? {
-                self.tracks.insert(row.track);
+        if !self.pending_observations.is_empty() {
+            let mut stmt =
+                conn.prepare_cached("SELECT track_id FROM observations WHERE obs_id = ?1")?;
+            for obs in &self.pending_observations {
+                let track: Option<i64> = stmt.query_row(params![obs], |r| r.get(0)).optional()?;
+                if let Some(track) = track {
+                    self.tracks.insert(TrackId(track as u64));
+                }
             }
         }
-        for id in &self.suppression_ids {
+        for id in &self.pending_suppressions {
             if let Some(row) = store::suppression_row(conn, *id)? {
                 self.tracks.insert(row.track);
             }
         }
         Ok(())
+    }
+
+    /// The part has executed and its ids are resolved on both sides.
+    pub(crate) fn settle(&mut self) {
+        self.pending_observations.clear();
+        self.pending_suppressions.clear();
     }
 
     pub(crate) fn finish(self) -> EditFootprint {

@@ -37,3 +37,8 @@ ureq = { workspace = true }
 # statvfs for the pre-download disk-space gate.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
+
+# App Nap opt-out while jobs run (`power::JobActivity`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSProcessInfo", "NSString"] }

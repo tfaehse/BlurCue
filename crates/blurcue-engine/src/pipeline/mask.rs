@@ -555,7 +555,7 @@ mod tests {
             Orientation::Deg0,
             1920,
             1080,
-            "efficientvit-sam-l0-onnx-v1",
+            "efficientvit-sam-l0-onnx-v2",
             None,
         );
         // Same everything -> equal (deterministic).
@@ -565,7 +565,7 @@ mod tests {
             Orientation::Deg0,
             1920,
             1080,
-            "efficientvit-sam-l0-onnx-v1",
+            "efficientvit-sam-l0-onnx-v2",
             None,
         );
         assert_eq!(a, b);
@@ -576,7 +576,7 @@ mod tests {
             Orientation::Deg0,
             1920,
             1080,
-            "efficientvit-sam-l0-onnx-v1",
+            "efficientvit-sam-l0-onnx-v2",
             None,
         );
         let d = embedding_cache_key(
@@ -585,7 +585,7 @@ mod tests {
             Orientation::Deg90,
             1920,
             1080,
-            "efficientvit-sam-l0-onnx-v1",
+            "efficientvit-sam-l0-onnx-v2",
             None,
         );
         let e = embedding_cache_key(
@@ -594,7 +594,7 @@ mod tests {
             Orientation::Deg0,
             1920,
             1080,
-            "efficientvit-sam-l0-onnx-v1",
+            "efficientvit-sam-l0-onnx-v2",
             None,
         );
         // A different crop of the same frame is a different embedding.
@@ -604,7 +604,7 @@ mod tests {
             Orientation::Deg0,
             1920,
             1080,
-            "efficientvit-sam-l0-onnx-v1",
+            "efficientvit-sam-l0-onnx-v2",
             Some((100, 200, 256, 256)),
         );
         assert_ne!(a, c);

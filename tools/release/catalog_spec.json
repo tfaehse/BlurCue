@@ -109,7 +109,7 @@
       "id": "segmentation",
       "title": "Mask Refinement (EfficientViT-SAM-L0, BlurCue)",
       "repo": "BlurCue/efficientvit-sam-l0-onnx",
-      "revision": "2e0440c7afc0b313a00da6a503e10044d24d6447",
+      "revision": "11c9a6e165036af66d39a6ef8ddef61f4c6e2ef2",
       "format": "pack",
       "install_subdir": "segmentation-pack",
       "manifest_file": "pack.toml",
@@ -121,8 +121,10 @@
         "pack/pack.toml",
         "pack/l0_encoder.onnx",
         "pack/l0_decoder.onnx",
-        "pack/LICENSE"
-      ]
+        "pack/LICENSE",
+        "pack/NOTICE.txt"
+      ],
+      "notice_file": "pack/NOTICE.txt"
     }
   ]
 }

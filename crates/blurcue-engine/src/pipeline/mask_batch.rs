@@ -206,6 +206,7 @@ pub fn run_batch_mask_refinement_with<R: BatchBoxRefiner>(
     let source_path = binding.path.clone();
     let index_project = project_path.to_path_buf();
     let decoder = std::thread::spawn(move || {
+        crate::power::boost_current_thread();
         let mut reader = match SourceReader::open(&source_path) {
             Ok(r) => r,
             Err(e) => {

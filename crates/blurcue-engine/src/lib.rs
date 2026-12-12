@@ -14,6 +14,7 @@ pub mod jobs;
 pub mod media_index;
 pub mod overlay;
 pub mod pipeline;
+pub mod power;
 pub mod preview;
 pub mod resources;
 pub mod runtime;

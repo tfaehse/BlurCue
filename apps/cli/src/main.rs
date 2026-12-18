@@ -34,8 +34,8 @@ struct Args {
     /// `[preferences] device`).
     #[arg(long)]
     device: Option<String>,
-    /// Detector variant: auto (installed-best, Large 704 preferred), large,
-    /// medium or nano (default: the resolved settings).
+    /// Detector variant: auto (installed-best, Large 1280 -> Large 704 preferred),
+    /// large-1280, large, medium or nano (default: the resolved settings).
     #[arg(long)]
     detector: Option<String>,
     /// Tracker variant: auto (installed-best, Base preferred), base or
@@ -111,7 +111,7 @@ fn main() {
     if let Some(detector) = args.detector.as_deref() {
         settings.detector.variant = DetectorVariantChoice::parse(detector).unwrap_or_else(|| {
             fail(&format!(
-                "unknown detector: {detector} (expected auto|large|medium|nano)"
+                "unknown detector: {detector} (expected auto|large-1280|large|medium|nano)"
             ))
         });
     }

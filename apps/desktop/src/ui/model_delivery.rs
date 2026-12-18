@@ -150,11 +150,17 @@ pub fn detector_matches_catalog_pack(pack_id: &str, installed_sha256: &str) -> b
 }
 
 /// True when `installed_sha256` matches ANY detector pack in the embedded
-/// signed catalog (`detection`, `detection-medium`, `detection-nano`).
+/// signed catalog (`detection-large-1280`, `detection`, `detection-medium`,
+/// `detection-nano`).
 pub fn detector_matches_any_catalog(installed_sha256: &str) -> bool {
-    ["detection", "detection-medium", "detection-nano"]
-        .into_iter()
-        .any(|id| detector_matches_catalog_pack(id, installed_sha256))
+    [
+        "detection-large-1280",
+        "detection",
+        "detection-medium",
+        "detection-nano",
+    ]
+    .into_iter()
+    .any(|id| detector_matches_catalog_pack(id, installed_sha256))
 }
 
 /// Return the installed SHA-256 of a specific detector variant when it is
@@ -535,7 +541,12 @@ mod tests {
 
     #[test]
     fn request_metadata_comes_from_the_signed_catalog() {
-        for id in ["detection", "tracking", "segmentation"] {
+        for id in [
+            "detection-large-1280",
+            "detection",
+            "tracking",
+            "segmentation",
+        ] {
             let meta = catalog_pack_meta(id).expect("catalog pack");
             assert_eq!(meta.id, id);
             assert_eq!(meta.license, "Apache-2.0");

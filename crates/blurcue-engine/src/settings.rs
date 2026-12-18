@@ -88,7 +88,7 @@ pub struct DetectorSettings {
     pub merge_iou: f32,
     pub box_margin: f32,
     /// Which RF-DETR variant this job uses (`Auto` resolves at job start to
-    /// the installed-best detector: Large 704 -> Medium 576 -> Nano 384).
+    /// the installed-best detector: Large 1280 -> Large 704 -> Medium 576 -> Nano 384).
     pub variant: DetectorVariantChoice,
     /// Dynamic ROI-zoom refinement around low-confidence detections and small
     /// active tracks.
@@ -197,9 +197,12 @@ impl DetectorSettings {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DetectorVariantChoice {
-    /// Prefer RF-DETR Large 704; fall back to an installed Medium 576 or Nano 384.
+    /// Prefer the highest-detail installed detector (Large 1280 -> Large 704
+    /// -> Medium 576 -> Nano 384); downloads default to Large 704.
     #[default]
     Auto,
+    /// RF-DETR Large 1280 only (pack `"detection-large-1280"`, `models/detection-large-1280`).
+    Large1280,
     /// RF-DETR Large 704 only (pack `"detection"`, `models/detection`).
     Large,
     /// RF-DETR Medium 576 only (pack `"detection-medium"`, `models/detection-medium`).
@@ -212,6 +215,7 @@ impl DetectorVariantChoice {
     pub fn as_str(self) -> &'static str {
         match self {
             DetectorVariantChoice::Auto => "auto",
+            DetectorVariantChoice::Large1280 => "large-1280",
             DetectorVariantChoice::Large => "large",
             DetectorVariantChoice::Medium => "medium",
             DetectorVariantChoice::Nano => "nano",
@@ -221,6 +225,7 @@ impl DetectorVariantChoice {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(DetectorVariantChoice::Auto),
+            "large-1280" | "1280" => Some(DetectorVariantChoice::Large1280),
             "large" => Some(DetectorVariantChoice::Large),
             "medium" => Some(DetectorVariantChoice::Medium),
             "nano" => Some(DetectorVariantChoice::Nano),
@@ -230,6 +235,7 @@ impl DetectorVariantChoice {
 
     pub fn catalog_pack_id(self) -> &'static str {
         match self {
+            DetectorVariantChoice::Large1280 => "detection-large-1280",
             DetectorVariantChoice::Auto | DetectorVariantChoice::Large => "detection",
             DetectorVariantChoice::Medium => "detection-medium",
             DetectorVariantChoice::Nano => "detection-nano",
@@ -970,7 +976,7 @@ impl SettingsFile {
                 box_margin: d.box_margin,
                 variant: DetectorVariantChoice::parse(&d.variant).ok_or_else(|| {
                     config_err(format!(
-                        "unknown detector variant: {:?} (expected auto|large|medium|nano)",
+                        "unknown detector variant: {:?} (expected auto|large-1280|large|medium|nano)",
                         d.variant
                     ))
                 })?,
@@ -1453,6 +1459,22 @@ mod tests {
         let text = u.to_toml();
         assert!(text.contains("tile_overlap = 0.27\n"), "{text}");
         assert_eq!(UserSettings::parse(&text).unwrap(), u);
+
+        // Large 1280 parses from canonical and shorthand spellings and maps to its pack.
+        assert_eq!(
+            DetectorVariantChoice::parse("large-1280"),
+            Some(DetectorVariantChoice::Large1280)
+        );
+        assert_eq!(
+            DetectorVariantChoice::parse("1280"),
+            Some(DetectorVariantChoice::Large1280)
+        );
+        assert_eq!(DetectorVariantChoice::Large1280.as_str(), "large-1280");
+        assert_eq!(
+            DetectorVariantChoice::Large1280.catalog_pack_id(),
+            "detection-large-1280"
+        );
+        assert_eq!(DetectorVariantChoice::Auto.catalog_pack_id(), "detection");
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

@@ -102,9 +102,13 @@ fn find_in_checkout(relative: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Default per-user detector install directory (`models/detection`, Large 704).
+const DEFAULT_DETECTOR_SUBDIR: &str = "models/detection";
+
 /// Detector install subdirectories under the per-user root, in `Auto`
-/// preference order (Large 704 -> Medium 576 -> Nano 384).
-const DETECTOR_SUBDIRS: [&str; 3] = [
+/// preference order (Large 1280 -> Large 704 -> Medium 576 -> Nano 384).
+const DETECTOR_SUBDIRS: [&str; 4] = [
+    "models/detection-large-1280",
     "models/detection",
     "models/detection-medium",
     "models/detection-nano",
@@ -186,9 +190,9 @@ impl UserDirs {
         }
     }
 
-    /// The per-user installed (Large) detector directory.
+    /// The per-user installed (default Large 704) detector directory.
     pub fn installed_detector_dir(&self) -> PathBuf {
-        self.root.join(DETECTOR_SUBDIRS[0])
+        self.root.join(DEFAULT_DETECTOR_SUBDIR)
     }
 
     /// The user-installed detector (model + manifest) inside
@@ -204,7 +208,7 @@ impl UserDirs {
         model.is_file().then_some((model, manifest))
     }
 
-    /// The preferred user-installed detector: Large, then Medium, then Nano.
+    /// The preferred user-installed detector: Large 1280, Large 704, Medium, then Nano.
     pub fn installed_detector(&self) -> Option<(PathBuf, PathBuf)> {
         DETECTOR_SUBDIRS
             .into_iter()
@@ -219,7 +223,7 @@ impl UserDirs {
     /// Detector (model, manifest) pair resolution. ONE decision for both
     /// files so the pair can never mix sources:
     /// 1. the USER-INSTALLED detector (download or verified import),
-    ///    preferring Large 704 -> Medium 576 -> Nano 384 for `Auto`,
+    ///    preferring Large 1280 -> Large 704 -> Medium 576 -> Nano 384 for `Auto`,
     /// 2. the development checkout: `<checkout>/models/detection*/…`.
     pub fn resolve_detector_for_choice(
         &self,
@@ -233,6 +237,12 @@ impl UserDirs {
                     .into_iter()
                     .find_map(checkout_detector_in_subdir)
             }),
+            DetectorVariantChoice::Large1280 => installed("models/detection-large-1280")
+                .or_else(|| {
+                    installed("models/detection")
+                        .filter(|(_, m)| detector_manifest_size(m) == Some(1280))
+                })
+                .or_else(|| checkout_detector_in_subdir("models/detection-large-1280")),
             DetectorVariantChoice::Large => installed("models/detection")
                 .or_else(|| checkout_detector_in_subdir("models/detection")),
             DetectorVariantChoice::Medium => installed("models/detection-medium")
@@ -264,8 +274,8 @@ impl UserDirs {
     }
 
     /// Install a verified detector directory into `install_subdir` under
-    /// this root (e.g. `models/detection`, `models/detection-medium`,
-    /// `models/detection-nano`).
+    /// this root (e.g. `models/detection-large-1280`, `models/detection`,
+    /// `models/detection-medium`, `models/detection-nano`).
     pub fn install_detector_dir_at(
         &self,
         src: &Path,
@@ -291,7 +301,7 @@ impl UserDirs {
     /// Install a verified detector directory into the per-user model root
     /// (`models/detection`).
     pub fn install_detector_dir(&self, src: &Path) -> Result<PathBuf, ResourceError> {
-        self.install_detector_dir_at(src, DETECTOR_SUBDIRS[0])
+        self.install_detector_dir_at(src, DEFAULT_DETECTOR_SUBDIR)
     }
 }
 

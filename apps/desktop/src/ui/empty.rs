@@ -68,6 +68,10 @@ impl<'a> ModelStatus<'a> {
                 caps.detector_available
                     && crate::ui::model_delivery::detector_matches_any_catalog(&caps.model_sha256)
             }
+            DetectorVariantUi::Large1280 => crate::ui::model_delivery::installed_detector_pack_sha(
+                blurcue_engine::settings::DetectorVariantChoice::Large1280,
+            )
+            .is_some(),
             DetectorVariantUi::Large => crate::ui::model_delivery::installed_detector_pack_sha(
                 blurcue_engine::settings::DetectorVariantChoice::Large,
             )
@@ -445,13 +449,17 @@ fn model_card(
                             .width(combo_w)
                             .show_ui(ui, |ui| {
                                 for (variant, label) in [
-                                    (DetectorVariantUi::Large, DETECTOR_OPTIONS[0].1),
-                                    (DetectorVariantUi::Medium, DETECTOR_OPTIONS[1].1),
-                                    (DetectorVariantUi::Nano, DETECTOR_OPTIONS[2].1),
+                                    (DetectorVariantUi::Large1280, DETECTOR_OPTIONS[0].1),
+                                    (DetectorVariantUi::Large, DETECTOR_OPTIONS[1].1),
+                                    (DetectorVariantUi::Medium, DETECTOR_OPTIONS[2].1),
+                                    (DetectorVariantUi::Nano, DETECTOR_OPTIONS[3].1),
                                 ] {
                                     let selected = matches!(
                                         (detector_variant, variant),
                                         (
+                                            DetectorVariantUi::Large1280,
+                                            DetectorVariantUi::Large1280
+                                        ) | (
                                             DetectorVariantUi::Auto | DetectorVariantUi::Large,
                                             DetectorVariantUi::Large
                                         ) | (DetectorVariantUi::Medium, DetectorVariantUi::Medium)
@@ -498,9 +506,10 @@ fn model_card(
 /// The detector choice as the onboard card words it (one wording everywhere).
 fn detector_option_label(variant: DetectorVariantUi) -> &'static str {
     match variant {
-        DetectorVariantUi::Auto | DetectorVariantUi::Large => DETECTOR_OPTIONS[0].1,
-        DetectorVariantUi::Medium => DETECTOR_OPTIONS[1].1,
-        DetectorVariantUi::Nano => DETECTOR_OPTIONS[2].1,
+        DetectorVariantUi::Large1280 => DETECTOR_OPTIONS[0].1,
+        DetectorVariantUi::Auto | DetectorVariantUi::Large => DETECTOR_OPTIONS[1].1,
+        DetectorVariantUi::Medium => DETECTOR_OPTIONS[2].1,
+        DetectorVariantUi::Nano => DETECTOR_OPTIONS[3].1,
     }
 }
 
@@ -526,12 +535,16 @@ mod tests {
     fn detector_options_share_one_wording() {
         use blurcue_engine::runtime::DetectorVariantUi;
         assert_eq!(
-            detector_option_label(DetectorVariantUi::Auto),
+            detector_option_label(DetectorVariantUi::Large1280),
             DETECTOR_OPTIONS[0].1
         );
         assert_eq!(
+            detector_option_label(DetectorVariantUi::Auto),
+            DETECTOR_OPTIONS[1].1
+        );
+        assert_eq!(
             detector_option_label(DetectorVariantUi::Nano),
-            DETECTOR_OPTIONS[2].1
+            DETECTOR_OPTIONS[3].1
         );
     }
 

@@ -727,8 +727,12 @@ background_channel = 5
 "#;
 
     #[test]
-    fn detector_manifest_accepts_576x576_and_704x704_variants() {
-        for (variant, size) in [("medium", 576i64), ("large", 704i64)] {
+    fn detector_manifest_accepts_576_704_and_1280_variants() {
+        for (variant, size) in [
+            ("medium", 576i64),
+            ("large", 704i64),
+            ("large-1280", 1280i64),
+        ] {
             let dir = tmp_dir(&format!("detector-manifest-{size}"));
             let path = dir.join("manifest.toml");
             let raw = DETECTOR_MANIFEST_SAMPLE

@@ -55,7 +55,7 @@ account is involved.
 
 - **Download models in-app**: Launch BlurCue and use the first-launch
   **Set up offline AI models** card (or **Settings ▸ Models & device**) to
-  download the detector (`Large 704`, `Medium 576`, or `Nano 384`),
+  download the detector (`Large 1280`, `Large 704`, `Medium 576`, or `Nano 384`),
   tracker (`UETrack-B` / `UETrack-S`), and mask refinement
   (`EfficientViT-SAM-L0`) packs once over HTTPS from Hugging Face. All
   downloads are verified against the embedded Ed25519 signature and per-file

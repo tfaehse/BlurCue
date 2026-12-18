@@ -336,6 +336,7 @@ mod tests {
             "this build must satisfy its own catalog"
         );
         for id in [
+            "detection-large-1280",
             "detection",
             "detection-medium",
             "detection-nano",

@@ -318,8 +318,9 @@ pub fn friendly_provider(id: &str) -> String {
 }
 
 /// The detector choices, worded the same everywhere they appear.
-pub const DETECTOR_OPTIONS: [(&str, &str); 3] = [
-    ("large", "RF-DETR Large 704 (highest accuracy)"),
+pub const DETECTOR_OPTIONS: [(&str, &str); 4] = [
+    ("large-1280", "RF-DETR Large 1280 (ultra detail)"),
+    ("large", "RF-DETR Large 704 (high accuracy)"),
     ("medium", "RF-DETR Medium 576 (balanced)"),
     ("nano", "RF-DETR Nano 384 (fastest)"),
 ];

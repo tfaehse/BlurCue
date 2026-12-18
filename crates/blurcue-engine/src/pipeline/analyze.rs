@@ -209,6 +209,7 @@ pub(crate) fn run_project_analysis(
         if let Ok(m) = blurcue_inference::DetectorManifest::load(&manifest_path) {
             if let Some(&size) = m.io.input_shape.get(2) {
                 recorded.detector.variant = match size {
+                    1280 => crate::settings::DetectorVariantChoice::Large1280,
                     704 => crate::settings::DetectorVariantChoice::Large,
                     576 => crate::settings::DetectorVariantChoice::Medium,
                     384 => crate::settings::DetectorVariantChoice::Nano,

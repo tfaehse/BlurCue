@@ -527,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn preprocess_view_sized_supports_576_and_704() {
+    fn preprocess_view_sized_supports_576_704_and_1280() {
         let view = solid_view(1280, 720, [120, 120, 120]);
         let (buf576, tf576) =
             preprocess_view_sized(&view, ViewRect::full_frame(), 576).expect("preprocess 576");
@@ -538,5 +538,10 @@ mod tests {
             preprocess_view_sized(&view, ViewRect::full_frame(), 704).expect("preprocess 704");
         assert_eq!(buf704.len(), 3 * 704 * 704);
         assert_eq!(tf704.crop, (0, 0, 1280, 720));
+
+        let (buf1280, tf1280) =
+            preprocess_view_sized(&view, ViewRect::full_frame(), 1280).expect("preprocess 1280");
+        assert_eq!(buf1280.len(), 3 * 1280 * 1280);
+        assert_eq!(tf1280.crop, (0, 0, 1280, 720));
     }
 }

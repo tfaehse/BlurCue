@@ -77,20 +77,22 @@ pub(super) fn detection_section(
             |ui| {
                 let current = match d.engine.detector.variant {
                     DetectorVariantUi::Auto => "Automatic (best installed)",
-                    DetectorVariantUi::Large => DETECTOR_OPTIONS[0].1,
-                    DetectorVariantUi::Medium => DETECTOR_OPTIONS[1].1,
-                    DetectorVariantUi::Nano => DETECTOR_OPTIONS[2].1,
+                    DetectorVariantUi::Large1280 => DETECTOR_OPTIONS[0].1,
+                    DetectorVariantUi::Large => DETECTOR_OPTIONS[1].1,
+                    DetectorVariantUi::Medium => DETECTOR_OPTIONS[2].1,
+                    DetectorVariantUi::Nano => DETECTOR_OPTIONS[3].1,
                 };
                 egui::ComboBox::from_id_salt("f-det-variant")
                     .selected_text(current)
-                    .width(220.0)
+                    .width(260.0)
                     .show_ui(ui, |ui| {
                         let mut changed = false;
                         for (v, label) in [
                             (DetectorVariantUi::Auto, "Automatic (best installed)"),
-                            (DetectorVariantUi::Large, DETECTOR_OPTIONS[0].1),
-                            (DetectorVariantUi::Medium, DETECTOR_OPTIONS[1].1),
-                            (DetectorVariantUi::Nano, DETECTOR_OPTIONS[2].1),
+                            (DetectorVariantUi::Large1280, DETECTOR_OPTIONS[0].1),
+                            (DetectorVariantUi::Large, DETECTOR_OPTIONS[1].1),
+                            (DetectorVariantUi::Medium, DETECTOR_OPTIONS[2].1),
+                            (DetectorVariantUi::Nano, DETECTOR_OPTIONS[3].1),
                         ] {
                             if ui
                                 .selectable_label(d.engine.detector.variant == v, label)

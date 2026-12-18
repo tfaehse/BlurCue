@@ -120,18 +120,18 @@ required desktop component.
 
 - Base installers contain no model weights. On first launch, the
   onboarding card on the empty screen lets you choose an RF-DETR detector
-  model (`Large 704`, `Medium 576`, or `Nano 384`) and download all required
-  packs (`RF-DETR`, `UETrack-B`, and `EfficientViT-SAM-L0`) from the
-  embedded Ed25519-signed catalog. Individual packs can also be downloaded
+  model (`Large 1280`, `Large 704`, `Medium 576`, or `Nano 384`) and download
+  all required packs (`RF-DETR`, `UETrack-B`, and `EfficientViT-SAM-L0`) from
+  the embedded Ed25519-signed catalog. Individual packs can also be downloaded
   or imported from disk under **Settings ▸ Models & device**.
 - Every download and offline folder import is digest-verified against the
   signed catalog (`crates/blurcue-engine/catalog/models.json`) before
   activation into the OS user data directory. An interrupted or mismatched
   pack fails with a named error and leaves existing installations intact.
 - **Selectable detectors**: under **Settings ▸ Detection**, pick `Automatic`
-  (prefers `Large 704` → `Medium 576` → `Nano 384`) or lock a specific
-  installed model (`Large 704`, `Medium 576`, or `Nano 384`) to trade speed
-  vs. small-target accuracy on your hardware.
+  (prefers `Large 1280` → `Large 704` → `Medium 576` → `Nano 384`) or lock a
+  specific installed model (`Large 1280`, `Large 704`, `Medium 576`, or
+  `Nano 384`) to trade speed vs. small-target accuracy on your hardware.
 - **Visual tracking (`UETrack-B` preferred, `UETrack-S` fallback)**: when a
   tracking pack is installed, automatic annotation uses it to recover
   dropped tracks under the same ID (bounded gap, plausibility gates) and

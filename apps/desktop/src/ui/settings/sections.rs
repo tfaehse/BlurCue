@@ -404,6 +404,9 @@ pub(super) fn models_section(
     });
     ui.add_space(tokens::SPACE_S);
     subheading(ui, p, "Model packs");
+    let det_large_1280_sha = crate::ui::model_delivery::installed_detector_pack_sha(
+        blurcue_engine::settings::DetectorVariantChoice::Large1280,
+    );
     let det_large_sha = crate::ui::model_delivery::installed_detector_pack_sha(
         blurcue_engine::settings::DetectorVariantChoice::Large,
     );
@@ -413,12 +416,18 @@ pub(super) fn models_section(
     let det_nano_sha = crate::ui::model_delivery::installed_detector_pack_sha(
         blurcue_engine::settings::DetectorVariantChoice::Nano,
     );
-    let packs: [(&str, &str, Option<&str>, &str); 6] = [
+    let packs: [(&str, &str, Option<&str>, &str); 7] = [
+        (
+            "detection-large-1280",
+            "RF-DETR Large 1280",
+            det_large_1280_sha.as_deref(),
+            "Face and plate detection · ultra detail for small/distant targets (1280×1280)",
+        ),
         (
             "detection",
             "RF-DETR Large 704",
             det_large_sha.as_deref(),
-            "Face and plate detection · highest accuracy (704×704)",
+            "Face and plate detection · high accuracy default (704×704)",
         ),
         (
             "detection-medium",

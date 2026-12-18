@@ -1,8 +1,50 @@
 {
   "catalog_version": 1,
-  "created": "2026-12-12T09:13:28+00:00",
+  "created": "2026-12-18T08:07:39+00:00",
   "min_app_version": "0.1.0",
   "packs": [
+    {
+      "files": [
+        {
+          "bytes": 850,
+          "path": "pack/manifest.toml",
+          "sha256": "737c28cb074e56855382984faf9ab901fa5e0dc6dd364d73ae003836ff0aea0b",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-1280-face-plate-onnx/resolve/db8dde8dac0c783bf0569fb5f21b0acd150a9827/pack/manifest.toml"
+        },
+        {
+          "bytes": 128797168,
+          "path": "pack/rfdetr-large-1280.onnx",
+          "sha256": "70aae79abf649f7197e41e8fd6e477f7ad2840dcbc63449a42578c90db0aa767",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-1280-face-plate-onnx/resolve/db8dde8dac0c783bf0569fb5f21b0acd150a9827/pack/rfdetr-large-1280.onnx"
+        },
+        {
+          "bytes": 11358,
+          "path": "pack/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-1280-face-plate-onnx/resolve/db8dde8dac0c783bf0569fb5f21b0acd150a9827/pack/LICENSE"
+        },
+        {
+          "bytes": 170,
+          "path": "pack/NOTICE.txt",
+          "sha256": "0323a64f645883d482245dc827dd45f92b8ed45f31797f29e939db65fc77114c",
+          "url": "https://huggingface.co/BlurCue/rfdetr-large-1280-face-plate-onnx/resolve/db8dde8dac0c783bf0569fb5f21b0acd150a9827/pack/NOTICE.txt"
+        }
+      ],
+      "format": "detector-manifest",
+      "id": "detection-large-1280",
+      "install_strip_prefix": "pack/",
+      "install_subdir": "models/detection-large-1280",
+      "license": "Apache-2.0",
+      "license_file": "pack/LICENSE",
+      "manifest_file": "manifest.toml",
+      "min_app_version": "0.1.0",
+      "notice_file": "pack/NOTICE.txt",
+      "publisher": "BlurCue",
+      "repo": "BlurCue/rfdetr-large-1280-face-plate-onnx",
+      "revision": "db8dde8dac0c783bf0569fb5f21b0acd150a9827",
+      "title": "Face & Plate Detector (RF-DETR Large 1280, BlurCue)",
+      "total_bytes": 128809546
+    },
     {
       "files": [
         {
@@ -265,6 +307,6 @@
   "publisher": "BlurCue",
   "signature": {
     "algorithm": "ed25519",
-    "value": "e84a1a94b26b84434e386df355d14d9fd45c0ba1369763eccfde7134465193cf94bc65b0ae268c4cd10bfe4eb014d876e4431bf2f9e7bc94a26d2b5d49112403"
+    "value": "8cf8bf72f7b7d11e803fca4636e33de4dfd72de9760b9145b90742d705354af664482b2bfdf585e5f66749c1c22d7d7bc655fcfec5a89b6e645c01aebbd1c107"
   }
 }
